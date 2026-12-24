@@ -51,6 +51,8 @@ class _Unplaced:
     key: str
     multiplicity: int
     bounds: Rect | None
+    layer: int | None = 71
+    datatype: int | None = 3
 
 
 _LEFT = Rect(0, 0, 40, 20)

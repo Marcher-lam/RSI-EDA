@@ -21,7 +21,11 @@ class OriginalView(Protocol):
 
 
 class MarkerView(Protocol):
-    """One normalized position of a complete report."""
+    """One normalized position of a complete report.
+
+    ``layer`` and ``datatype`` name the checked layer; a report that does not
+    say gives None, and nothing may then be bound to that layer.
+    """
 
     @property
     def rule(self) -> str: ...
@@ -34,6 +38,12 @@ class MarkerView(Protocol):
 
     @property
     def bounds(self) -> Rect | None: ...
+
+    @property
+    def layer(self) -> int | None: ...
+
+    @property
+    def datatype(self) -> int | None: ...
 
 
 class InitialReport(Protocol):
