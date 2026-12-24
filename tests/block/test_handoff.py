@@ -32,20 +32,26 @@ def _bundle(
     gds_path.write_bytes(gds)
     report_path = tmp / f"{name}.drc.json"
     report_path.write_bytes(report)
+    script_path = tmp / f"{name}.py"
+    script_path.write_bytes(f"script-{name}".encode())
+    raw_path = tmp / f"{name}.raw"
+    raw_path.write_bytes(f"raw-{name}".encode())
     return BindingBundle(
         verification_id=verification_id,
         gds_path=gds_path,
         gds_sha256=sha256(gds).hexdigest(),
         official_report_path=report_path,
         official_report_sha256=sha256(report).hexdigest(),
-        script_sha256="1" * 64,
+        script_sha256=sha256(script_path.read_bytes()).hexdigest(),
         deck_sha256="2" * 64,
         parser_sha256="3" * 64,
-        raw_report_sha256="4" * 64,
+        raw_report_sha256=sha256(raw_path.read_bytes()).hexdigest(),
         sanity_json_sha256="5" * 64,
         sanity_log_sha256="6" * 64,
         scoring_inputs=(("original_drc", "7" * 64),),
         parent_digest=parent,
+        script_path=script_path,
+        raw_report_path=raw_path,
     )
 
 
@@ -125,16 +131,23 @@ def test_dac_latest_accepted(tmp_path: Path) -> None:
     assert payload["final_gds_sha256"] == v1.gds_sha256
     assert payload["final_drc_sha256"] == v1.official_report_sha256
     deps = payload["dependencies"]
-    assert deps["script_sha256"] == "1" * 64
+    assert deps["script_sha256"] == v1.script_sha256
     assert deps["deck_sha256"] == "2" * 64
     assert deps["parser_sha256"] == "3" * 64
-    assert deps["raw_report_sha256"] == "4" * 64
+    assert deps["raw_report_sha256"] == v1.raw_report_sha256
     assert deps["sanity_json_sha256"] == "5" * 64
     assert deps["agent_meta_sha256"] == sha256(
         files.agent_meta_path.read_bytes()
     ).hexdigest()
     assert deps["frozen_sha256"] == sha256(files.frozen_path.read_bytes()).hexdigest()
     assert deps["scoring_original_drc"] == "7" * 64
+    refs = payload["references"]
+    assert refs["final_gds"] == {"path": str(final_gds), "sha256": v1.gds_sha256}
+    assert refs["final_drc"] == {"path": str(final_drc), "sha256": v1.official_report_sha256}
+    assert refs["script"]["path"] == str(v1.script_path)
+    assert refs["script"]["sha256"] == v1.script_sha256
+    assert refs["raw_report"]["path"] == str(v1.raw_report_path)
+    assert refs["agent_meta"]["sha256"] == deps["agent_meta_sha256"]
 
 
 def test_dac_damaged_accepted(tmp_path: Path) -> None:

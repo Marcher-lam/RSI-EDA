@@ -25,6 +25,9 @@ class BindingBundle:
     sanity_log_sha256: str | None = None
     scoring_inputs: tuple[tuple[str, str], ...] = ()
     parent_digest: str = ""
+    script_path: Path | None = None
+    raw_report_path: Path | None = None
+    sanity_json_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +185,7 @@ def seal_handoff(
             baseline=kind == "baseline",
         )
 
+    binding: BindingBundle | None = None
     if kind == "baseline":
         gds_raw = chosen.get("gds_path")
         gds_sha = chosen.get("gds_sha256")
@@ -312,6 +316,37 @@ def seal_handoff(
         "agent_meta_sha256": _digest(agent_meta_bytes),
         "frozen_sha256": _digest(frozen_bytes),
     }
+    references: dict[str, dict[str, str]] = {
+        "final_gds": {"path": str(final_gds), "sha256": gds_expected},
+        "final_drc": {"path": str(final_drc), "sha256": report_expected},
+        "agent_meta": {
+            "path": str(files.agent_meta_path),
+            "sha256": dependencies["agent_meta_sha256"],
+        },
+        "frozen": {
+            "path": str(files.frozen_path),
+            "sha256": dependencies["frozen_sha256"],
+        },
+    }
+    if binding is not None:
+        if binding.script_path is not None:
+            references["script"] = {
+                "path": str(binding.script_path),
+                "sha256": binding.script_sha256,
+            }
+        if binding.raw_report_path is not None:
+            references["raw_report"] = {
+                "path": str(binding.raw_report_path),
+                "sha256": binding.raw_report_sha256,
+            }
+        if (
+            binding.sanity_json_path is not None
+            and binding.sanity_json_sha256 is not None
+        ):
+            references["sanity_json"] = {
+                "path": str(binding.sanity_json_path),
+                "sha256": binding.sanity_json_sha256,
+            }
     payload: dict[str, object] = {
         "format_version": 1,
         "case": files.case,
@@ -322,6 +357,7 @@ def seal_handoff(
         "final_drc_sha256": report_expected,
         "baseline": kind == "baseline",
         "dependencies": dict(sorted(dependencies.items())),
+        "references": references,
     }
     try:
         with handoff_path.open("xb") as stream:
