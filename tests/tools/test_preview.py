@@ -7,6 +7,7 @@ import pytest
 from rsi_eda.core.geometry import Interval, Rect
 from rsi_eda.tools.inspect import ObjectView
 from rsi_eda.tools.preview import (
+    GAPS,
     SIDES,
     Blocker,
     Change,
@@ -16,7 +17,10 @@ from rsi_eda.tools.preview import (
     PreviewResult,
     Relation,
     draft_digest,
+    draft_identity,
+    may_edit,
     preview,
+    window_gap,
 )
 
 _DIGEST = "p" * 64
@@ -261,6 +265,65 @@ def test_relation_cap() -> None:
     )
 
     assert pair.gaps == ("reaches_window_right",)
+
+    # 草稿的身份认的是整份草稿：图形之外，许可范围或 revision 变了，身份也就变了。
+    nudged_shapes = {**_FOUR, "B": moved}
+    nudged = preview(Parent(_DIGEST, _FOUR), _draft(nudged_shapes), _FULL)
+    bounded = preview(
+        Parent(_DIGEST, _FOUR),
+        replace(_draft(nudged_shapes), bounds=Rect(0, 0, 400, 40)),
+        _FULL,
+    )
+    rebased = preview(
+        Parent(_DIGEST, _FOUR),
+        replace(_draft(nudged_shapes), revision="rev-3"),
+        _FULL,
+    )
+
+    assert len(nudged.draft_digest) == 64
+    assert bounded.draft_digest != nudged.draft_digest
+    assert rebased.draft_digest != nudged.draft_digest
+    assert bounded.draft_digest != rebased.draft_digest
+    reparented = replace(_draft(nudged_shapes), parent_digest="y" * 64)
+    assert draft_identity(reparented) != draft_identity(_draft(nudged_shapes))
+    assert draft_identity(_draft(nudged_shapes)) == nudged.draft_digest
+
+    # 父图图形的内容摘要也记下来：换了父图内容而标签没变时能被发现。
+    elsewhere = preview(
+        Parent(_DIGEST, {**_FOUR, "X": _shape("X", 400, 420)}),
+        _draft(nudged_shapes),
+        _FULL,
+    )
+
+    assert nudged.parent_objects_digest == draft_digest(_FOUR)
+    assert elsewhere.parent_objects_digest != nudged.parent_objects_digest
+    assert elsewhere.parent_digest == nudged.parent_digest
+
+    # 能不能编辑只在一处判定：标了可编辑但受保护的对象不可编辑。
+    assert may_edit(_B)
+    assert not may_edit(replace(_B, protected=True))
+    assert not may_edit(_A)
+
+    # 视图有身份：上限、额外距离、预期值任一不同，身份就不同。
+    assert _FULL.digest == Limits(relations=256, objects=16).digest
+    assert _FULL.digest != Limits(relations=5, objects=16).digest
+    assert _FULL.digest != Limits(relations=256, objects=17).digest
+    assert _FULL.digest != Limits(relations=256, objects=16, neighborhood_dbu=150).digest
+    assert _FULL.digest != Limits(relations=256, objects=16, min_spacing_dbu=27).digest
+    assert _FULL.digest != _FULL.widened("right", 1).digest
+    assert len(_FULL.digest) == 64
+
+    # 缺口的名字只在这里定。
+    assert GAPS == (
+        "objects_truncated",
+        "relations_truncated",
+        "unmeasured_relations",
+        "reaches_window_left",
+        "reaches_window_right",
+        "reaches_window_below",
+        "reaches_window_above",
+    )
+    assert window_gap("right") == "reaches_window_right"
 
     # 结果记住自己所用的上限；按侧放宽由 Limits 自己做。
     assert small.limits == _FULL
