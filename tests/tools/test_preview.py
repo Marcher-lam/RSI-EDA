@@ -247,6 +247,21 @@ def test_relation_cap() -> None:
         )
         assert moved_edge.gaps == (f"reaches_window_{side}",), side
 
+    # 两个对象朝同一方向触窗：这个方向只报一条。
+    pair = preview(
+        Parent(_DIGEST, {**_FOUR, "Q": _shape("Q", 400, 430, editable=True)}),
+        _draft(
+            {
+                **_FOUR,
+                "B": _shape("B", 617, 707, editable=True),
+                "Q": _shape("Q", 900, 930, editable=True),
+            }
+        ),
+        _FULL,
+    )
+
+    assert pair.gaps == ("reaches_window_right",)
+
     # 结果记住自己所用的上限；按侧放宽由 Limits 自己做。
     assert small.limits == _FULL
     assert wider.limits == Limits(relations=256, objects=16, further=(0, 400, 0, 0))

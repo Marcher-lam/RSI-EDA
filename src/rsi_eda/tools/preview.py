@@ -419,20 +419,25 @@ def preview(parent: Parent, draft: Draft, limits: Limits) -> PreviewResult:
         gaps.append("relations_truncated")
     if any(relation.gap is None for relation in shown):
         gaps.append("unmeasured_relations")
+    # The window around the original place is the one recorded before the
+    # edit. A new place that reaches its edge leaves what was looked at. The
+    # gap is reported once per side, however many objects reached it.
+    reached: set[str] = set()
     for change in changes:
         if change.original is None or change.new is None:
             continue
-        # The window around the original place is the one recorded before the
-        # edit. A new place that reaches its edge leaves what was looked at.
         initial = _window(change.original, limits)
-        for side, reached in (
-            ("left", change.new.x0 <= initial.x0),
-            ("right", change.new.x1 >= initial.x1),
-            ("below", change.new.y0 <= initial.y0),
-            ("above", change.new.y1 >= initial.y1),
-        ):
-            if reached:
-                gaps.append(f"reaches_window_{side}")
+        reached.update(
+            side
+            for side, touches in (
+                ("left", change.new.x0 <= initial.x0),
+                ("right", change.new.x1 >= initial.x1),
+                ("below", change.new.y0 <= initial.y0),
+                ("above", change.new.y1 >= initial.y1),
+            )
+            if touches
+        )
+    gaps.extend(f"reaches_window_{side}" for side in sorted(reached))
 
     blockers = _object_blockers(parent, draft, changes)
     if limits.min_spacing_dbu is not None:
