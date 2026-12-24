@@ -11,6 +11,9 @@ from rsi_eda.tools.inspect import ObjectView
 from rsi_eda.tools.measure import measure
 
 Position = Literal["new", "original"]
+Side = Literal["left", "right", "below", "above"]
+# The sides of ``Limits.further``, in its order.
+SIDES: tuple[Side, ...] = ("left", "right", "below", "above")
 Outcome = Literal["LOCAL_BLOCKER", "READY_TO_VERIFY", "INSUFFICIENT"]
 BlockerKind = Literal[
     "removed",
@@ -76,6 +79,18 @@ class Limits:
         ):
             raise ValueError("further must give four nonnegative reaches")
 
+    def widened(self, side: Side, reach_dbu: int) -> "Limits":
+        """The same limits, looking ``reach_dbu`` farther out on one side."""
+        if side not in SIDES:
+            raise ValueError(f"unknown side: {side}")
+        if type(reach_dbu) is not int or reach_dbu < 0:
+            raise ValueError("reach must be a nonnegative integer")
+        further = list(self.further)
+        further[SIDES.index(side)] += reach_dbu
+        return replace(
+            self, further=(further[0], further[1], further[2], further[3])
+        )
+
 
 @dataclass(frozen=True)
 class Change:
@@ -127,8 +142,13 @@ class PreviewResult:
     (LOCAL_BLOCKER), everything needed was seen (READY_TO_VERIFY), or the
     observation is incomplete (INSUFFICIENT). ``relations_total`` counts only
     the enumerated objects, so it is a lower bound while ``objects_complete``
-    is False. ``draft_digest`` identifies the shapes the result was computed
-    from, so a changed draft can be told from the one that was previewed.
+    is False. ``truncated`` says only whether a limit cut something off.
+    ``gaps`` names what is missing: ``objects_truncated``,
+    ``relations_truncated``, an ``unmeasured_relations``, and a
+    ``reaches_window_<side>`` for each side on which a new place reaches or
+    leaves the window of its original place. ``draft_digest`` identifies the
+    shapes and ``limits`` the view the result was computed with, so a changed
+    draft or a different view can be told from the one that was previewed.
     Nothing here is a DRC verdict.
     """
 
@@ -153,6 +173,7 @@ class PreviewResult:
     gaps: tuple[str, ...]
     blockers: tuple[Blocker, ...]
     log: tuple[Entry, ...]
+    limits: Limits
 
 
 def draft_digest(objects: Mapping[str, ObjectView]) -> str:
@@ -398,6 +419,20 @@ def preview(parent: Parent, draft: Draft, limits: Limits) -> PreviewResult:
         gaps.append("relations_truncated")
     if any(relation.gap is None for relation in shown):
         gaps.append("unmeasured_relations")
+    for change in changes:
+        if change.original is None or change.new is None:
+            continue
+        # The window around the original place is the one recorded before the
+        # edit. A new place that reaches its edge leaves what was looked at.
+        initial = _window(change.original, limits)
+        for side, reached in (
+            ("left", change.new.x0 <= initial.x0),
+            ("right", change.new.x1 >= initial.x1),
+            ("below", change.new.y0 <= initial.y0),
+            ("above", change.new.y1 >= initial.y1),
+        ):
+            if reached:
+                gaps.append(f"reaches_window_{side}")
 
     blockers = _object_blockers(parent, draft, changes)
     if limits.min_spacing_dbu is not None:
@@ -451,8 +486,9 @@ def preview(parent: Parent, draft: Draft, limits: Limits) -> PreviewResult:
         objects_total=len(neighbors),
         objects_examined=len(examined),
         objects_complete=objects_complete,
-        truncated=bool(gaps),
+        truncated=not (objects_complete and relations_complete),
         gaps=tuple(gaps),
         blockers=tuple(blockers),
         log=log,
+        limits=limits,
     )

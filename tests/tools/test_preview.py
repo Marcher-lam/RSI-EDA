@@ -7,6 +7,7 @@ import pytest
 from rsi_eda.core.geometry import Interval, Rect
 from rsi_eda.tools.inspect import ObjectView
 from rsi_eda.tools.preview import (
+    SIDES,
     Blocker,
     Change,
     Draft,
@@ -204,6 +205,64 @@ def test_relation_cap() -> None:
     )
     assert "FAR" not in all_sides.objects
 
+    # 移动把新位送到了原位邻域的边缘或之外：报出缺口并指明方向。只挪 4 的
+    # small 没有这样的缺口。
+    edge = preview(
+        Parent(_DIGEST, _FOUR),
+        _draft({**_FOUR, "B": _shape("B", 407, 497, editable=True)}),
+        _FULL,
+    )
+    east = preview(
+        Parent(_DIGEST, _FOUR),
+        _draft({**_FOUR, "B": _shape("B", 617, 707, editable=True)}),
+        _FULL,
+    )
+    north = preview(
+        Parent(_DIGEST, _FOUR),
+        _draft({**_FOUR, "B": _shape("B", 117, 218, 207, 236, editable=True)}),
+        _FULL,
+    )
+
+    assert small.gaps == ()
+    assert (edge.outcome, edge.gaps, edge.truncated) == (
+        "INSUFFICIENT",
+        ("reaches_window_right",),
+        False,
+    )
+    assert east.gaps == ("reaches_window_right",)
+    assert "reaches_window_above" in north.gaps
+    assert "reaches_window_right" not in north.gaps
+
+    # 恰好碰到边缘也算；四个方向各自报告。新位的另一侧碰到不算。
+    for bounds, side in (
+        (Rect(317, 0, 407, 18), "right"),
+        (Rect(-173, 0, -83, 18), "left"),
+        (Rect(117, -218, 207, -200), "below"),
+        (Rect(117, 218, 207, 236), "above"),
+    ):
+        moved_edge = preview(
+            Parent(_DIGEST, _FOUR),
+            _draft({**_FOUR, "B": replace(_B, bounds=bounds)}),
+            _FULL,
+        )
+        assert moved_edge.gaps == (f"reaches_window_{side}",), side
+
+    # 结果记住自己所用的上限；按侧放宽由 Limits 自己做。
+    assert small.limits == _FULL
+    assert wider.limits == Limits(relations=256, objects=16, further=(0, 400, 0, 0))
+    assert _FULL.widened("right", 400) == Limits(
+        relations=256, objects=16, further=(0, 400, 0, 0)
+    )
+    assert _FULL.widened("below", 300).widened("below", 50) == Limits(
+        relations=256, objects=16, further=(0, 0, 350, 0)
+    )
+    assert SIDES == ("left", "right", "below", "above")
+    with pytest.raises(ValueError, match="side"):
+        _FULL.widened("sideways", 10)  # type: ignore[arg-type]
+    for bad_reach in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="reach must be a nonnegative integer"):
+            _FULL.widened("right", bad_reach)  # type: ignore[arg-type]
+
     # 上限 256，而原位与新位合起来有 257 组关系：A、C、R 与 125 个旧位邻居
     # 在原位，129 个新位邻居在新位。
     crowded = {**_FOUR, **_crowd()}
@@ -219,7 +278,11 @@ def test_relation_cap() -> None:
     # 对象已经全部枚举，翻页是完成的；截断照样要报，并说明截的是原位那一段。
     assert (capped.objects_total, capped.objects_examined) == (257, 257)
     assert capped.objects_complete is True
-    assert (capped.gaps, capped.truncated_at) == (("relations_truncated",), ("original",))
+    # B 挪了 800，新位也落在原位邻域之外。
+    assert (capped.gaps, capped.truncated_at) == (
+        ("relations_truncated", "reaches_window_right"),
+        ("original",),
+    )
     assert capped.outcome == "INSUFFICIENT"
     assert len(capped.relations) == 256
     assert capped.relations[0] == Relation("B", "new", "nL00", 66, _OVER)
@@ -238,7 +301,7 @@ def test_relation_cap() -> None:
 
     assert (paged.objects_total, paged.objects_examined) == (257, 100)
     assert paged.objects_complete is False
-    assert paged.gaps == ("objects_truncated",)
+    assert paged.gaps == ("objects_truncated", "reaches_window_right")
     assert (paged.truncated, paged.truncated_at) == (True, ())
     # 这个总数只覆盖已枚举的对象。
     assert (paged.relations_total, paged.relations_complete) == (100, True)
