@@ -745,7 +745,7 @@ def original_to_json(value: Original) -> dict[str, object]:
     }
 
 
-def _file_digest(path: Path) -> str | None:
+def file_digest(path: Path) -> str | None:
     try:
         if path.is_symlink() or not path.is_file():
             return None
@@ -782,7 +782,7 @@ def _artifact_problem(verification: Verification) -> tuple[ReceiptStatus, str] |
             return "UNVERIFIED", f"missing {label} artifact reference"
         if not isinstance(expected, str) or not _DIGEST.fullmatch(expected):
             return "UNVERIFIED", f"missing {label} artifact digest"
-        digest = _file_digest(Path(path_value))
+        digest = file_digest(Path(path_value))
         if digest is None:
             return "UNVERIFIED", f"missing {label} artifact"
         if digest != expected:
