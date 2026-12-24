@@ -91,6 +91,10 @@ def _objects() -> dict[str, ObjectView]:
         # ``R@600`` 两条边界边的 y 跨度不同，两侧各有一个贡献者。
         "left2": _shape("left2", Rect(500, 0, 600, 10), editable=True),
         "right2": _shape("right2", Rect(630, 5, 730, 30), editable=True),
+        # 左边落在 ``R@600`` 的右边界线上，但它是多边形：包围盒的边不是真实的边。
+        "p_right": replace(
+            _shape("p_right", Rect(630, 5, 700, 30)), polygon=True
+        ),
     }
     for index in range(1, 7):
         objects[f"n{index:02d}"] = _shape(
@@ -198,8 +202,12 @@ def test_next_page() -> None:
 
     # 两条边界边的 y 跨度不同：只盖住自己一侧的图形也是贡献者，不漏报。
     short = inspect(context, ref=Location("R", "R@600"))
-    assert short.total == 2
-    assert _sides(short.items) == {"left2": "left", "right2": "right"}
+    assert short.total == 3
+    assert _sides(short.items) == {
+        "left2": "left",
+        "p_right": None,
+        "right2": "right",
+    }
 
     # 报告没有注明层：不把任何图形绑成贡献者，并报缺口。
     unlayered = inspect(

@@ -16,8 +16,9 @@ Side = Literal["left", "right"]
 class ObjectView:
     """One complete shape of the current draft, with its origin and permissions.
 
-    A backend whose shapes are polygons supplies the bounding rectangle and
-    owns that conversion.
+    ``bounds`` is the shape itself for a rectangle. ``polygon`` marks a shape
+    whose outline is a polygon, so ``bounds`` is only its bounding box; a
+    backend that can split a polygon into exact rectangles supplies those.
     """
 
     object_id: str
@@ -28,6 +29,7 @@ class ObjectView:
     instance: str | None = None
     editable: bool = False
     protected: bool = False
+    polygon: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,12 +118,15 @@ def _overlaps(window: Rect, bounds: Rect) -> bool:
 def _side(bounds: Rect, marker: MarkerView, view: ObjectView) -> Side | None:
     """Which marker boundary line this shape's edge lies on, if any.
 
-    Only an edge exactly on the boundary line, overlapping the marker's y
-    extent, on the marker's own layer counts. Being the nearest shape never
-    does. Which of the listed edges is effective is a measurement, not a
-    listing.
+    Only the edge of a rectangle exactly on the boundary line, overlapping
+    the marker's y extent, on the marker's own layer counts. Being the nearest
+    shape never does, and neither does the side of a bounding box. Which of
+    the listed edges is effective is a measurement, not a listing.
     """
-    if (view.layer, view.datatype) != (marker.layer, marker.datatype):
+    if view.polygon or (view.layer, view.datatype) != (
+        marker.layer,
+        marker.datatype,
+    ):
         return None
     shape = view.bounds
     if shape.y1 <= bounds.y0 or bounds.y1 <= shape.y0:
