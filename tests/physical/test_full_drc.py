@@ -1,11 +1,14 @@
 """Offline M04 contract. Only the external batch program is a stand-in."""
 
+import os
+import signal
 import subprocess
 import sys
 from dataclasses import replace
 from decimal import Decimal, localcontext
 from hashlib import sha256
 from pathlib import Path
+from select import select
 
 import klayout.db as db
 import klayout.rdb as rdb
@@ -378,3 +381,88 @@ def test_wait_error_reaps_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
             if child.poll() is None:
                 child.kill()
                 wait(child)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt], ids=["error", "interrupt"])
+@pytest.mark.parametrize("leader_exited", [False, True], ids=["running", "exited"])
+def test_wait_failure_stops_descendants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    failure: type[BaseException], leader_exited: bool,
+) -> None:
+    gds = _pair(tmp_path)
+    fifo = tmp_path / "descendant.pipe"
+    release = tmp_path / "release"
+    os.mkfifo(fifo)
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    descendant = f"""
+import sys, time
+from pathlib import Path
+with Path({str(fifo)!r}).open("wb", buffering=0) as pipe:
+    pipe.write(b"ready")
+    while not Path({str(release)!r}).exists():
+        time.sleep(0.01)
+    Path(sys.argv[1]).write_text("late report")
+    pipe.write(b"written")
+"""
+    env = _environment(tmp_path, f"""
+import subprocess
+subprocess.Popen([sys.executable, "-c", {descendant!r}, str(report)])
+{'pass' if leader_exited else 'time.sleep(30)'}
+""")
+    out = tmp_path / "out"
+    ledger = Ledger("task", {"drc": 1}, seconds=10)
+    wait = subprocess.Popen.wait
+    leaders: list[subprocess.Popen[bytes]] = []
+    descendant_closed = False
+    error = failure("controlled wait failure")
+
+    def interrupt(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        if isinstance(process.args, (list, tuple)) and "-b" in process.args and not leaders:
+            leaders.append(process)
+            assert select([reader], [], [], 5)[0], "descendant did not become ready"
+            assert os.read(reader, 5) == b"ready"
+            if leader_exited:
+                assert wait(process, timeout=5) == 0
+            raise error
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", interrupt)
+    try:
+        if failure is KeyboardInterrupt:
+            with pytest.raises(KeyboardInterrupt) as caught:
+                check(gds, env, out, permit=_reserve(ledger, gds))
+            assert caught.value is error
+        else:
+            result = check(gds, env, out, permit=_reserve(ledger, gds))
+            assert result.status == "UNVERIFIED" and result.markers is None
+            assert result.reason == "controlled wait failure"
+        assert len(leaders) == 1
+        assert leaders[0].returncode == (0 if leader_exited else -signal.SIGKILL)
+        assert [event.state for event in ledger.events] == [
+            "reserved", "charged", "started", "failed",
+        ]
+        assert ledger.events[-1].reason == "controlled wait failure"
+        balance = ledger.balance("drc")
+        assert balance.charged == balance.started == balance.failed == 1
+        assert balance.reserved == balance.completed == balance.not_started == 0
+        assert not list(out.glob("*/report.lyrdb"))
+        # A surviving descendant writes only AFTER check finishes. EOF proves
+        # its writer closed; no timing-based sleep can hide a late write.
+        release.touch()
+        assert select([reader], [], [], 5)[0], "descendant is still running"
+        notice = os.read(reader, 64)
+        descendant_closed = notice == b""
+        assert not list(out.glob("*/report.lyrdb")), "descendant wrote after check finished"
+        assert notice == b""
+    finally:
+        # Clean up the intentionally failing Red cases as well.
+        try:
+            for process in leaders:
+                if process.returncode is None or not descendant_closed:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                wait(process, timeout=5)
+        finally:
+            os.close(reader)

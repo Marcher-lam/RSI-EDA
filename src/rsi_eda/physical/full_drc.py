@@ -268,17 +268,21 @@ def _launch(evidence: DrcEvidence, timeout: float | None) -> tuple[subprocess.Po
     return process, deadline
 
 
+def _terminate(process: subprocess.Popen[bytes]) -> int:
+    # The leader may already be reaped while its descendants still own outputs.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # The whole group has already exited.
+    return process.wait()
+
+
 def _wait(process: subprocess.Popen[bytes], deadline: float, run: DrcEvidence) -> DrcEvidence:
     try:
         code = process.wait(timeout=max(0, deadline - monotonic()))
     except (subprocess.TimeoutExpired, OSError) as exc:
         reason = "batch timeout" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
-        # The batch owns its session. Do not leave a child writing a late report.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass  # It exited between wait and kill.
-        return replace(run, exit_code=process.wait(), reason=reason)
+        return replace(run, exit_code=_terminate(process), reason=reason)
     return replace(run, exit_code=code, reason=f"batch exit {code}" if code else "")
 
 
@@ -312,9 +316,7 @@ def _execute(run: DrcEvidence, permit: Permit) -> DrcEvidence:
     except BaseException as exc:
         # Even an interrupted wait or failure to reap must settle the charge.
         try:
-            if process.returncode is None:
-                process.kill()
-                process.wait()
+            _terminate(process)
         finally:
             permit.fail(str(exc) or type(exc).__name__)
         raise
