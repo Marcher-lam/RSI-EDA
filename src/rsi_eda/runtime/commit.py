@@ -1,0 +1,1306 @@
+"""Atomic repair submission: idempotent receipts, stale-event refusal and archive."""
+
+import json
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+from threading import Lock
+from typing import Any, Literal, cast
+
+from rsi_eda.core.geometry import Interval, Rect
+from rsi_eda.gates.g2 import Policy, judge
+from rsi_eda.gates.locations import Location
+from rsi_eda.runtime.binding import MarkerFact, Verification
+from rsi_eda.runtime.draft import Move
+from rsi_eda.runtime.history import (
+    DraftState,
+    EditOperation,
+    EditRejected,
+    revise as revise_draft,
+)
+from rsi_eda.synthetic.pair import (
+    Budget,
+    Grant,
+    Grid,
+    Incidental,
+    Pair,
+    PairCase,
+    PairProfile,
+    Target,
+    Task,
+)
+from rsi_eda.synthetic.signature import GridPolicy
+
+Mode = Literal["repair", "exploration"]
+ReceiptStatus = Literal[
+    "ACCEPTED", "REJECTED", "UNVERIFIED", "INVALID", "SIMULATED", "NOT_REQUESTED"
+]
+_DIGEST = re.compile("[0-9a-f]{64}")
+_ARCHIVE_SCHEMA = "rsi-eda-runtime-archive-v1"
+_STATE_SCHEMA = "rsi-eda-runtime-state-v1"
+
+
+# ---------------------------------------------------------------------------
+# Archive JSON codecs
+# ---------------------------------------------------------------------------
+
+def _dict(value: object, name: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be an object")
+    return cast(dict[str, Any], value)
+
+
+def _str(data: dict[str, Any], key: str) -> str:
+    if key not in data:
+        raise ValueError(f"missing {key}")
+    value = data[key]
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string")
+    return value
+
+
+def _opt_str(data: dict[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string or null")
+    return value
+
+
+def _int(data: dict[str, Any], key: str) -> int:
+    if key not in data:
+        raise ValueError(f"missing {key}")
+    value = data[key]
+    if type(value) is not int:
+        raise ValueError(f"{key} must be an integer")
+    return value
+
+
+def _bool(data: dict[str, Any], key: str) -> bool:
+    if key not in data:
+        raise ValueError(f"missing {key}")
+    value = data[key]
+    if type(value) is not bool:
+        raise ValueError(f"{key} must be a boolean")
+    return value
+
+
+def _list(data: dict[str, Any], key: str) -> list[Any]:
+    if key not in data:
+        raise ValueError(f"missing {key}")
+    value = data[key]
+    if not isinstance(value, list):
+        raise ValueError(f"{key} must be an array")
+    return value
+
+
+def rect_to_json(value: Rect) -> dict[str, int]:
+    return {"x0": value.x0, "y0": value.y0, "x1": value.x1, "y1": value.y1}
+
+
+def rect_from_json(value: object) -> Rect:
+    data = _dict(value, "rect")
+    return Rect(
+        _int(data, "x0"), _int(data, "y0"), _int(data, "x1"), _int(data, "y1")
+    )
+
+
+def interval_to_json(value: Interval) -> dict[str, int]:
+    return {"lo": value.lo, "hi": value.hi}
+
+
+def interval_from_json(value: object) -> Interval:
+    data = _dict(value, "interval")
+    return Interval(_int(data, "lo"), _int(data, "hi"))
+
+
+def pair_to_json(value: Pair) -> dict[str, object]:
+    return {"left": rect_to_json(value.left), "right": rect_to_json(value.right)}
+
+
+def pair_from_json(value: object) -> Pair:
+    data = _dict(value, "pair")
+    return Pair(rect_from_json(data["left"]), rect_from_json(data["right"]))
+
+
+def move_to_json(value: Move) -> dict[str, object]:
+    return {"role": value.role, "dx": value.dx, "action": value.action}
+
+
+def move_from_json(value: object) -> Move:
+    data = _dict(value, "move")
+    return Move(role=_str(data, "role"), dx=_int(data, "dx"), action=_str(data, "action"))
+
+
+def edit_operation_to_json(operation: EditOperation) -> dict[str, object]:
+    return {
+        "kind": operation.kind,
+        "move": None if operation.move is None else move_to_json(operation.move),
+        "geometry": (
+            None if operation.geometry is None else pair_to_json(operation.geometry)
+        ),
+    }
+
+
+def edit_operation_from_json(value: object) -> EditOperation:
+    data = _dict(value, "edit_operation")
+    kind = _str(data, "kind")
+    if kind not in ("apply", "undo", "reset", "reparent"):
+        raise ValueError("unknown edit operation kind")
+    move = data.get("move")
+    geometry = data.get("geometry")
+    return EditOperation(
+        kind=cast(Literal["apply", "undo", "reset", "reparent"], kind),
+        move=None if move is None else move_from_json(move),
+        geometry=None if geometry is None else pair_from_json(geometry),
+    )
+
+
+def _incidental_to_json(value: Incidental) -> dict[str, object]:
+    return {
+        "rule": value.rule,
+        "region": rect_to_json(value.region),
+        "min_count": value.min_count,
+        "max_count": value.max_count,
+        "must_clear": value.must_clear,
+    }
+
+
+def _incidental_from_json(value: object) -> Incidental:
+    data = _dict(value, "incidental")
+    return Incidental(
+        rule=_str(data, "rule"),
+        region=rect_from_json(data["region"]),
+        min_count=_int(data, "min_count"),
+        max_count=_int(data, "max_count"),
+        must_clear=_bool(data, "must_clear"),
+    )
+
+
+def target_to_json(value: Target) -> dict[str, object]:
+    return {
+        "target_id": value.target_id,
+        "rule": value.rule,
+        "layer": value.layer,
+        "datatype": value.datatype,
+        "window": rect_to_json(value.window),
+        "interval": interval_to_json(value.interval),
+        "min_count": value.min_count,
+        "max_count": value.max_count,
+        "tolerance_dbu": value.tolerance_dbu,
+        "allowed_incidental": [
+            _incidental_to_json(item) for item in value.allowed_incidental
+        ],
+        "object_roles": list(value.object_roles),
+        "relation": value.relation,
+        "axis": value.axis,
+        "expect": value.expect,
+        "match_policy": value.match_policy,
+        "completion": value.completion,
+    }
+
+
+def target_from_json(value: object) -> Target:
+    data = _dict(value, "target")
+    roles = _list(data, "object_roles")
+    if len(roles) != 2 or not all(isinstance(part, str) for part in roles):
+        raise ValueError("object_roles must be two role names")
+    return Target(
+        target_id=_str(data, "target_id"),
+        rule=_str(data, "rule"),
+        layer=_int(data, "layer"),
+        datatype=_int(data, "datatype"),
+        window=rect_from_json(data["window"]),
+        interval=interval_from_json(data["interval"]),
+        min_count=_int(data, "min_count"),
+        max_count=_int(data, "max_count"),
+        tolerance_dbu=_int(data, "tolerance_dbu"),
+        allowed_incidental=tuple(
+            _incidental_from_json(item) for item in _list(data, "allowed_incidental")
+        ),
+        object_roles=(cast(str, roles[0]), cast(str, roles[1])),
+        relation=_str(data, "relation"),
+        axis=_str(data, "axis"),
+        expect=_str(data, "expect"),
+        match_policy=_str(data, "match_policy"),
+        completion=_str(data, "completion"),
+    )
+
+
+def _grant_to_json(value: Grant) -> dict[str, object]:
+    return {
+        "owner": value.owner,
+        "definition": value.definition,
+        "layer": value.layer,
+        "datatype": value.datatype,
+        "action": value.action,
+        "placements": list(value.placements),
+    }
+
+
+def _grant_from_json(value: object) -> Grant:
+    data = _dict(value, "grant")
+    placements = _list(data, "placements")
+    if not all(isinstance(item, str) for item in placements):
+        raise ValueError("placements must be strings")
+    return Grant(
+        owner=_str(data, "owner"),
+        definition=_str(data, "definition"),
+        layer=_int(data, "layer"),
+        datatype=_int(data, "datatype"),
+        action=_str(data, "action"),
+        placements=tuple(cast(list[str], placements)),
+    )
+
+
+def _grid_to_json(value: Grid) -> dict[str, object]:
+    return {
+        "dbu_pm": value.dbu_pm,
+        "step": value.step,
+        "origin_x": value.origin_x,
+        "origin_y": value.origin_y,
+        "rounding": value.rounding,
+    }
+
+
+def _grid_from_json(value: object) -> Grid:
+    data = _dict(value, "grid")
+    return Grid(
+        dbu_pm=_int(data, "dbu_pm"),
+        step=_int(data, "step"),
+        origin_x=_int(data, "origin_x"),
+        origin_y=_int(data, "origin_y"),
+        rounding=_str(data, "rounding"),
+    )
+
+
+def _budget_to_json(value: Budget) -> dict[str, object]:
+    return {
+        "max_actions": value.max_actions,
+        "max_drc": value.max_drc,
+        "timeout_s": value.timeout_s,
+    }
+
+
+def _budget_from_json(value: object) -> Budget:
+    data = _dict(value, "budget")
+    return Budget(
+        max_actions=_int(data, "max_actions"),
+        max_drc=_int(data, "max_drc"),
+        timeout_s=_int(data, "timeout_s"),
+    )
+
+
+def task_to_json(value: Task) -> dict[str, object]:
+    return {
+        "run_id": value.run_id,
+        "batch_id": value.batch_id,
+        "task_id": value.task_id,
+        "revision": value.revision,
+        "family_id": value.family_id,
+        "root_seed": value.root_seed,
+    }
+
+
+def task_from_json(value: object) -> Task:
+    data = _dict(value, "task")
+    return Task(
+        run_id=_str(data, "run_id"),
+        batch_id=_str(data, "batch_id"),
+        task_id=_str(data, "task_id"),
+        revision=_int(data, "revision"),
+        family_id=_str(data, "family_id"),
+        root_seed=_int(data, "root_seed"),
+    )
+
+
+def _profile_to_json(value: PairProfile) -> dict[str, object]:
+    return {
+        "cell_id": value.cell_id,
+        "template_version": value.template_version,
+        "sampler_version": value.sampler_version,
+        "source": value.source,
+        "source_license": value.source_license,
+        "material_digest": value.material_digest,
+        "grid": _grid_to_json(value.grid),
+        "rule_bundle": value.rule_bundle,
+        "top": value.top,
+        "layer": value.layer,
+        "datatype": value.datatype,
+        "rule": value.rule,
+        "tolerance_dbu": value.tolerance_dbu,
+        "grant": _grant_to_json(value.grant),
+        "partitions": list(value.partitions),
+        "bounds": rect_to_json(value.bounds),
+        "max_dx": value.max_dx,
+        "budget": _budget_to_json(value.budget),
+        "allowed_incidental": [
+            _incidental_to_json(item) for item in value.allowed_incidental
+        ],
+    }
+
+
+def _profile_from_json(value: object) -> PairProfile:
+    data = _dict(value, "profile")
+    partitions = _list(data, "partitions")
+    if len(partitions) != 2 or not all(isinstance(item, str) for item in partitions):
+        raise ValueError("partitions must be two strings")
+    return PairProfile(
+        cell_id=_str(data, "cell_id"),
+        template_version=_str(data, "template_version"),
+        sampler_version=_str(data, "sampler_version"),
+        source=_str(data, "source"),
+        source_license=_str(data, "source_license"),
+        material_digest=_str(data, "material_digest"),
+        grid=_grid_from_json(data["grid"]),
+        rule_bundle=_str(data, "rule_bundle"),
+        top=_str(data, "top"),
+        layer=_int(data, "layer"),
+        datatype=_int(data, "datatype"),
+        rule=_str(data, "rule"),
+        tolerance_dbu=_int(data, "tolerance_dbu"),
+        grant=_grant_from_json(data["grant"]),
+        partitions=(cast(str, partitions[0]), cast(str, partitions[1])),
+        bounds=rect_from_json(data["bounds"]),
+        max_dx=_int(data, "max_dx"),
+        budget=_budget_from_json(data["budget"]),
+        allowed_incidental=tuple(
+            _incidental_from_json(item) for item in _list(data, "allowed_incidental")
+        ),
+    )
+
+
+def case_to_json(value: PairCase) -> dict[str, object]:
+    return {
+        "task": task_to_json(value.task),
+        "profile": _profile_to_json(value.profile),
+        "sample_seed": value.sample_seed,
+        "baseline": pair_to_json(value.baseline),
+        "initial": pair_to_json(value.initial),
+        "dx": value.dx,
+        "target": target_to_json(value.target),
+        "fixed_roles": list(value.fixed_roles),
+        "check_scope": value.check_scope,
+        "solvability": value.solvability,
+        "acceptance": value.acceptance,
+        "snapshot": value.snapshot,
+        "read_policy": value.read_policy,
+        "retest_revisions": list(value.retest_revisions),
+    }
+
+
+def case_from_json(value: object) -> PairCase:
+    data = _dict(value, "case")
+    fixed_roles = _list(data, "fixed_roles")
+    retest = _list(data, "retest_revisions")
+    if not all(isinstance(item, str) for item in fixed_roles + retest):
+        raise ValueError("roles and revisions must be strings")
+    return PairCase(
+        task=task_from_json(data["task"]),
+        profile=_profile_from_json(data["profile"]),
+        sample_seed=_int(data, "sample_seed"),
+        baseline=pair_from_json(data["baseline"]),
+        initial=pair_from_json(data["initial"]),
+        dx=_int(data, "dx"),
+        target=target_from_json(data["target"]),
+        fixed_roles=tuple(cast(list[str], fixed_roles)),
+        check_scope=_str(data, "check_scope"),
+        solvability=_str(data, "solvability"),
+        acceptance=_str(data, "acceptance"),
+        snapshot=_str(data, "snapshot"),
+        read_policy=_str(data, "read_policy"),
+        retest_revisions=tuple(cast(list[str], retest)),
+    )
+
+
+def grid_policy_to_json(value: GridPolicy) -> dict[str, object]:
+    return {
+        "rule_bundle": value.rule_bundle,
+        "x_period": value.x_period,
+        "y_period": value.y_period,
+    }
+
+
+def grid_policy_from_json(value: object) -> GridPolicy:
+    data = _dict(value, "grid_policy")
+    return GridPolicy(
+        rule_bundle=_str(data, "rule_bundle"),
+        x_period=_int(data, "x_period"),
+        y_period=_int(data, "y_period"),
+    )
+
+
+def location_to_json(value: Location) -> list[str]:
+    return [value.rule, value.key]
+
+
+def location_from_json(value: object) -> Location:
+    if not isinstance(value, list) or len(value) != 2 or not all(
+        isinstance(item, str) for item in value
+    ):
+        raise ValueError("location must be [rule, key]")
+    return Location(cast(str, value[0]), cast(str, value[1]))
+
+
+def policy_to_json(policy: Policy) -> dict[str, object]:
+    return {
+        "strategy": policy.strategy,
+        "targets": [location_to_json(item) for item in policy.targets],
+        "assigned": (
+            None
+            if policy.assigned is None
+            else [location_to_json(item) for item in policy.assigned]
+        ),
+    }
+
+
+def policy_from_json(value: object) -> Policy:
+    data = _dict(value, "policy")
+    strategy = _str(data, "strategy")
+    if strategy not in ("target_strict", "block_progress"):
+        raise ValueError("unknown policy strategy")
+    targets = tuple(location_from_json(item) for item in _list(data, "targets"))
+    raw_assigned = data.get("assigned")
+    assigned = None
+    if raw_assigned is not None:
+        if not isinstance(raw_assigned, list):
+            raise ValueError("assigned must be an array or null")
+        assigned = tuple(
+            location_from_json(item) for item in cast(list[object], raw_assigned)
+        )
+    return Policy(
+        strategy=cast(Literal["target_strict", "block_progress"], strategy),
+        targets=targets,
+        assigned=assigned,
+    )
+
+
+def marker_fact_to_json(value: MarkerFact) -> list[object]:
+    return [value.rule, value.key, value.multiplicity]
+
+
+def marker_fact_from_json(value: object) -> MarkerFact:
+    if not isinstance(value, list) or len(value) != 3:
+        raise ValueError("marker fact must be [rule, key, multiplicity]")
+    rule, key, multiplicity = value
+    if not isinstance(rule, str) or not isinstance(key, str):
+        raise ValueError("marker fact rule/key must be strings")
+    if type(multiplicity) is not int:
+        raise ValueError("marker fact multiplicity must be an integer")
+    return MarkerFact(rule, key, multiplicity)
+
+
+def verification_to_json(value: Verification) -> dict[str, object]:
+    return {
+        "status": value.status,
+        "reason": value.reason,
+        "parent_digest": value.parent_digest,
+        "candidate_digest": value.candidate_digest,
+        "revision": value.revision,
+        "action_sha256": value.action_sha256,
+        "verification_id": value.verification_id,
+        "report_sha256": value.report_sha256,
+        "candidate_path": value.candidate_path,
+        "report_path": value.report_path,
+        "parent_verification_id": value.parent_verification_id,
+        "parent_report_sha256": value.parent_report_sha256,
+        "parent_gds_sha256": value.parent_gds_sha256,
+        "deck_sha256": value.deck_sha256,
+        "parent_deck_sha256": value.parent_deck_sha256,
+        "candidate_facts": (
+            None
+            if value.candidate_facts is None
+            else [marker_fact_to_json(item) for item in value.candidate_facts]
+        ),
+        "parent_facts": (
+            None
+            if value.parent_facts is None
+            else [marker_fact_to_json(item) for item in value.parent_facts]
+        ),
+        "hard_status": value.hard_status,
+        "hard_items": (
+            None
+            if value.hard_items is None
+            else [
+                [name, state, list(details)]
+                for name, state, details in value.hard_items
+            ]
+        ),
+        "catalog": None if value.catalog is None else list(value.catalog),
+    }
+
+
+def verification_from_json(value: object) -> Verification:
+    data = _dict(value, "verification")
+    status = _str(data, "status")
+    if status not in ("VERIFIED", "UNVERIFIED", "INVALID"):
+        raise ValueError("unknown verification status")
+    hard_status = _opt_str(data, "hard_status")
+    if hard_status is not None and hard_status not in ("PASSED", "REJECTED", "UNVERIFIED"):
+        raise ValueError("unknown hard status")
+    raw_candidate = data.get("candidate_facts")
+    raw_parent = data.get("parent_facts")
+    facts_candidate = None
+    if raw_candidate is not None:
+        if not isinstance(raw_candidate, list):
+            raise ValueError("candidate_facts must be an array or null")
+        facts_candidate = tuple(
+            marker_fact_from_json(item) for item in cast(list[object], raw_candidate)
+        )
+    facts_parent = None
+    if raw_parent is not None:
+        if not isinstance(raw_parent, list):
+            raise ValueError("parent_facts must be an array or null")
+        facts_parent = tuple(
+            marker_fact_from_json(item) for item in cast(list[object], raw_parent)
+        )
+    raw_items = data.get("hard_items")
+    items = None
+    if raw_items is not None:
+        if not isinstance(raw_items, list):
+            raise ValueError("hard_items must be an array or null")
+        parsed: list[tuple[str, Literal["PASSED", "REJECTED", "UNVERIFIED"], tuple[str, ...]]] = []
+        for raw in cast(list[object], raw_items):
+            if not isinstance(raw, list) or len(raw) != 3:
+                raise ValueError("hard item must be [name, state, details]")
+            name, state, details = raw
+            if not isinstance(name, str) or state not in ("PASSED", "REJECTED", "UNVERIFIED"):
+                raise ValueError("invalid hard item")
+            if not isinstance(details, list) or not all(
+                isinstance(part, str) for part in details
+            ):
+                raise ValueError("invalid hard item details")
+            parsed.append(
+                (
+                    name,
+                    cast(Literal["PASSED", "REJECTED", "UNVERIFIED"], state),
+                    tuple(cast(list[str], details)),
+                )
+            )
+        items = tuple(parsed)
+    raw_catalog = data.get("catalog")
+    catalog = None
+    if raw_catalog is not None:
+        if not isinstance(raw_catalog, list) or not all(
+            isinstance(item, str) for item in raw_catalog
+        ):
+            raise ValueError("catalog must be a string array or null")
+        catalog = tuple(cast(list[str], raw_catalog))
+    return Verification(
+        status=cast(Literal["VERIFIED", "UNVERIFIED", "INVALID"], status),
+        reason=_str(data, "reason"),
+        parent_digest=_opt_str(data, "parent_digest"),
+        candidate_digest=_opt_str(data, "candidate_digest"),
+        revision=_opt_str(data, "revision"),
+        action_sha256=_opt_str(data, "action_sha256"),
+        verification_id=_opt_str(data, "verification_id"),
+        report_sha256=_opt_str(data, "report_sha256"),
+        candidate_path=_opt_str(data, "candidate_path"),
+        report_path=_opt_str(data, "report_path"),
+        parent_verification_id=_opt_str(data, "parent_verification_id"),
+        parent_report_sha256=_opt_str(data, "parent_report_sha256"),
+        parent_gds_sha256=_opt_str(data, "parent_gds_sha256"),
+        deck_sha256=_opt_str(data, "deck_sha256"),
+        parent_deck_sha256=_opt_str(data, "parent_deck_sha256"),
+        candidate_facts=facts_candidate,
+        parent_facts=facts_parent,
+        hard_status=(
+            None
+            if hard_status is None
+            else cast(Literal["PASSED", "REJECTED", "UNVERIFIED"], hard_status)
+        ),
+        hard_items=items,
+        catalog=catalog,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Runtime state records
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Original:
+    """Verified original image used when no candidate was accepted."""
+
+    gds_path: str
+    gds_sha256: str
+    report_path: str | None
+    report_sha256: str | None
+    needs_repair: bool = True
+
+
+@dataclass(frozen=True)
+class Accepted:
+    """One accepted candidate that advanced the parent pointer."""
+
+    event_id: str
+    parent_before: str
+    parent_after: str
+    revision: str
+    revision_after: str
+    candidate_digest: str
+    candidate_path: str
+    report_sha256: str | None
+    report_path: str | None
+    verification_id: str | None
+    action_sha256: str | None
+    verdict_reason: str
+    task_complete: bool
+
+
+@dataclass(frozen=True)
+class Failure:
+    """A refused, unverified, unrequested or conflicting submission kept for audit."""
+
+    event_id: str
+    status: ReceiptStatus
+    reason: str
+    request_digest: str | None
+    revision: str | None
+    candidate_digest: str | None
+
+
+@dataclass(frozen=True)
+class SubmitRequest:
+    """A top-level submit request. Programs may not call submit themselves."""
+
+    event_id: str
+    submit: bool
+    verification: Verification
+    source: Literal["runtime", "program"] = "runtime"
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """Settlement of one submit request; repeated identical requests return it."""
+
+    status: ReceiptStatus
+    event_id: str
+    request_digest: str
+    committed: bool
+    parent_digest: str
+    previous_parent: str | None
+    candidate_digest: str | None
+    revision: str | None
+    reason: str
+    exploration: bool = False
+
+
+def accepted_to_json(value: Accepted) -> dict[str, object]:
+    return {
+        "event_id": value.event_id,
+        "parent_before": value.parent_before,
+        "parent_after": value.parent_after,
+        "revision": value.revision,
+        "revision_after": value.revision_after,
+        "candidate_digest": value.candidate_digest,
+        "candidate_path": value.candidate_path,
+        "report_sha256": value.report_sha256,
+        "report_path": value.report_path,
+        "verification_id": value.verification_id,
+        "action_sha256": value.action_sha256,
+        "verdict_reason": value.verdict_reason,
+        "task_complete": value.task_complete,
+    }
+
+
+def failure_to_json(value: Failure) -> dict[str, object]:
+    return {
+        "event_id": value.event_id,
+        "status": value.status,
+        "reason": value.reason,
+        "request_digest": value.request_digest,
+        "revision": value.revision,
+        "candidate_digest": value.candidate_digest,
+    }
+
+
+def receipt_to_json(value: Receipt) -> dict[str, object]:
+    return {
+        "status": value.status,
+        "event_id": value.event_id,
+        "request_digest": value.request_digest,
+        "committed": value.committed,
+        "parent_digest": value.parent_digest,
+        "previous_parent": value.previous_parent,
+        "candidate_digest": value.candidate_digest,
+        "revision": value.revision,
+        "reason": value.reason,
+        "exploration": value.exploration,
+    }
+
+
+def original_to_json(value: Original) -> dict[str, object]:
+    return {
+        "gds_path": value.gds_path,
+        "gds_sha256": value.gds_sha256,
+        "report_path": value.report_path,
+        "report_sha256": value.report_sha256,
+        "needs_repair": value.needs_repair,
+    }
+
+
+def _file_digest(path: Path) -> str | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        return sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _request_digest(request: SubmitRequest) -> str:
+    verification = request.verification
+    payload = {
+        "event_id": request.event_id,
+        "submit": request.submit,
+        "source": request.source,
+        "verification_status": verification.status,
+        "parent_digest": verification.parent_digest,
+        "candidate_digest": verification.candidate_digest,
+        "revision": verification.revision,
+        "report_sha256": verification.report_sha256,
+        "action_sha256": verification.action_sha256,
+        "verification_id": verification.verification_id,
+        "lock_digest": verification.lock_digest,
+    }
+    return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _artifact_problem(verification: Verification) -> tuple[ReceiptStatus, str] | None:
+    pairs = (
+        (verification.candidate_path, verification.candidate_digest, "candidate"),
+        (verification.report_path, verification.report_sha256, "report"),
+    )
+    for path_value, expected, label in pairs:
+        if not isinstance(path_value, str) or not path_value.strip():
+            return "UNVERIFIED", f"missing {label} artifact reference"
+        if not isinstance(expected, str) or not _DIGEST.fullmatch(expected):
+            return "UNVERIFIED", f"missing {label} artifact digest"
+        digest = _file_digest(Path(path_value))
+        if digest is None:
+            return "UNVERIFIED", f"missing {label} artifact"
+        if digest != expected:
+            return "INVALID", f"{label} artifact changed"
+    return None
+
+
+class LayoutState:
+    """Single-writer repair/exploration state persisted as an ordered archive."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        mode: Mode,
+        policy: Policy,
+        draft: DraftState,
+        original: Original,
+        metadata: Mapping[str, object] | None = None,
+    ) -> None:
+        if mode not in ("repair", "exploration"):
+            raise ValueError("unknown layout mode")
+        if not isinstance(root, Path):
+            raise ValueError("root must be a Path")
+        if not isinstance(draft, DraftState) or not isinstance(policy, Policy):
+            raise ValueError("expected draft state and policy")
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if (root / "manifest.json").exists():
+            raise FileExistsError("archive already initialized")
+        self._lock = Lock()
+        self._root = root
+        self._events = root / "events"
+        self._events.mkdir(mode=0o700)
+        self._mode = mode
+        self._policy = policy
+        self._draft = draft
+        self._original = original
+        self._metadata = dict(metadata or {})
+        self._accepted: list[Accepted] = []
+        self._failures: list[Failure] = []
+        self._receipts: dict[str, Receipt] = {}
+        self._seq = 0
+        manifest = {
+            "schema": _ARCHIVE_SCHEMA,
+            "mode": mode,
+            "policy": policy_to_json(policy),
+            "origin": case_to_json(draft.origin),
+            "original": original_to_json(original),
+            "xor_limit_dbu2": draft.xor_limit_dbu2,
+            "metadata": self._metadata,
+        }
+        self._atomic(root / "manifest.json", manifest)
+        self._write_state(draft, [], [], 0)
+
+    # -- read-only properties ------------------------------------------------
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    @property
+    def mode(self) -> Mode:
+        return self._mode
+
+    @property
+    def policy(self) -> Policy:
+        return self._policy
+
+    @property
+    def draft(self) -> DraftState:
+        return self._draft
+
+    @property
+    def original(self) -> Original:
+        return self._original
+
+    @property
+    def parent_digest(self) -> str:
+        return self._draft.accepted_digest
+
+    @property
+    def accepted(self) -> tuple[Accepted, ...]:
+        return tuple(self._accepted)
+
+    @property
+    def failures(self) -> tuple[Failure, ...]:
+        return tuple(self._failures)
+
+    @property
+    def receipts(self) -> Mapping[str, Receipt]:
+        return dict(self._receipts)
+
+    @property
+    def metadata(self) -> Mapping[str, object]:
+        return dict(self._metadata)
+
+    # -- persistence ---------------------------------------------------------
+
+    def _atomic(self, path: Path, payload: object) -> None:
+        raw = json.dumps(payload, sort_keys=True, allow_nan=False).encode() + b"\n"
+        temp = path.with_name(f".{path.name}.tmp")
+        with temp.open("wb") as stream:
+            stream.write(raw)
+        os.replace(temp, path)
+
+    def _state_payload(
+        self,
+        draft: DraftState,
+        accepted: list[Accepted],
+        failures: list[Failure],
+        seq: int,
+    ) -> dict[str, object]:
+        return {
+            "schema": _STATE_SCHEMA,
+            "parent_digest": draft.accepted_digest,
+            "revision": draft.revision,
+            "sequence": draft.sequence,
+            "accepted": [accepted_to_json(item) for item in accepted],
+            "failures": [failure_to_json(item) for item in failures],
+            "events": seq,
+        }
+
+    def _write_state(
+        self,
+        draft: DraftState,
+        accepted: list[Accepted],
+        failures: list[Failure],
+        seq: int,
+    ) -> None:
+        self._atomic(
+            self._root / "state.json",
+            self._state_payload(draft, accepted, failures, seq),
+        )
+
+    def _transaction(
+        self,
+        *,
+        event_id: str,
+        kind: str,
+        data: dict[str, object],
+        recorded: dict[str, object],
+        draft: DraftState,
+        accepted: list[Accepted],
+        failures: list[Failure],
+    ) -> int:
+        seq = self._seq + 1
+        event = {
+            "seq": seq,
+            "event_id": event_id,
+            "kind": kind,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "data": data,
+            "recorded": recorded,
+        }
+        event_path = self._events / f"{seq:04d}.json"
+        temp_event = self._root / f".{seq:04d}.json.tmp"
+        temp_state = self._root / ".state.json.tmp"
+        state_raw = (
+            json.dumps(
+                self._state_payload(draft, accepted, failures, seq),
+                sort_keys=True,
+                allow_nan=False,
+            ).encode()
+            + b"\n"
+        )
+        event_raw = (
+            json.dumps(event, sort_keys=True, allow_nan=False).encode() + b"\n"
+        )
+        replaced = False
+        try:
+            with temp_event.open("wb") as stream:
+                stream.write(event_raw)
+            with temp_state.open("wb") as stream:
+                stream.write(state_raw)
+            os.replace(temp_event, event_path)
+            replaced = True
+            os.replace(temp_state, self._root / "state.json")
+        except OSError:
+            for leftover in (temp_event, temp_state):
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
+            if replaced:
+                try:
+                    event_path.unlink()
+                except OSError:
+                    pass
+            raise
+        self._seq = seq
+        return seq
+
+    def record_event(
+        self,
+        kind: str,
+        event_id: str,
+        data: Mapping[str, object],
+        recorded: Mapping[str, object],
+    ) -> int:
+        """Append an orchestrator event (admission, fees, scene) to the archive."""
+        with self._lock:
+            seq = self._transaction(
+                event_id=event_id,
+                kind=kind,
+                data=dict(data),
+                recorded=dict(recorded),
+                draft=self._draft,
+                accepted=list(self._accepted),
+                failures=list(self._failures),
+            )
+            return seq
+
+    # -- draft revisions -----------------------------------------------------
+
+    def revise(self, operation: EditOperation, *, event_id: str) -> DraftState:
+        """Apply one tool-level draft operation and record it in the archive."""
+        with self._lock:
+            try:
+                new_draft = revise_draft(self._draft, operation)
+            except EditRejected as exc:
+                failure = Failure(
+                    event_id=event_id,
+                    status="REJECTED",
+                    reason=f"edit rejected: {exc}",
+                    request_digest=None,
+                    revision=self._draft.revision,
+                    candidate_digest=None,
+                )
+                failures = [*self._failures, failure]
+                recorded = {
+                    "accepted": False,
+                    "reason": str(exc),
+                    "revision": self._draft.revision,
+                    "accepted_digest": self._draft.accepted_digest,
+                    "sequence": self._draft.sequence,
+                }
+                try:
+                    self._transaction(
+                        event_id=event_id,
+                        kind="draft",
+                        data={
+                            "operation": edit_operation_to_json(operation),
+                            "before_revision": self._draft.revision,
+                        },
+                        recorded=recorded,
+                        draft=self._draft,
+                        accepted=list(self._accepted),
+                        failures=failures,
+                    )
+                except OSError:
+                    pass
+                self._failures = failures
+                raise EditRejected(str(exc), exc.state) from exc
+            recorded = {
+                "accepted": True,
+                "revision": new_draft.revision,
+                "accepted_digest": new_draft.accepted_digest,
+                "sequence": new_draft.sequence,
+            }
+            self._transaction(
+                event_id=event_id,
+                kind="draft",
+                data={
+                    "operation": edit_operation_to_json(operation),
+                    "before_revision": self._draft.revision,
+                    "geometry": pair_to_json(new_draft.geometry),
+                },
+                recorded=recorded,
+                draft=new_draft,
+                accepted=list(self._accepted),
+                failures=list(self._failures),
+            )
+            self._draft = new_draft
+            return new_draft
+
+    # -- submission ----------------------------------------------------------
+
+    def _interrupted(
+        self, request: SubmitRequest, digest: str, exc: OSError
+    ) -> Receipt:
+        return Receipt(
+            status="INVALID",
+            event_id=request.event_id,
+            request_digest=digest,
+            committed=False,
+            parent_digest=self._draft.accepted_digest,
+            previous_parent=None,
+            candidate_digest=request.verification.candidate_digest,
+            revision=request.verification.revision,
+            reason=f"commit interrupted: {exc}",
+            exploration=self._mode == "exploration",
+        )
+
+    def _settle(
+        self,
+        request: SubmitRequest,
+        receipt: Receipt,
+        *,
+        failure: Failure | None,
+        keep_receipt: bool,
+    ) -> Receipt:
+        """Persist one outcome, then update in-memory settlement state."""
+        failures = (
+            list(self._failures)
+            if failure is None
+            else [*self._failures, failure]
+        )
+        receipts = dict(self._receipts)
+        if keep_receipt:
+            receipts[request.event_id] = receipt
+        data = {
+            "event_id": request.event_id,
+            "submit": request.submit,
+            "source": request.source,
+            "request_digest": receipt.request_digest,
+            "verification": verification_to_json(request.verification),
+        }
+        try:
+            self._transaction(
+                event_id=request.event_id,
+                kind="submit",
+                data=data,
+                recorded=receipt_to_json(receipt),
+                draft=self._draft,
+                accepted=list(self._accepted),
+                failures=failures,
+            )
+        except OSError as exc:
+            return self._interrupted(request, receipt.request_digest, exc)
+        self._failures = failures
+        self._receipts = receipts
+        return receipt
+
+    def _submit(self, request: SubmitRequest) -> Receipt:
+        with self._lock:
+            if not isinstance(request.event_id, str) or not request.event_id.strip():
+                raise ValueError("event_id must be a nonblank string")
+            if type(request.submit) is not bool:
+                raise ValueError("submit must be a boolean")
+            if request.source not in ("runtime", "program"):
+                raise ValueError("unknown submit source")
+            digest = _request_digest(request)
+            parent = self._draft.accepted_digest
+            verification = request.verification
+
+            def make_receipt(
+                status: ReceiptStatus,
+                reason: str,
+                *,
+                committed: bool = False,
+                previous_parent: str | None = None,
+                parent_value: str | None = None,
+                exploration: bool | None = None,
+            ) -> Receipt:
+                return Receipt(
+                    status=status,
+                    event_id=request.event_id,
+                    request_digest=digest,
+                    committed=committed,
+                    parent_digest=parent if parent_value is None else parent_value,
+                    previous_parent=previous_parent,
+                    candidate_digest=verification.candidate_digest,
+                    revision=verification.revision,
+                    reason=reason,
+                    exploration=(
+                        self._mode == "exploration"
+                        if exploration is None
+                        else exploration
+                    ),
+                )
+
+            def settle(
+                receipt: Receipt,
+                *,
+                keep_receipt: bool,
+                failure_status: ReceiptStatus | None = None,
+            ) -> Receipt:
+                failure = None
+                if failure_status is not None:
+                    failure = Failure(
+                        event_id=request.event_id,
+                        status=failure_status,
+                        reason=receipt.reason,
+                        request_digest=digest,
+                        revision=verification.revision,
+                        candidate_digest=verification.candidate_digest,
+                    )
+                return self._settle(
+                    request, receipt, failure=failure, keep_receipt=keep_receipt
+                )
+
+            def refuse(status: ReceiptStatus, reason: str) -> Receipt:
+                return settle(
+                    make_receipt(status, reason),
+                    keep_receipt=True,
+                    failure_status=status,
+                )
+
+            if request.event_id in self._receipts:
+                old = self._receipts[request.event_id]
+                if old.request_digest == digest:
+                    return old
+                return settle(
+                    make_receipt("REJECTED", "event id reused with different content"),
+                    keep_receipt=False,
+                    failure_status="REJECTED",
+                )
+            if request.source == "program":
+                return settle(
+                    make_receipt("REJECTED", "program cannot submit"),
+                    keep_receipt=True,
+                    failure_status="REJECTED",
+                )
+            if not request.submit:
+                return settle(
+                    make_receipt("NOT_REQUESTED", "commit not requested"),
+                    keep_receipt=True,
+                    failure_status="NOT_REQUESTED",
+                )
+            if verification.status != "VERIFIED":
+                early = judge(verification, self._policy)
+                if self._mode == "exploration":
+                    return settle(
+                        make_receipt(
+                            "SIMULATED",
+                            f"simulated {early.decision}: {early.reason}",
+                            exploration=True,
+                        ),
+                        keep_receipt=True,
+                    )
+                status: ReceiptStatus = (
+                    "UNVERIFIED" if early.decision == "UNVERIFIED" else "INVALID"
+                )
+                return refuse(status, early.reason or verification.reason)
+            if verification.parent_digest != parent:
+                return refuse("REJECTED", "stale parent")
+            if verification.revision != self._draft.revision:
+                return refuse("REJECTED", "draft edited after verification")
+            problem = _artifact_problem(verification)
+            if problem is not None:
+                return refuse(problem[0], problem[1])
+            verdict = judge(verification, self._policy)
+            if self._mode == "exploration":
+                return settle(
+                    make_receipt(
+                        "SIMULATED",
+                        f"simulated {verdict.decision}: {verdict.reason}",
+                        exploration=True,
+                    ),
+                    keep_receipt=True,
+                )
+            if verdict.decision != "ADVANCE":
+                status = (
+                    "UNVERIFIED"
+                    if verdict.decision == "UNVERIFIED"
+                    else "INVALID"
+                    if verdict.decision == "INVALID"
+                    else "REJECTED"
+                )
+                return refuse(status, verdict.reason)
+            try:
+                new_draft = revise_draft(
+                    self._draft,
+                    EditOperation(kind="reparent", geometry=self._draft.geometry),
+                )
+            except EditRejected as exc:
+                return refuse("REJECTED", f"reparent rejected: {exc}")
+            accepted_record = Accepted(
+                event_id=request.event_id,
+                parent_before=parent,
+                parent_after=new_draft.accepted_digest,
+                revision=verification.revision or self._draft.revision,
+                revision_after=new_draft.revision,
+                candidate_digest=verification.candidate_digest or "",
+                candidate_path=verification.candidate_path or "",
+                report_sha256=verification.report_sha256,
+                report_path=verification.report_path,
+                verification_id=verification.verification_id,
+                action_sha256=verification.action_sha256,
+                verdict_reason=verdict.reason,
+                task_complete=verdict.task_complete,
+            )
+            accepted_so_far = [*self._accepted, accepted_record]
+            receipt = make_receipt(
+                "ACCEPTED",
+                verdict.reason,
+                committed=True,
+                previous_parent=parent,
+                parent_value=new_draft.accepted_digest,
+                exploration=False,
+            )
+            data = {
+                "event_id": request.event_id,
+                "submit": True,
+                "source": request.source,
+                "request_digest": digest,
+                "verification": verification_to_json(verification),
+            }
+            try:
+                self._transaction(
+                    event_id=request.event_id,
+                    kind="submit",
+                    data=data,
+                    recorded=receipt_to_json(receipt),
+                    draft=new_draft,
+                    accepted=accepted_so_far,
+                    failures=list(self._failures),
+                )
+            except OSError as exc:
+                return self._interrupted(request, digest, exc)
+            self._draft = new_draft
+            self._accepted = accepted_so_far
+            self._receipts = {**self._receipts, request.event_id: receipt}
+            return receipt
+
+
+def submit(state: LayoutState, request: SubmitRequest) -> Receipt:
+    """Validate and atomically apply one top-level submit request."""
+    if not isinstance(state, LayoutState) or not isinstance(request, SubmitRequest):
+        raise ValueError("expected LayoutState and SubmitRequest")
+    return state._submit(request)
