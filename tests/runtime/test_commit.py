@@ -204,7 +204,7 @@ def test_idempotent(tmp_path: Path) -> None:
     assert state_doc["parent_digest"] == receipt.parent_digest
     assert len(state_doc["accepted"]) == 1 and state_doc["events"] == 1
     manifest = json.loads((root / "manifest.json").read_text())
-    assert manifest["schema"] == "rsi-eda-runtime-archive-v1"
+    assert manifest["schema"] == "rsi-eda-runtime-archive-v2"
     assert manifest["mode"] == "repair" and manifest["metadata"] == {"task": "m16"}
     assert case_from_json(manifest["origin"]) == draft.origin
     assert policy_from_json(manifest["policy"]) == state.policy

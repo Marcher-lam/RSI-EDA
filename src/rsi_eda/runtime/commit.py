@@ -40,7 +40,7 @@ ReceiptStatus = Literal[
     "ACCEPTED", "REJECTED", "UNVERIFIED", "INVALID", "SIMULATED", "NOT_REQUESTED"
 ]
 _DIGEST = re.compile("[0-9a-f]{64}")
-_ARCHIVE_SCHEMA = "rsi-eda-runtime-archive-v1"
+_ARCHIVE_SCHEMA = "rsi-eda-runtime-archive-v2"
 _STATE_SCHEMA = "rsi-eda-runtime-state-v1"
 
 
@@ -161,7 +161,7 @@ def edit_operation_from_json(value: object) -> EditOperation:
     )
 
 
-def _incidental_to_json(value: Incidental) -> dict[str, object]:
+def incidental_to_json(value: Incidental) -> dict[str, object]:
     return {
         "rule": value.rule,
         "region": rect_to_json(value.region),
@@ -171,7 +171,7 @@ def _incidental_to_json(value: Incidental) -> dict[str, object]:
     }
 
 
-def _incidental_from_json(value: object) -> Incidental:
+def incidental_from_json(value: object) -> Incidental:
     data = _dict(value, "incidental")
     return Incidental(
         rule=_str(data, "rule"),
@@ -194,7 +194,7 @@ def target_to_json(value: Target) -> dict[str, object]:
         "max_count": value.max_count,
         "tolerance_dbu": value.tolerance_dbu,
         "allowed_incidental": [
-            _incidental_to_json(item) for item in value.allowed_incidental
+            incidental_to_json(item) for item in value.allowed_incidental
         ],
         "object_roles": list(value.object_roles),
         "relation": value.relation,
@@ -221,7 +221,7 @@ def target_from_json(value: object) -> Target:
         max_count=_int(data, "max_count"),
         tolerance_dbu=_int(data, "tolerance_dbu"),
         allowed_incidental=tuple(
-            _incidental_from_json(item) for item in _list(data, "allowed_incidental")
+            incidental_from_json(item) for item in _list(data, "allowed_incidental")
         ),
         object_roles=(cast(str, roles[0]), cast(str, roles[1])),
         relation=_str(data, "relation"),
@@ -232,7 +232,7 @@ def target_from_json(value: object) -> Target:
     )
 
 
-def _grant_to_json(value: Grant) -> dict[str, object]:
+def grant_to_json(value: Grant) -> dict[str, object]:
     return {
         "owner": value.owner,
         "definition": value.definition,
@@ -243,7 +243,7 @@ def _grant_to_json(value: Grant) -> dict[str, object]:
     }
 
 
-def _grant_from_json(value: object) -> Grant:
+def grant_from_json(value: object) -> Grant:
     data = _dict(value, "grant")
     placements = _list(data, "placements")
     if not all(isinstance(item, str) for item in placements):
@@ -334,13 +334,13 @@ def _profile_to_json(value: PairProfile) -> dict[str, object]:
         "datatype": value.datatype,
         "rule": value.rule,
         "tolerance_dbu": value.tolerance_dbu,
-        "grant": _grant_to_json(value.grant),
+        "grant": grant_to_json(value.grant),
         "partitions": list(value.partitions),
         "bounds": rect_to_json(value.bounds),
         "max_dx": value.max_dx,
         "budget": _budget_to_json(value.budget),
         "allowed_incidental": [
-            _incidental_to_json(item) for item in value.allowed_incidental
+            incidental_to_json(item) for item in value.allowed_incidental
         ],
     }
 
@@ -364,13 +364,13 @@ def _profile_from_json(value: object) -> PairProfile:
         datatype=_int(data, "datatype"),
         rule=_str(data, "rule"),
         tolerance_dbu=_int(data, "tolerance_dbu"),
-        grant=_grant_from_json(data["grant"]),
+        grant=grant_from_json(data["grant"]),
         partitions=(cast(str, partitions[0]), cast(str, partitions[1])),
         bounds=rect_from_json(data["bounds"]),
         max_dx=_int(data, "max_dx"),
         budget=_budget_from_json(data["budget"]),
         allowed_incidental=tuple(
-            _incidental_from_json(item) for item in _list(data, "allowed_incidental")
+            incidental_from_json(item) for item in _list(data, "allowed_incidental")
         ),
     )
 
@@ -754,7 +754,7 @@ def file_digest(path: Path) -> str | None:
         return None
 
 
-def _request_digest(request: SubmitRequest) -> str:
+def request_digest(request: SubmitRequest) -> str:
     verification = request.verification
     payload = {
         "event_id": request.event_id,
@@ -772,7 +772,7 @@ def _request_digest(request: SubmitRequest) -> str:
     return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def _artifact_problem(verification: Verification) -> tuple[ReceiptStatus, str] | None:
+def artifact_problem(verification: Verification) -> tuple[ReceiptStatus, str] | None:
     pairs = (
         (verification.candidate_path, verification.candidate_digest, "candidate"),
         (verification.report_path, verification.report_sha256, "report"),
@@ -788,6 +788,147 @@ def _artifact_problem(verification: Verification) -> tuple[ReceiptStatus, str] |
         if digest != expected:
             return "INVALID", f"{label} artifact changed"
     return None
+
+
+
+@dataclass(frozen=True)
+class SubmitOutcome:
+    """Pure submit decision shared by the runtime and offline replay."""
+
+    receipt: Receipt
+    keep_receipt: bool
+    failed: bool
+    new_draft: DraftState | None = None
+    accepted: Accepted | None = None
+
+
+def evaluate_submit(
+    draft: DraftState,
+    policy: Policy,
+    mode: Mode,
+    request: SubmitRequest,
+    digest: str,
+    existing: Receipt | None,
+) -> SubmitOutcome:
+    """Decide one submit request without touching storage or the parent pointer."""
+    parent = draft.accepted_digest
+    verification = request.verification
+
+    def make(
+        status: ReceiptStatus,
+        reason: str,
+        *,
+        committed: bool = False,
+        previous_parent: str | None = None,
+        parent_value: str | None = None,
+        exploration: bool | None = None,
+    ) -> Receipt:
+        return Receipt(
+            status=status,
+            event_id=request.event_id,
+            request_digest=digest,
+            committed=committed,
+            parent_digest=parent if parent_value is None else parent_value,
+            previous_parent=previous_parent,
+            candidate_digest=verification.candidate_digest,
+            revision=verification.revision,
+            reason=reason,
+            exploration=(mode == "exploration" if exploration is None else exploration),
+        )
+
+    def outcome(
+        receipt: Receipt,
+        *,
+        keep: bool = True,
+        failed: bool = False,
+        new_draft: DraftState | None = None,
+        accepted: Accepted | None = None,
+    ) -> SubmitOutcome:
+        return SubmitOutcome(receipt, keep, failed, new_draft, accepted)
+
+    if existing is not None:
+        if existing.request_digest == digest:
+            return outcome(existing, keep=False)
+        return outcome(
+            make("REJECTED", "event id reused with different content"),
+            keep=False,
+            failed=True,
+        )
+    if request.source == "program":
+        return outcome(make("REJECTED", "program cannot submit"), failed=True)
+    if not request.submit:
+        return outcome(make("NOT_REQUESTED", "commit not requested"), failed=True)
+    if verification.status != "VERIFIED":
+        early = judge(verification, policy)
+        if mode == "exploration":
+            return outcome(
+                make(
+                    "SIMULATED",
+                    f"simulated {early.decision}: {early.reason}",
+                    exploration=True,
+                ),
+                failed=False,
+            )
+        status: ReceiptStatus = (
+            "UNVERIFIED" if early.decision == "UNVERIFIED" else "INVALID"
+        )
+        return outcome(make(status, early.reason or verification.reason), failed=True)
+    if verification.parent_digest != parent:
+        return outcome(make("REJECTED", "stale parent"), failed=True)
+    if verification.revision != draft.revision:
+        return outcome(make("REJECTED", "draft edited after verification"), failed=True)
+    problem = artifact_problem(verification)
+    if problem is not None:
+        return outcome(make(problem[0], problem[1]), failed=True)
+    verdict = judge(verification, policy)
+    if mode == "exploration":
+        return outcome(
+            make(
+                "SIMULATED",
+                f"simulated {verdict.decision}: {verdict.reason}",
+                exploration=True,
+            ),
+            failed=False,
+        )
+    if verdict.decision != "ADVANCE":
+        status = (
+            "UNVERIFIED"
+            if verdict.decision == "UNVERIFIED"
+            else "INVALID"
+            if verdict.decision == "INVALID"
+            else "REJECTED"
+        )
+        return outcome(make(status, verdict.reason), failed=True)
+    try:
+        new_draft = revise_draft(
+            draft, EditOperation(kind="reparent", geometry=draft.geometry)
+        )
+    except EditRejected as exc:
+        return outcome(make("REJECTED", f"reparent rejected: {exc}"), failed=True)
+    receipt = make(
+        "ACCEPTED",
+        verdict.reason,
+        committed=True,
+        previous_parent=parent,
+        parent_value=new_draft.accepted_digest,
+        exploration=False,
+    )
+    record = Accepted(
+        event_id=request.event_id,
+        parent_before=parent,
+        parent_after=new_draft.accepted_digest,
+        revision=verification.revision or draft.revision,
+        revision_after=new_draft.revision,
+        candidate_digest=verification.candidate_digest or "",
+        candidate_path=verification.candidate_path or "",
+        report_sha256=verification.report_sha256,
+        report_path=verification.report_path,
+        verification_id=verification.verification_id,
+        action_sha256=verification.action_sha256,
+        verdict_reason=verdict.reason,
+        task_complete=verdict.task_complete,
+    )
+    return outcome(receipt, keep=True, new_draft=new_draft, accepted=record)
 
 
 class LayoutState:
@@ -832,6 +973,17 @@ class LayoutState:
             "origin": case_to_json(draft.origin),
             "original": original_to_json(original),
             "xor_limit_dbu2": draft.xor_limit_dbu2,
+            "draft": {
+                "accepted_parent": pair_to_json(draft.accepted_parent),
+                "accepted_digest": draft.accepted_digest,
+                "geometry": pair_to_json(draft.geometry),
+                "history": [move_to_json(move) for move in draft.history],
+                "actions": [move_to_json(move) for move in draft.actions],
+                "sequence": draft.sequence,
+                "revision": draft.revision,
+                "log": list(draft.log),
+                "rejections": list(draft.rejections),
+            },
             "metadata": self._metadata,
         }
         self._atomic(root / "manifest.json", manifest)
@@ -1124,179 +1276,54 @@ class LayoutState:
                 raise ValueError("submit must be a boolean")
             if request.source not in ("runtime", "program"):
                 raise ValueError("unknown submit source")
-            digest = _request_digest(request)
-            parent = self._draft.accepted_digest
+            digest = request_digest(request)
+            existing = self._receipts.get(request.event_id)
+            outcome = evaluate_submit(
+                self._draft, self._policy, self._mode, request, digest, existing
+            )
+            receipt = outcome.receipt
             verification = request.verification
-
-            def make_receipt(
-                status: ReceiptStatus,
-                reason: str,
-                *,
-                committed: bool = False,
-                previous_parent: str | None = None,
-                parent_value: str | None = None,
-                exploration: bool | None = None,
-            ) -> Receipt:
-                return Receipt(
-                    status=status,
-                    event_id=request.event_id,
-                    request_digest=digest,
-                    committed=committed,
-                    parent_digest=parent if parent_value is None else parent_value,
-                    previous_parent=previous_parent,
-                    candidate_digest=verification.candidate_digest,
-                    revision=verification.revision,
-                    reason=reason,
-                    exploration=(
-                        self._mode == "exploration"
-                        if exploration is None
-                        else exploration
-                    ),
-                )
-
-            def settle(
-                receipt: Receipt,
-                *,
-                keep_receipt: bool,
-                failure_status: ReceiptStatus | None = None,
-            ) -> Receipt:
-                failure = None
-                if failure_status is not None:
-                    failure = Failure(
+            if existing is not None and existing.request_digest == digest:
+                return receipt
+            if outcome.new_draft is not None and outcome.accepted is not None:
+                new_draft = outcome.new_draft
+                accepted_so_far = [*self._accepted, outcome.accepted]
+                data = {
+                    "event_id": request.event_id,
+                    "submit": True,
+                    "source": request.source,
+                    "request_digest": digest,
+                    "verification": verification_to_json(verification),
+                }
+                try:
+                    self._transaction(
                         event_id=request.event_id,
-                        status=failure_status,
-                        reason=receipt.reason,
-                        request_digest=digest,
-                        revision=verification.revision,
-                        candidate_digest=verification.candidate_digest,
+                        kind="submit",
+                        data=data,
+                        recorded=receipt_to_json(receipt),
+                        draft=new_draft,
+                        accepted=accepted_so_far,
+                        failures=list(self._failures),
                     )
-                return self._settle(
-                    request, receipt, failure=failure, keep_receipt=keep_receipt
-                )
-
-            def refuse(status: ReceiptStatus, reason: str) -> Receipt:
-                return settle(
-                    make_receipt(status, reason),
-                    keep_receipt=True,
-                    failure_status=status,
-                )
-
-            if request.event_id in self._receipts:
-                old = self._receipts[request.event_id]
-                if old.request_digest == digest:
-                    return old
-                return settle(
-                    make_receipt("REJECTED", "event id reused with different content"),
-                    keep_receipt=False,
-                    failure_status="REJECTED",
-                )
-            if request.source == "program":
-                return settle(
-                    make_receipt("REJECTED", "program cannot submit"),
-                    keep_receipt=True,
-                    failure_status="REJECTED",
-                )
-            if not request.submit:
-                return settle(
-                    make_receipt("NOT_REQUESTED", "commit not requested"),
-                    keep_receipt=True,
-                    failure_status="NOT_REQUESTED",
-                )
-            if verification.status != "VERIFIED":
-                early = judge(verification, self._policy)
-                if self._mode == "exploration":
-                    return settle(
-                        make_receipt(
-                            "SIMULATED",
-                            f"simulated {early.decision}: {early.reason}",
-                            exploration=True,
-                        ),
-                        keep_receipt=True,
-                    )
-                status: ReceiptStatus = (
-                    "UNVERIFIED" if early.decision == "UNVERIFIED" else "INVALID"
-                )
-                return refuse(status, early.reason or verification.reason)
-            if verification.parent_digest != parent:
-                return refuse("REJECTED", "stale parent")
-            if verification.revision != self._draft.revision:
-                return refuse("REJECTED", "draft edited after verification")
-            problem = _artifact_problem(verification)
-            if problem is not None:
-                return refuse(problem[0], problem[1])
-            verdict = judge(verification, self._policy)
-            if self._mode == "exploration":
-                return settle(
-                    make_receipt(
-                        "SIMULATED",
-                        f"simulated {verdict.decision}: {verdict.reason}",
-                        exploration=True,
-                    ),
-                    keep_receipt=True,
-                )
-            if verdict.decision != "ADVANCE":
-                status = (
-                    "UNVERIFIED"
-                    if verdict.decision == "UNVERIFIED"
-                    else "INVALID"
-                    if verdict.decision == "INVALID"
-                    else "REJECTED"
-                )
-                return refuse(status, verdict.reason)
-            try:
-                new_draft = revise_draft(
-                    self._draft,
-                    EditOperation(kind="reparent", geometry=self._draft.geometry),
-                )
-            except EditRejected as exc:
-                return refuse("REJECTED", f"reparent rejected: {exc}")
-            accepted_record = Accepted(
-                event_id=request.event_id,
-                parent_before=parent,
-                parent_after=new_draft.accepted_digest,
-                revision=verification.revision or self._draft.revision,
-                revision_after=new_draft.revision,
-                candidate_digest=verification.candidate_digest or "",
-                candidate_path=verification.candidate_path or "",
-                report_sha256=verification.report_sha256,
-                report_path=verification.report_path,
-                verification_id=verification.verification_id,
-                action_sha256=verification.action_sha256,
-                verdict_reason=verdict.reason,
-                task_complete=verdict.task_complete,
-            )
-            accepted_so_far = [*self._accepted, accepted_record]
-            receipt = make_receipt(
-                "ACCEPTED",
-                verdict.reason,
-                committed=True,
-                previous_parent=parent,
-                parent_value=new_draft.accepted_digest,
-                exploration=False,
-            )
-            data = {
-                "event_id": request.event_id,
-                "submit": True,
-                "source": request.source,
-                "request_digest": digest,
-                "verification": verification_to_json(verification),
-            }
-            try:
-                self._transaction(
+                except OSError as exc:
+                    return self._interrupted(request, digest, exc)
+                self._draft = new_draft
+                self._accepted = accepted_so_far
+                self._receipts = {**self._receipts, request.event_id: receipt}
+                return receipt
+            failure = None
+            if outcome.failed:
+                failure = Failure(
                     event_id=request.event_id,
-                    kind="submit",
-                    data=data,
-                    recorded=receipt_to_json(receipt),
-                    draft=new_draft,
-                    accepted=accepted_so_far,
-                    failures=list(self._failures),
+                    status=receipt.status,
+                    reason=receipt.reason,
+                    request_digest=digest,
+                    revision=verification.revision,
+                    candidate_digest=verification.candidate_digest,
                 )
-            except OSError as exc:
-                return self._interrupted(request, digest, exc)
-            self._draft = new_draft
-            self._accepted = accepted_so_far
-            self._receipts = {**self._receipts, request.event_id: receipt}
-            return receipt
+            return self._settle(
+                request, receipt, failure=failure, keep_receipt=outcome.keep_receipt
+            )
 
 
 def submit(state: LayoutState, request: SubmitRequest) -> Receipt:
