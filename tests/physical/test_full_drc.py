@@ -1,5 +1,6 @@
 """Offline M04 contract. Only the external batch program is a stand-in."""
 
+import json
 import os
 import signal
 import subprocess
@@ -15,7 +16,7 @@ import klayout.rdb as rdb
 import pytest
 
 from rsi_eda.core.geometry import Interval, Rect
-from rsi_eda.physical.full_drc import check
+from rsi_eda.physical.full_drc import DockerConfig, check
 from rsi_eda.physical.pair_gds import BoundGds, PairLayout, round_trip
 from rsi_eda.physical.preflight import Preflight, ProbeRecord, ProcessProfile, probe
 from rsi_eda.runtime.budget import Charge, Ledger, Permit, reserve
@@ -466,3 +467,442 @@ subprocess.Popen([sys.executable, "-c", {descendant!r}, str(report)])
                 wait(process, timeout=5)
         finally:
             os.close(reader)
+
+
+# Docker's external JSON/CLI boundary, based on the version-only API probe.
+# No real Docker daemon or process deck is used by ordinary pytest.
+_DOCKER_CLIENT = r'''
+import hashlib, json, os, signal, subprocess, sys, time
+from pathlib import Path
+root = Path(__file__).parent
+args = sys.argv[1:]
+with (root / "docker-calls.jsonl").open("a") as stream:
+    stream.write(json.dumps(args) + "\n")
+state_file = root / "docker-state.json"
+state = json.loads(state_file.read_text()) if state_file.exists() else {}
+case = (root / "docker-case").read_text()
+def save():
+    state_file.write_text(json.dumps(state))
+if args[:2] == ["image", "inspect"]:
+    print("sha256:" + ("e" if case == "image" else "d") * 64)
+elif args[0] == "create":
+    name = args[args.index("--name") + 1]
+    entry = args.index("--entrypoint")
+    command = [args[entry + 1], *args[entry + 3:]]
+    cid = ("1" if "probe" in name else "2") * 64
+    mounts = []
+    for i, word in enumerate(args):
+        if word == "--mount":
+            fields = dict(v.split("=", 1) if "=" in v else (v, True)
+                          for v in args[i + 1].split(","))
+            mounts.append({"Type": "bind", "Source": fields["src"],
+                           "Destination": fields["dst"], "RW": not fields.get("readonly", False)})
+    assert args[args.index("--pull") + 1] == "never"
+    assert args[args.index("--network") + 1] == "none" and "--read-only" in args
+    assert args[args.index("--cpus") + 1] == "2"
+    assert args[args.index("--memory") + 1] == "2147483648"
+    state[cid] = {"Id": cid, "Name": "/" + name, "Image": args[entry + 2],
+        "Path": command[0], "Args": command[1:], "Mounts": mounts,
+        "Config": {"User": f"{os.getuid()}:{os.getgid()}"},
+        "HostConfig": {"NetworkMode": "none", "ReadonlyRootfs": True,
+            "NanoCpus": 2000000000, "Memory": 2147483648, "MemorySwap": 2147483648,
+            "PidsLimit": 128, "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"]},
+        "State": {"Status": "created", "Running": False, "OOMKilled": False,
+            "Dead": False, "ExitCode": 0, "Error": "", "StartedAt": "0001-01-01T00:00:00Z"}}
+    save()
+    if case == "partial-create":
+        print("lost create acknowledgement", file=sys.stderr)
+        sys.exit(1)
+    print(cid)
+elif args[0] == "inspect":
+    obj = state[args[-1]]
+    if "probe" not in obj["Name"]:
+        if case == "container-image": obj["Image"] = "sha256:" + "e" * 64
+        if case == "container-id": obj["Id"] = "f" * 64
+        if case == "mount-source": obj["Mounts"][0]["Source"] += ".other"
+        if case == "mount-writable": obj["Mounts"][0]["RW"] = True
+        if case == "command": obj["Args"] = ["-v"]
+        if case == "resources": obj["HostConfig"]["NanoCpus"] = 4000000000
+        if case == "user": obj["Config"]["User"] = "0:0"
+    print(json.dumps([obj]))
+elif args[0] == "start":
+    obj = state[args[-1]]
+    obj["State"].update(Status="exited", Running=False, StartedAt="2026-12-24T00:00:00Z")
+    save()
+    if "probe" in obj["Name"]:
+        print("KLayout 0.0" if case == "probe-version" else "KLayout 0.30.14")
+        for mount in obj["Mounts"]:
+            if mount["Destination"].startswith("/inputs/"):
+                digest = hashlib.sha256(Path(mount["Source"]).read_bytes()).hexdigest()
+                print("0" * 64 if case == "probe-input" else digest, mount["Destination"])
+    else:
+        output = next(Path(m["Source"]) for m in obj["Mounts"] if m["Destination"] == "/out")
+        raw = (root / "docker-report.lyrdb").read_bytes()
+        if case != "missing":
+            (output / "report.lyrdb").write_bytes(raw[:-24] if case == "truncated" else raw)
+        if case == "input-changed":
+            source = Path(obj["Mounts"][0]["Source"])
+            source.chmod(0o600)
+            source.write_bytes(b"changed")
+        if case == "running": obj["State"].update(Status="running", Running=True)
+        if case == "oom": obj["State"]["OOMKilled"] = True
+        if case == "state-error": obj["State"]["Error"] = "tool failed"
+        if case == "not-started": obj["State"]["StartedAt"] = "0001-01-01T00:00:00Z"
+        if case == "exit-code": obj["State"]["ExitCode"] = 7
+        if case in ("wait-error", "wait-interrupt", "wait-timeout", "client-exit", "interrupt-remove-error"):
+            obj["State"].update(Status="running", Running=True)
+            worker = ''' + 'r"""' + '''
+import time, sys
+from pathlib import Path
+root, report = Path(sys.argv[1]), Path(sys.argv[2])
+while not (root / "worker-go").exists(): time.sleep(0.01)
+with (root / "docker-worker.pipe").open("wb", buffering=0) as pipe:
+    pipe.write(b"ready")
+    while not (root / "worker-release").exists(): time.sleep(0.01)
+    report.write_bytes(b"late container report")
+    (root / "late-container-write").touch()
+    pipe.write(b"written")
+''' + '"""' + '''
+            child = subprocess.Popen([sys.executable, "-c", worker, str(root), str(output / "report.lyrdb")],
+                                     start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            obj["WorkerPid"] = child.pid
+            save()
+            (root / "worker-go").touch()
+            if case != "client-exit": time.sleep(30)
+        save()
+        print("controlled container")
+elif args[0] == "logs":
+    print("controlled container")
+elif args[:2] == ["rm", "--force"]:
+    target = args[-1]
+    keys = [k for k, v in state.items() if k == target or v["Name"] == "/" + target]
+    for key in keys:
+        if case == "remove-probe-failed" or (case == "remove-failed" and "probe" not in state[key]["Name"]):
+            print("cleanup unavailable", file=sys.stderr)
+            sys.exit(1)
+        if case == "interrupt-remove-error" and "probe" not in state[key]["Name"]:
+            once = root / "remove-failed-once"
+            if not once.exists():
+                once.touch()
+                print("temporary cleanup failure", file=sys.stderr)
+                sys.exit(1)
+        if "WorkerPid" in state[key]:
+            try: os.killpg(state[key]["WorkerPid"], signal.SIGKILL)
+            except ProcessLookupError: pass
+        del state[key]
+    save()
+    print(target)
+else:
+    raise AssertionError(args)
+'''
+
+
+def _docker_environment(tmp_path: Path, case: str = "clean") -> tuple[Preflight, DockerConfig]:
+    env = _environment(tmp_path, "pass")
+    raw = _report(tmp_path).replace(b"<original-file/>", b"<original-file>/inputs/input.gds</original-file>")
+    (tmp_path / "docker-report.lyrdb").write_bytes(raw)
+    (tmp_path / "docker-case").write_text(case)
+    client = tmp_path / "docker"
+    client.write_text(f"#!{sys.executable}\n" + _DOCKER_CLIENT)
+    client.chmod(0o700)
+    actual = replace(env.actual, klayout_path="/usr/bin/klayout", deck_path="/inputs/deck.lydrc",
+                     image_digest="sha256:" + "d" * 64)
+    env = probe(replace(env.profile, observed=actual, klayout_path=actual.klayout_path,
+                        image_digest=actual.image_digest))
+    assert env.runnable
+    return env, DockerConfig(str(client), tmp_path / "controlled.lydrc")
+
+
+def test_docker_clean_report(tmp_path: Path) -> None:
+    gds = _pair(tmp_path)
+    env, docker = _docker_environment(tmp_path)
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    result = check(gds, env, tmp_path / "out with spaces", permit=_reserve(ledger, gds), docker=docker)
+    assert result.status == "VERIFIED", result.reason
+    assert result.markers == () and result.exit_code == 0
+    assert result.docker == docker and result.container_id == "2" * 64
+    assert result.command == (
+        "/usr/bin/klayout", "-b", "-r", "/inputs/deck.lydrc",
+        "-rd", "in_gds=/inputs/input.gds", "-rd", "report_file=/out/report.lyrdb",
+    )
+    assert result.report.read_bytes() == (tmp_path / "docker-report.lyrdb").read_bytes()
+    assert result.report_sha256 == sha256(result.report.read_bytes()).hexdigest()
+    assert [e.state for e in ledger.events] == ["reserved", "charged", "started", "completed"]
+    assert json.loads((tmp_path / "docker-state.json").read_text()) == {}
+
+
+@pytest.mark.parametrize(("case", "terminal"), [
+    *[(name, "not_started") for name in ("probe-version", "probe-input", "partial-create",
+                                         "image", "container-image", "container-id", "mount-source",
+                                         "mount-writable", "command", "resources", "user")],
+    *[(name, "failed") for name in ("running", "oom", "state-error", "not-started", "exit-code",
+                                    "missing", "truncated", "input-changed")],
+])
+def test_docker_inconsistent_run(tmp_path: Path, case: str, terminal: str) -> None:
+    gds = _pair(tmp_path)
+    env, docker = _docker_environment(tmp_path, case)
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds), docker=docker)
+    assert result.status == "UNVERIFIED" and result.markers is None
+    assert result.reason and ledger.events[-1].state == terminal
+    assert ledger.balance("drc").charged == 1 and ledger.balance("drc").completed == 0
+    state = tmp_path / "docker-state.json"
+    assert not state.exists() or json.loads(state.read_text()) == {}
+    if terminal == "not_started":
+        calls = [json.loads(line) for line in (tmp_path / "docker-calls.jsonl").read_text().splitlines()]
+        assert ["start", "--attach", "2" * 64] not in calls
+
+
+@pytest.mark.parametrize("case", ["wait-error", "wait-interrupt", "wait-timeout", "client-exit",
+                                  "interrupt-remove-error"])
+def test_docker_wait_failure_cleans_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    gds = _pair(tmp_path)
+    env, docker = _docker_environment(tmp_path, case)
+    fifo = tmp_path / "docker-worker.pipe"
+    os.mkfifo(fifo)
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    wait = subprocess.Popen.wait
+    clients: list[subprocess.Popen[bytes]] = []
+    interrupted = KeyboardInterrupt("controlled Docker interruption")
+
+    def interrupt(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        if isinstance(process.args, (list, tuple)) and tuple(process.args[1:]) == (
+            "start", "--attach", "2" * 64,
+        ) and not clients:
+            clients.append(process)
+            assert select([reader], [], [], 5)[0], "container worker did not start"
+            assert os.read(reader, 5) == b"ready"
+            if case in ("wait-interrupt", "interrupt-remove-error"):
+                raise interrupted
+            if case == "wait-error":
+                raise RuntimeError("controlled Docker wait failure")
+            if case == "wait-timeout":
+                assert timeout is not None
+                raise subprocess.TimeoutExpired(process.args, timeout)
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", interrupt)
+    try:
+        if case in ("wait-interrupt", "interrupt-remove-error"):
+            with pytest.raises(KeyboardInterrupt) as caught:
+                check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds), docker=docker)
+            assert caught.value is interrupted
+        else:
+            result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds), docker=docker)
+            assert result.status == "UNVERIFIED" and result.markers is None
+            assert result.container_id == "2" * 64
+        assert [e.state for e in ledger.events] == ["reserved", "charged", "started", "failed"]
+        assert clients[0].returncode is not None
+        assert json.loads((tmp_path / "docker-state.json").read_text()) == {}
+        (tmp_path / "worker-release").touch()
+        assert select([reader], [], [], 5)[0], "container is still running"
+        assert os.read(reader, 64) == b""
+        assert not (tmp_path / "late-container-write").exists()
+    finally:
+        # The stand-in worker models a daemon-owned process outside the CLI group.
+        try:
+            state_file = tmp_path / "docker-state.json"
+            if state_file.exists():
+                for item in json.loads(state_file.read_text()).values():
+                    if "WorkerPid" in item:
+                        try:
+                            os.killpg(item["WorkerPid"], signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+            for client in clients:
+                if client.poll() is None:
+                    client.kill()
+                    wait(client)
+        finally:
+            os.close(reader)
+
+
+def test_docker_cleanup_error_is_unverified(tmp_path: Path) -> None:
+    gds = _pair(tmp_path)
+    env, docker = _docker_environment(tmp_path, "remove-failed")
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    try:
+        result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds), docker=docker)
+        assert result.status == "UNVERIFIED" and result.markers is None
+        assert result.container_id == "2" * 64 and "cleanup" in result.reason
+        assert [e.state for e in ledger.events] == ["reserved", "charged", "started", "failed"]
+        assert (result.directory / "cleanup-errors.json").is_file()
+    finally:
+        (tmp_path / "docker-case").write_text("clean")
+        subprocess.run([docker.executable, "rm", "--force", "2" * 64], check=True, capture_output=True)
+
+
+def test_docker_probe_cancellation_survives_cleanup_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gds = _pair(tmp_path)
+    env, docker = _docker_environment(tmp_path, "remove-probe-failed")
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    wait = subprocess.Popen.wait
+    injected = False
+    interruption = KeyboardInterrupt("probe interrupted")
+
+    def interrupt(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        nonlocal injected
+        if isinstance(process.args, (tuple, list)) and tuple(process.args[1:]) == (
+            "start", "--attach", "1" * 64,
+        ) and not injected:
+            injected = True
+            raise interruption
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds), docker=docker)
+        assert caught.value is interruption
+        assert [e.state for e in ledger.events] == ["reserved", "charged", "not_started"]
+        calls = [json.loads(line) for line in (tmp_path / "docker-calls.jsonl").read_text().splitlines()]
+        assert ["start", "--attach", "2" * 64] not in calls
+    finally:
+        (tmp_path / "docker-case").write_text("clean")
+        subprocess.run([docker.executable, "rm", "--force", "1" * 64], check=True, capture_output=True)
+
+
+def test_docker_inspection_cannot_start_past_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gds = _pair(tmp_path)
+    env, docker = _docker_environment(tmp_path)
+    now = 0.0
+    ledger = Ledger("task", {"drc": 1}, seconds=30, clock=lambda: now)
+    monkeypatch.setattr("rsi_eda.physical.full_drc.monotonic", lambda: now)
+    wait = subprocess.Popen.wait
+    start_waits: list[float] = []
+    inspect_timeouts: list[float | None] = []
+
+    def advance(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        nonlocal now
+        args = tuple(process.args[1:]) if isinstance(process.args, (tuple, list)) else ()
+        if args == ("start", "--attach", "2" * 64):
+            start_waits.append(ledger.remaining_seconds)
+        code = wait(process, timeout)
+        if args and args[0] == "create" and "/bin/sh" not in args:
+            now = 28  # Creation used most of the reserved time.
+        if args == ("inspect", "2" * 64):
+            inspect_timeouts.append(timeout)
+            now = 31  # The reservation expires immediately after inspection.
+        return code
+
+    monkeypatch.setattr(subprocess.Popen, "wait", advance)
+    result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds), docker=docker)
+    assert start_waits == [], "DRC requested after the reservation expired"
+    assert inspect_timeouts and all(t is not None and t <= 2 for t in inspect_timeouts)
+    assert result.status == "UNVERIFIED"
+    assert [e.state for e in ledger.events] == ["reserved", "charged", "not_started"]
+    assert json.loads((tmp_path / "docker-state.json").read_text()) == {}
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["error", "interrupt"])
+def test_docker_diagnostic_failure_still_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancelled: bool,
+) -> None:
+    gds = _pair(tmp_path)
+    env, docker = _docker_environment(tmp_path, "remove-failed")
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    write_text = Path.write_text
+    wait = subprocess.Popen.wait
+    interruption = KeyboardInterrupt("original batch cancellation")
+    injected = False
+
+    def disk_full(path: Path, data: str, encoding: str | None = None,
+                  errors: str | None = None, newline: str | None = None) -> int:
+        if path.name == "cleanup-errors.json":
+            raise OSError(28, "controlled diagnostic volume full")
+        return write_text(path, data, encoding=encoding, errors=errors, newline=newline)
+
+    def interrupt(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        nonlocal injected
+        code = wait(process, timeout)
+        if cancelled and not injected and isinstance(process.args, (tuple, list)) and tuple(
+            process.args[1:]
+        ) == ("start", "--attach", "2" * 64):
+            injected = True
+            raise interruption
+        return code
+
+    monkeypatch.setattr(Path, "write_text", disk_full)
+    monkeypatch.setattr(subprocess.Popen, "wait", interrupt)
+    try:
+        if cancelled:
+            with pytest.raises(KeyboardInterrupt) as caught:
+                check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds), docker=docker)
+            assert caught.value is interruption
+        else:
+            result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds), docker=docker)
+            assert result.status == "UNVERIFIED"
+        assert [e.state for e in ledger.events] == ["reserved", "charged", "started", "failed"]
+        assert ledger.balance("drc").charged == ledger.balance("drc").failed == 1
+        assert "cleanup unavailable" in ledger.events[-1].reason
+        assert "diagnostic volume full" in ledger.events[-1].reason
+    finally:
+        (tmp_path / "docker-case").write_text("clean")
+        subprocess.run([docker.executable, "rm", "--force", "2" * 64], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("cleanup_step", ["signal", "reap"])
+def test_docker_client_cleanup_preserves_probe_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_step: str,
+) -> None:
+    gds = _pair(tmp_path)
+    env, docker = _docker_environment(tmp_path)
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    communicate = subprocess.Popen.communicate
+    wait = subprocess.Popen.wait
+    killpg = os.killpg
+    clients: list[subprocess.Popen[bytes]] = []
+    interruption = KeyboardInterrupt("original probe cancellation")
+    cleanup_error = OSError("controlled probe cleanup failure")
+    injected = False
+    reaped_after_signal_error = False
+
+    def interrupt(process: subprocess.Popen[bytes], input: bytes | None = None,
+                  timeout: float | None = None) -> tuple[bytes, bytes]:
+        output = communicate(process, input=input, timeout=timeout)
+        if not clients and isinstance(process.args, (tuple, list)) and tuple(
+            process.args[1:]
+        ) == ("start", "--attach", "1" * 64):
+            clients.append(process)
+            raise interruption
+        return output
+
+    def fail_signal(pid: int, sig: int) -> None:
+        nonlocal injected
+        if cleanup_step == "signal" and clients and pid == clients[0].pid and not injected:
+            injected = True
+            raise cleanup_error
+        killpg(pid, sig)
+
+    def fail_reap(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        nonlocal injected, reaped_after_signal_error
+        if cleanup_step == "signal" and process in clients and injected:
+            reaped_after_signal_error = True
+        if cleanup_step == "reap" and process in clients and not injected:
+            injected = True
+            raise cleanup_error
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupt)
+    monkeypatch.setattr(subprocess.Popen, "wait", fail_reap)
+    monkeypatch.setattr(os, "killpg", fail_signal)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds), docker=docker)
+        assert caught.value is interruption and caught.value.__cause__ is cleanup_error
+        assert injected and clients[0].returncode is not None
+        assert cleanup_step != "signal" or reaped_after_signal_error
+        assert [e.state for e in ledger.events] == ["reserved", "charged", "not_started"]
+        assert json.loads((tmp_path / "docker-state.json").read_text()) == {}
+    finally:
+        for client in clients:
+            if client.poll() is None:
+                client.kill()
+            wait(client)

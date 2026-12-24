@@ -1,15 +1,18 @@
 """One full-layout KLayout check for a synthetic pair."""
 
+import json
 import os
 import re
 import signal
 import subprocess
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
-from typing import Literal
+from typing import Literal, cast
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
@@ -77,6 +80,17 @@ def _marker(rule: str, value: str, count: int, layout: PairLayout) -> Marker:
 
 
 @dataclass(frozen=True)
+class DockerConfig:
+    """Host-side binding and frozen limits for an approved container image."""
+
+    executable: str
+    deck: Path
+    cpus: int = 2
+    memory_bytes: int = 2 * 1024 ** 3
+    platform: str = "linux/amd64"
+
+
+@dataclass(frozen=True)
 class DrcEvidence:
     """A report binding, not a G1 or G2 decision. None means no valid count."""
 
@@ -92,6 +106,13 @@ class DrcEvidence:
     categories: tuple[str, ...] = ()
     markers: tuple[Marker, ...] | None = None
     reason: str = ""
+    docker: DockerConfig | None = None
+    container_id: str | None = None
+    client_exit_code: int | None = None
+
+    @property
+    def directory(self) -> Path:
+        return self.report.parent if self.docker is None else self.report.parent.parent
 
     @property
     def status(self) -> Literal["VERIFIED", "UNVERIFIED"]:
@@ -131,7 +152,7 @@ def _catalog(root: ET.Element, evidence: DrcEvidence) -> tuple[str, ...]:
         raise ValueError("unexpected namespace or mixed content")
     if root.find("original-file") is not None:
         original = _one(root, "original-file")
-        folder = evidence.report.parent
+        folder = Path("/inputs") if evidence.docker else evidence.directory
         if len(original) or (original.text and folder / original.text != folder / "input.gds"):
             raise ValueError("wrong original file")
     cell = _one(_children(root, "cells", "cell"), "cell")
@@ -205,13 +226,14 @@ def _parse(raw: bytes, evidence: DrcEvidence) -> DrcEvidence:
 
 
 def _verify_files(evidence: DrcEvidence) -> None:
-    folder = evidence.report.parent
+    folder = evidence.directory
     actual, gds = evidence.env.actual, evidence.gds
     if not actual.deck_path:
         raise ValueError("missing deck")
     for path, digest in (
         (gds.path, gds.sha256), (folder / "input.gds", gds.sha256),
-        (Path(actual.deck_path), actual.deck_sha256), (folder / "deck.lydrc", actual.deck_sha256),
+        (evidence.docker.deck if evidence.docker else Path(actual.deck_path), actual.deck_sha256),
+        (folder / "deck.lydrc", actual.deck_sha256),
     ):
         if sha256(path.read_bytes()).hexdigest() != digest:
             raise ValueError(f"digest mismatch: {path.name}")
@@ -222,8 +244,8 @@ def _prepare(evidence: DrcEvidence) -> None:
     profile, actual = env.profile, env.actual
     if not env.runnable or not actual.deck_path:
         raise ValueError(f"preflight: {env.gaps}")
-    if actual.image_digest:
-        raise ValueError("cannot attest a container from a local process")
+    if bool(actual.image_digest) != (evidence.docker is not None):
+        raise ValueError("container image and Docker binding must be supplied together")
     if (request is None or request.resource != "drc"
             or request.input_digest not in (None, gds.sha256)):
         raise ValueError("wrong DRC reservation")
@@ -234,9 +256,12 @@ def _prepare(evidence: DrcEvidence) -> None:
         raise ValueError("layout does not match approved profile")
     if profile.dbu_nm is None or Fraction(str(layout.dbu)) * 1000 != Fraction(profile.dbu_nm):
         raise ValueError("layout DBU does not match approved profile")
-    folder = evidence.report.parent
+    folder = evidence.directory
     folder.mkdir(mode=0o700, parents=True)
-    for path, name in ((gds.path, "input.gds"), (Path(actual.deck_path), "deck.lydrc")):
+    if evidence.docker:
+        evidence.report.parent.mkdir(mode=0o700)
+    deck = evidence.docker.deck if evidence.docker else Path(actual.deck_path)
+    for path, name in ((gds.path, "input.gds"), (deck, "deck.lydrc")):
         target = folder / name
         with target.open("xb") as stream:
             stream.write(path.read_bytes())
@@ -274,7 +299,196 @@ def _terminate(process: subprocess.Popen[bytes]) -> int:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass  # The whole group has already exited.
+    except OSError:
+        # Still attempt to stop and reap our child if group signalling fails.
+        # Preserve the group error: killing the leader alone proves no cleanup
+        # of its descendants. A failed kill must not cause an unbounded wait.
+        try:
+            process.kill()
+        finally:
+            process.wait(timeout=5)
+        raise
     return process.wait()
+
+
+@contextmanager
+def _cleanup_on_error(cleanup: Callable[[], object]) -> Iterator[None]:
+    """Keep cancellation as the primary exception if resource cleanup also fails."""
+    try:
+        yield
+    except BaseException as error:
+        try:
+            cleanup()
+        except BaseException as secondary:
+            raise error from secondary
+        raise
+
+
+def _docker(run: DrcEvidence, args: tuple[str, ...], timeout: float) -> bytes:
+    assert run.docker is not None
+    if timeout <= 0:
+        raise BudgetExhausted("timeout before Docker command")
+    command = (run.docker.executable, *args)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               stdin=subprocess.DEVNULL, start_new_session=True)
+    with _cleanup_on_error(lambda: _terminate(process)):
+        output, _ = process.communicate(timeout=timeout)
+    with (run.directory / "docker.jsonl").open("a") as log:
+        log.write(json.dumps({"command": command, "exit_code": process.returncode,
+                              "output": output.decode(errors="replace")}) + "\n")
+    if process.returncode:
+        raise RuntimeError(f"docker {args[0]} failed: {output.decode(errors='replace')}")
+    return output
+
+
+def _docker_remove(run: DrcEvidence, container: str) -> None:
+    # Removal is idempotent. One bounded retry repairs a transient daemon error;
+    # it never starts another DRC and a persistent error cannot yield VERIFIED.
+    for attempt in range(2):
+        try:
+            _docker(run, ("rm", "--force", container), 5)
+            return
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            if "No such container" in str(exc):
+                return
+            if attempt:
+                raise
+
+
+def _docker_create(
+    run: DrcEvidence, name: str, command: tuple[str, ...], deadline: float,
+) -> str:
+    assert run.docker is not None and run.env.actual.image_digest is not None
+    config, folder = run.docker, run.directory
+    args = (
+        "create", "--name", name, "--pull", "never", "--platform", config.platform,
+        "--network", "none", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--init", "--user", f"{os.getuid()}:{os.getgid()}",
+        "--cpus", str(config.cpus), "--memory", str(config.memory_bytes),
+        "--memory-swap", str(config.memory_bytes), "--pids-limit", "128",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m",
+        "-e", "HOME=/tmp", "-e", "QT_QPA_PLATFORM=offscreen",
+        "--mount", f"type=bind,src={folder / 'input.gds'},dst=/inputs/input.gds,readonly",
+        "--mount", f"type=bind,src={folder / 'deck.lydrc'},dst=/inputs/deck.lydrc,readonly",
+        "--mount", f"type=bind,src={run.report.parent},dst=/out",
+        "--entrypoint", command[0], run.env.actual.image_digest, *command[1:],
+    )
+    raw = _docker(run, args, max(0, deadline - monotonic()))
+    container = raw.decode().strip()
+    if not re.fullmatch("[0-9a-f]{64}", container):
+        raise ValueError("invalid container identity")
+    return container
+
+
+def _docker_inspect(
+    run: DrcEvidence, container: str, stage: str, command: tuple[str, ...],
+    timeout: float = 5,
+) -> dict[str, object]:
+    assert run.docker is not None
+    raw = _docker(run, ("inspect", container), timeout)
+    (run.directory / f"{stage}.json").write_bytes(raw)
+    data: object = json.loads(raw)
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        raise ValueError("invalid container inspection")
+    item = cast(dict[str, object], data[0])
+    if (item.get("Id") != container or item.get("Image") != run.env.actual.image_digest
+            or item.get("Path") != command[0] or item.get("Args") != list(command[1:])):
+        raise ValueError("container identity or command mismatch")
+    mounts = item.get("Mounts")
+    expected = {
+        (str(run.directory / "input.gds"), "/inputs/input.gds", False),
+        (str(run.directory / "deck.lydrc"), "/inputs/deck.lydrc", False),
+        (str(run.report.parent), "/out", True),
+    }
+    if not isinstance(mounts, list) or len(mounts) != 3:
+        raise ValueError("container mount mismatch")
+    observed = set()
+    for mount in mounts:
+        if (not isinstance(mount, dict) or mount.get("Type") != "bind"
+                or not isinstance(mount.get("Source"), str)
+                or not isinstance(mount.get("Destination"), str) or type(mount.get("RW")) is not bool):
+            raise ValueError("invalid container mount")
+        observed.add((mount["Source"], mount["Destination"], mount["RW"]))
+    if observed != expected:
+        raise ValueError("container mount mismatch")
+    config, limits = item.get("Config"), item.get("HostConfig")
+    expected_limits = {
+        "NetworkMode": "none", "ReadonlyRootfs": True,
+        "NanoCpus": run.docker.cpus * 1000000000, "Memory": run.docker.memory_bytes,
+        "MemorySwap": run.docker.memory_bytes, "PidsLimit": 128,
+        "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"],
+    }
+    if (not isinstance(config, dict) or config.get("User") != f"{os.getuid()}:{os.getgid()}"
+            or not isinstance(limits, dict)
+            or any(limits.get(k) != v for k, v in expected_limits.items())):
+        raise ValueError("container isolation or limits mismatch")
+    return item
+
+
+def _launch_docker(
+    run: DrcEvidence, timeout: float | None,
+) -> tuple[subprocess.Popen[bytes], float, DrcEvidence]:
+    assert run.docker is not None and run.env.actual.image_digest is not None
+    if timeout is None:
+        raise ValueError("missing DRC deadline")
+    deadline = monotonic() + timeout
+    actual = run.env.actual
+    assert actual.image_digest is not None
+    image = _docker(run, ("image", "inspect", "--format", "{{.Id}}", actual.image_digest),
+                    max(0, deadline - monotonic()))
+    (run.directory / "image-id.txt").write_bytes(image)
+    if image.decode().strip() != actual.image_digest:
+        raise ValueError("resolved container image mismatch")
+    probe_name = f"m04-probe-{run.verification_id}"
+    with _cleanup_on_error(lambda: _docker_remove(run, probe_name)):
+        command = ("/bin/sh", "-ec", '"$1" -v; sha256sum /inputs/input.gds /inputs/deck.lydrc',
+                   "--", actual.klayout_path or "")
+        probe_id = _docker_create(run, probe_name, command, deadline)
+        _docker_inspect(run, probe_id, "probe-created", command, min(5, deadline - monotonic()))
+        observed = _docker(run, ("start", "--attach", probe_id), max(0, deadline - monotonic()))
+        (run.directory / "probe.log").write_bytes(observed)
+        lines = observed.decode().splitlines()
+        if (len(lines) != 3 or lines[0] != f"KLayout {actual.klayout_version}"
+                or lines[1].split() != [run.gds.sha256, "/inputs/input.gds"]
+                or lines[2].split() != [actual.deck_sha256, "/inputs/deck.lydrc"]):
+            raise ValueError("container version or mounted input digest mismatch")
+    _docker_remove(run, probe_name)
+    _verify_files(run)
+    if os.path.lexists(run.report):
+        raise ValueError("report exists before launch")
+    if monotonic() >= deadline:
+        raise BudgetExhausted("timeout before DRC")
+    name = f"m04-{run.verification_id}"
+    with _cleanup_on_error(lambda: _docker_remove(run, name)):
+        container = _docker_create(run, name, run.command, deadline)
+        _docker_inspect(run, container, "container-created", run.command,
+                        min(5, deadline - monotonic()))
+        with (run.directory / "batch.log").open("xb") as log:
+            if monotonic() >= deadline:
+                raise BudgetExhausted("timeout before DRC")
+            process = subprocess.Popen((run.docker.executable, "start", "--attach", container),
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+        return process, deadline, replace(run, container_id=container)
+
+
+def _finish_docker(run: DrcEvidence) -> DrcEvidence:
+    assert run.container_id is not None
+    metadata = _docker_inspect(run, run.container_id, "container-exited", run.command)
+    state = metadata.get("State")
+    if not isinstance(state, dict) or type(state.get("ExitCode")) is not int:
+        raise ValueError("invalid container exit status")
+    code = state["ExitCode"]
+    (run.directory / "container.log").write_bytes(_docker(run, ("logs", run.container_id), 5))
+    _docker_remove(run, run.container_id)
+    if (state.get("Status") != "exited" or state.get("Running") is not False
+            or state.get("Dead") is not False or state.get("OOMKilled") is not False
+            or state.get("Error") != "" or not isinstance(state.get("StartedAt"), str)
+            or not state["StartedAt"] or state["StartedAt"].startswith("0001-")):
+        return replace(run, client_exit_code=run.exit_code, exit_code=None,
+                       reason=run.reason or "container did not finish a valid run")
+    return replace(run, client_exit_code=run.exit_code, exit_code=code,
+                   reason=run.reason or (f"container exit {code}" if code else ""))
 
 
 def _wait(process: subprocess.Popen[bytes], deadline: float, run: DrcEvidence) -> DrcEvidence:
@@ -310,15 +524,38 @@ def _execute(run: DrcEvidence, permit: Permit) -> DrcEvidence:
 
     # Permit.start settles a failed launch itself. Only a started process
     # may be marked failed or completed by this caller.
-    process, deadline = permit.start(lambda timeout: _launch(run, timeout))
+    if run.docker is None:
+        process, deadline = permit.start(lambda timeout: _launch(run, timeout))
+    else:
+        process, deadline, run = permit.start(lambda timeout: _launch_docker(run, timeout))
     try:
-        result = _collect(_wait(process, deadline, run))
+        result = _wait(process, deadline, run)
+        if run.docker:
+            result = _finish_docker(result)
+        result = _collect(result)
     except BaseException as exc:
         # Even an interrupted wait or failure to reap must settle the charge.
+        cleanup_errors = []
         try:
             _terminate(process)
-        finally:
-            permit.fail(str(exc) or type(exc).__name__)
+        except BaseException as cleanup:
+            cleanup_errors.append(str(cleanup) or type(cleanup).__name__)
+        if run.container_id:
+            try:
+                _docker_remove(run, run.container_id)
+            except BaseException as cleanup:
+                cleanup_errors.append(str(cleanup) or type(cleanup).__name__)
+        reason = str(exc) or type(exc).__name__
+        if cleanup_errors:
+            reason += "; cleanup failed: " + "; ".join(cleanup_errors)
+            try:
+                (run.directory / "cleanup-errors.json").write_text(json.dumps(cleanup_errors))
+            except BaseException as diagnostic:
+                # An audit write must not strand the charge or mask cancellation.
+                reason += "; diagnostic failed: " + (str(diagnostic) or type(diagnostic).__name__)
+        permit.fail(reason)
+        if isinstance(exc, (OSError, ValueError, RuntimeError, BudgetExhausted, subprocess.TimeoutExpired)):
+            return replace(run, reason=reason)
         raise
     if result.markers is None:
         permit.fail(result.reason)
@@ -332,22 +569,26 @@ def _execute(run: DrcEvidence, permit: Permit) -> DrcEvidence:
 
 
 def check(
-    gds: BoundGds, env: Preflight, out: Path, *, permit: Permit | None = None
+    gds: BoundGds, env: Preflight, out: Path, *, permit: Permit | None = None,
+    docker: DockerConfig | None = None,
 ) -> DrcEvidence:
-    """Check M03 bytes with a local M01 installation and a timed M10 reservation.
+    """Check M03 bytes with an approved M01 tool and a timed M10 reservation.
 
     Caller supplies a trusted preflight and binding. No permit means no launch.
+    Container profiles require a Docker binding to the host's approved deck.
     Every attempt uses a fresh directory. Only a complete report yields markers.
     """
     start = monotonic()
     folder = out.absolute() / uuid4().hex
-    report = folder / "report.lyrdb"
+    report = (folder / "output" if docker else folder) / "report.lyrdb"
+    tool_folder = Path("/inputs") if docker else folder
     command = (
-        env.actual.klayout_path or "", "-b", "-r", str(folder / "deck.lydrc"),
-        "-rd", f"in_gds={folder / 'input.gds'}", "-rd", f"report_file={report}",
+        env.actual.klayout_path or "", "-b", "-r", str(tool_folder / "deck.lydrc"),
+        "-rd", f"in_gds={tool_folder / 'input.gds'}", "-rd",
+        f"report_file={'/out/report.lyrdb' if docker else report}",
     )
     request = None if permit is None else permit.request
-    run = DrcEvidence(folder.name, gds, env, request, command, report)
+    run = DrcEvidence(folder.name, gds, env, request, command, report, docker=docker)
     if permit is None:
         return replace(run, reason="missing DRC reservation")
     try:
