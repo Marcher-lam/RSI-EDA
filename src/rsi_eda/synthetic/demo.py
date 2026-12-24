@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 from time import monotonic
 from typing import Any, TypeVar
@@ -86,17 +87,34 @@ class _Registration:
             raise _Rejected("invalid attempt_id")
         if type(self.xor_limit_dbu2) is not int or self.xor_limit_dbu2 < 0:
             raise _Rejected("invalid XOR limit in DBU squared")
+        if any(key.startswith("mismatch.") for key in env.gaps):
+            raise _Invalid(f"preflight: {env.gaps}")
         if not env.runnable:
             raise ValueError(f"preflight: {env.gaps}")
         if (approved.top_cell, approved.layer, approved.datatype, approved.spacing_rule,
             approved.grid_dbu, approved.grid_origin_dbu, approved.dbu_nm) != (
                 profile.top, profile.layer, profile.datatype, profile.rule,
                 grid.step, (grid.origin_x, grid.origin_y), Decimal(grid.dbu_pm) / 1000):
-            raise ValueError("process and pair registration mismatch")
+            raise _Invalid("process and pair registration mismatch")
         if bool(env.actual.image_digest) != (self.docker is not None):
             raise ValueError("Docker binding mismatch")
-        if not self.endpoints:
-            raise ValueError("missing endpoints")
+        if (any(not isinstance(name, str) or not name.strip() for name in self.catalog)
+                or len(set(self.catalog)) != len(self.catalog)
+                or any(name not in self.catalog for name, _, _ in env.actual.spacing_rules)):
+            raise ValueError("invalid full rule catalog")
+        if not self.endpoints or any(
+            point.role not in case.target.object_roles
+            or type(point.x) is not int or type(point.y) is not int
+            for point in self.endpoints
+        ):
+            raise ValueError("missing or invalid fixed endpoints")
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not isfinite(number):
+        raise ValueError(f"non-finite JSON number: {value}")
+    return number
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -106,8 +124,17 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return data
 
 
-def _load(data: dict[str, Any], task: Task) -> _Registration:
-    pair = data.pop("pair")
+def _docker(data: dict[str, Any] | None) -> DockerConfig | None:
+    if data is None:
+        return None
+    if (not all(type(data[key]) is int and data[key] > 0 for key in ("cpus", "memory_bytes"))
+            or not isinstance(data["platform"], str) or not data["platform"].strip()
+            or not Path(data["deck"]).is_absolute() or not Path(data["executable"]).is_absolute()):
+        raise ValueError("Docker requires explicit limits, platform and absolute host paths")
+    return DockerConfig(deck=Path(data.pop("deck")), **data)
+
+
+def _resolve_pair(pair: dict[str, Any], task: Task) -> PairCase:
     profile = pair.pop("profile")
     grant = profile.pop("grant")
     if not isinstance(grant["placements"], list) or not isinstance(profile["partitions"], list):
@@ -128,8 +155,17 @@ def _load(data: dict[str, Any], task: Task) -> _Registration:
         ),
         move_role=pair.pop("move_role"), dx=pair.pop("dx"), target_id=pair.pop("target_id"),
         min_count=pair.pop("min_count"), max_count=pair.pop("max_count"),
-        **pair,
     )
+    if pair:
+        raise _Rejected(f"unregistered pair fields: {sorted(pair)}")
+    return resolve(spec)
+
+
+def _load(data: dict[str, Any], task: Task) -> _Registration:
+    try:
+        case = _resolve_pair(data.pop("pair"), task)
+    except ValueError as exc:
+        raise _Rejected(str(exc)) from exc
     process = data.pop("process")
     observed = process.pop("observed")
     observed["spacing_rules"] = frozenset(tuple(row) for row in observed["spacing_rules"])
@@ -141,17 +177,12 @@ def _load(data: dict[str, Any], task: Task) -> _Registration:
         raise ValueError("missing complete rule catalog")
     if "action" not in data["move"]:
         raise ValueError("missing fixed action")
-    docker = data.pop("docker")
-    try:
-        case = resolve(spec)
-    except ValueError as exc:
-        raise _Rejected(str(exc)) from exc
     return _Registration(
         pair=case, grid_policy=GridPolicy(**data.pop("grid_policy")),
         process=probe(ProcessProfile(observed=ProbeRecord(**observed), **process)),
         catalog=tuple(data.pop("catalog")), move=Move(**data.pop("move")),
         endpoints=tuple(Endpoint(**point) for point in data.pop("endpoints")),
-        docker=None if docker is None else DockerConfig(deck=Path(docker.pop("deck")), **docker),
+        docker=_docker(data.pop("docker")),
         **data,
     )
 
@@ -171,6 +202,8 @@ class Trial:
     g1: str = "NOT_RUN"
     g2: str = "NOT_RUN"
     outcome: str = "UNVERIFIED"
+    validity: str = "UNVERIFIED"
+    invalid_reason: str = ""
     reason: str = ""
     commit: str = "NOT_REQUESTED"
     checks: dict[str, dict[str, object]] = field(default_factory=dict)
@@ -194,6 +227,10 @@ def _rows(counts: Counter[Location]) -> list[dict[str, object]]:
     return [dict(rule=loc.rule, key=loc.key, count=n) for loc, n in counts.items()]
 
 
+class _Invalid(ValueError):
+    """Observed environment or artifact contradicts its registration."""
+
+
 class _Rejected(Exception):
     """Positive evidence of a contract or geometry violation."""
 
@@ -210,6 +247,7 @@ class _Run:
             seconds=budget.timeout_s,
         )
         self.permits: dict[str, Permit] = {}
+        self.log = bytearray()
 
     def bind(self, path: Path, digest: str) -> None:
         self.trial.artifacts[str(path.relative_to(self.out))] = digest
@@ -223,8 +261,8 @@ class _Run:
     def verify(self) -> None:
         for name, digest in self.trial.artifacts.items():
             path = self.out / name
-            if path.is_symlink() or sha256(path.read_bytes()).hexdigest() != digest:
-                raise ValueError(f"evidence mismatch: {name}")
+            if path.is_symlink() or not path.is_file() or sha256(path.read_bytes()).hexdigest() != digest:
+                raise _Invalid(f"evidence mismatch: {name}")
 
     def event(self, kind: str, event_id: str, **facts: object) -> None:
         task = self.case.task
@@ -237,8 +275,22 @@ class _Run:
             profile_sha256=self.trial.profile_sha256, registration=self.config.registration,
             tool_version=self.config.process.actual.klayout_version, used_experience=[], **facts,
         )
-        with (self.out / "events.jsonl").open("a") as stream:
-            stream.write(_json(record))
+        # Keep our own bytes across external calls. Never append to a substituted file.
+        path = self.out / "events.jsonl"
+        changed = path.is_symlink() or (
+            path.read_bytes() != self.log if path.is_file() else bool(self.log)
+        )
+        if changed and (path.exists() or path.is_symlink()):
+            path.rename(self.out / "damaged-events.jsonl")
+        raw = _json(record).encode()
+        with path.open("xb" if changed or not self.log else "ab") as stream:
+            if changed:
+                stream.write(self.log)
+            stream.write(raw)
+        self.log.extend(raw)
+        self.bind(path, sha256(self.log).hexdigest())
+        if changed:
+            raise _Invalid("evidence mismatch: events.jsonl")
 
     def permit(self, resource: Resource, name: str) -> Permit:
         task = self.case.task
@@ -294,6 +346,8 @@ class _Run:
         self.trial.checks[stage] = summary
         self.event("check", stage, stage=stage, **summary)
         if run.markers is None or not run.report_sha256 or not run.env.actual.deck_sha256:
+            if "mismatch" in run.reason or "changed while parsing" in run.reason:
+                raise _Invalid(run.reason)
             raise ValueError(run.reason or "incomplete check binding")
         self.bind(run.directory / "input.gds", gds.sha256)
         self.bind(run.directory / "deck.lydrc", run.env.actual.deck_sha256)
@@ -355,7 +409,7 @@ class _Run:
         except ValueError as exc:
             raise _Rejected(str(exc)) from exc
         if draft.parent_digest != trial.parent_digest:
-            raise ValueError("draft parent mismatch")
+            raise _Invalid("draft parent mismatch")
         trial.draft_revision = draft.revision
         self.event("action", "action", move=draft.edit, source="profile.json", draft=draft)
         layout, candidate = self.inspect("candidate", draft.geometry)
@@ -386,6 +440,32 @@ class _Run:
         self.event("gate", "g2", status=trial.g2, reason=trial.reason)
 
 
+def _settle(run: _Run | None, trial: Trial, out: Path, start: float) -> None:
+    """Keep completed charges and release only permits not handed off to M04."""
+    if run:
+        for permit in run.permits.values():
+            permit.cancel(trial.reason)
+    if trial.outcome in ("REPAIRED", "REJECTED"):
+        trial.validity = "VALID"
+    trial.elapsed_seconds = monotonic() - start
+    if run:
+        trial.fees = {r: run.ledger.balance(r) for r in _RESOURCES}
+        trial.charges = run.ledger.events
+        run.event("settlement", "settlement", fees=trial.fees, charges=trial.charges,
+                  elapsed_seconds=trial.elapsed_seconds, outcome=trial.outcome, commit=trial.commit,
+                  validity=trial.validity, invalid_reason=trial.invalid_reason)
+    else:
+        task = trial.task
+        (out / "events.jsonl").write_text(_json(dict(
+            timestamp=datetime.now(timezone.utc), event_id="configuration", kind="stop",
+            run_id=task.run_id if task else None, task_id=task.task_id if task else None,
+            revision=task.revision if task else None, attempt_id=trial.attempt_id,
+            profile_sha256=trial.profile_sha256, reason=trial.reason, outcome=trial.outcome,
+        )))
+    with (out / "result.json").open("x") as stream:
+        stream.write(_json(trial))
+
+
 def run_pair(spec: Path, out: Path, *, registry: SceneRegistry | None = None) -> Trial:
     """Read a trusted single-task profile. Pass the same registry for one stream."""
     start = monotonic()
@@ -400,7 +480,8 @@ def run_pair(spec: Path, out: Path, *, registry: SceneRegistry | None = None) ->
         (out / "profile.json").write_bytes(raw)
         trial.profile_sha256 = sha256(raw).hexdigest()
         try:
-            data = json.loads(raw, object_pairs_hook=_unique)
+            data = json.loads(raw, object_pairs_hook=_unique, parse_float=_finite_float,
+                              parse_constant=_finite_float)
             trial.registration = data["registration"]
             trial.task = Task(**data["pair"].pop("task"))
             trial.attempt_id = data["attempt_id"]
@@ -410,9 +491,13 @@ def run_pair(spec: Path, out: Path, *, registry: SceneRegistry | None = None) ->
         run = _Run(config, out, trial)
         run.bind(out / "profile.json", trial.profile_sha256)
         run.execute(registry or SceneRegistry())
-    except (_Rejected, ValueError, BudgetExhausted, OSError, OverflowError, RuntimeError) as exc:
+    except BaseException as exc:
+        # M04 settles even on interruption. Persist that ledger before re-raising.
         trial.outcome = "REJECTED" if isinstance(exc, _Rejected) else "UNVERIFIED"
-        trial.reason = str(exc)
+        trial.reason = str(exc) or type(exc).__name__
+        if isinstance(exc, _Invalid):
+            trial.validity = "INVALID"
+            trial.invalid_reason = trial.reason
         if trial.g1 == "ADMITTED":
             trial.g2 = trial.outcome
             trial.g2_reason = trial.reason
@@ -421,25 +506,11 @@ def run_pair(spec: Path, out: Path, *, registry: SceneRegistry | None = None) ->
             trial.g1_reason = trial.reason
         if run:
             run.event("stop", "stop", status=trial.outcome, reason=trial.reason)
+        if not isinstance(exc, (_Rejected, ValueError, BudgetExhausted, OSError,
+                                OverflowError, RuntimeError)):
+            raise
     finally:
-        if run:
-            for permit in run.permits.values():
-                permit.cancel(trial.reason)
-    trial.elapsed_seconds = monotonic() - start
-    if run:
-        trial.fees = {r: run.ledger.balance(r) for r in _RESOURCES}
-        trial.charges = run.ledger.events
-        run.event("settlement", "settlement", fees=trial.fees, charges=trial.charges,
-                  elapsed_seconds=trial.elapsed_seconds, outcome=trial.outcome, commit=trial.commit)
-    else:
-        task = trial.task
-        (out / "events.jsonl").write_text(_json(dict(
-            timestamp=datetime.now(timezone.utc), event_id="configuration", kind="stop",
-            run_id=task.run_id if task else None, task_id=task.task_id if task else None,
-            revision=task.revision if task else None, attempt_id=trial.attempt_id,
-            profile_sha256=trial.profile_sha256, reason=trial.reason, outcome=trial.outcome,
-        )))
-    (out / "result.json").write_text(_json(trial))
+        _settle(run, trial, out, start)
     return trial
 
 

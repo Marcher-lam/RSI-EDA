@@ -1,10 +1,12 @@
 """Offline M09 contract. Only the external KLayout batch process is replaced."""
 
 import json
+import signal
 import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any
 
 import klayout.db as db
@@ -308,6 +310,7 @@ def test_broken_chain(tmp_path: Path, artifact: str) -> None:
     trial = run_pair(source, out)
     assert trial.g2 == trial.outcome == "UNVERIFIED" and artifact in trial.reason
     assert trial.commit == "NOT_REQUESTED" and trial.fees["drc"].completed == 3
+    assert trial.validity == "INVALID" and artifact in trial.invalid_reason
     assert (out / artifact).read_bytes().endswith(b"x\n")
     assert sha256(source.read_bytes()).hexdigest() == trial.profile_sha256
     assert json.loads((out / "result.json").read_bytes())["g2"] == "UNVERIFIED"
@@ -318,6 +321,7 @@ def test_audit(tmp_path: Path) -> None:
     out = tmp_path / "demo-001"
     events = [json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()]
     assert trial["task"]["run_id"] == "run" and trial["attempt_id"] == 1
+    assert trial["validity"] == "VALID"
     assert trial["g1_reason"] == "unique_target" and trial["g2_reason"] == "target_removed"
     assert trial["generation_cost"] == 1
     assert trial["fees"]["program"]["completed"] == 1
@@ -390,3 +394,114 @@ def test_unusable_profile(tmp_path: Path, problem: str) -> None:
     assert result.outcome == "UNVERIFIED" and result.reason
     assert not (tmp_path / "calls").exists()
     assert json.loads((out / "result.json").read_bytes())["commit"] == "NOT_REQUESTED"
+
+
+@pytest.mark.parametrize("fault", ["mixed", "duplicates", "unlisted", "role", "point"])
+def test_metadata_before_charge(tmp_path: Path, fault: str) -> None:
+    profile = _registration(tmp_path)
+    if fault == "mixed":
+        profile["catalog"].append(None)
+    elif fault == "duplicates":
+        profile["catalog"].append("TEST.S.1")
+    elif fault == "unlisted":
+        profile["catalog"].remove("TEST.S.1")
+    elif fault == "role":
+        profile["endpoints"][0]["role"] = []
+    else:
+        profile["endpoints"][0]["x"] = True
+    trial = _launch(tmp_path, profile, 1)
+    assert trial["g1"] == "UNVERIFIED" and trial["reason"]
+    assert trial["fees"]["drc"]["charged"] == 0 and not trial["checks"]
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("fault", ["cpus", "memory_bytes", "platform", "zero", "deck", "executable"])
+def test_docker_registration(tmp_path: Path, fault: str) -> None:
+    profile = _registration(tmp_path)
+    image = "sha256:" + "a" * 64
+    profile["process"]["image_digest"] = image
+    profile["process"]["observed"]["image_digest"] = image
+    docker: dict[str, Any] = dict(executable=str(tmp_path / "batch"), platform="linux/amd64",
+                                  cpus=2, memory_bytes=2**30, deck=str(tmp_path / "offline.lydrc"))
+    if fault == "zero":
+        docker["cpus"] = 0
+    elif fault in ("deck", "executable"):
+        docker[fault] = "./unapproved"
+    else:
+        del docker[fault]
+    profile["docker"] = docker
+    trial = _launch(tmp_path, profile, 1)
+    assert trial["outcome"] == "UNVERIFIED" and not trial["checks"]
+    assert trial["fees"]["drc"]["charged"] == 0
+    assert not (tmp_path / "demo-001" / "baseline").exists()
+
+
+@pytest.mark.parametrize("fault", ["left", "interval", "bounds"])
+def test_degenerate_geometry(tmp_path: Path, fault: str) -> None:
+    profile = _registration(tmp_path)
+    pair = profile["pair"]
+    if fault == "left":
+        pair["left"]["x1"] = 0
+    elif fault == "interval":
+        pair["interval"]["hi"] = 3
+    else:
+        pair["profile"]["bounds"]["y1"] = 0
+    trial = _launch(tmp_path, profile, 1)
+    assert trial["g1"] == trial["outcome"] == "REJECTED"
+    assert trial["fees"]["drc"]["charged"] == 0
+
+
+def test_event_loss(tmp_path: Path) -> None:
+    profile = _registration(tmp_path)
+    with (tmp_path / "batch").open("a") as script:
+        script.write('if [ "$stage" = candidate ]; then : > ../../events.jsonl; fi\n')
+    trial = _launch(tmp_path, profile, 1)
+    out = tmp_path / "demo-001"
+    assert trial["g2"] == "UNVERIFIED" and "events.jsonl" in trial["reason"]
+    log = (out / "events.jsonl").read_bytes()
+    assert trial["artifacts"]["events.jsonl"] == sha256(log).hexdigest()
+    assert [json.loads(line)["kind"] for line in log.splitlines()] == [
+        "generation", "check", "check", "gate", "action", "check", "stop", "settlement",
+    ]
+    assert trial["fees"]["drc"]["completed"] == 3
+
+
+@pytest.mark.parametrize("number", ["1e400", "NaN"])
+def test_nonfinite_profile(tmp_path: Path, number: str) -> None:
+    source = tmp_path / "input.json"
+    source.write_text(json.dumps(_registration(tmp_path)).replace('"attempt_id": 1', '"attempt_id": ' + number))
+    out = tmp_path / "run"
+    trial = run_pair(source, out)
+    assert trial.outcome == "UNVERIFIED" and not trial.checks
+    assert json.loads((out / "result.json").read_bytes())["fees"]["drc"]["charged"] == 0
+
+
+def test_fractional_coordinate(tmp_path: Path) -> None:
+    profile = _registration(tmp_path)
+    profile["pair"]["left"]["x0"] = 1.5
+    trial = _launch(tmp_path, profile, 1)
+    assert trial["g1"] == "REJECTED" and not trial["checks"]
+
+
+def test_interrupt_settlement(tmp_path: Path) -> None:
+    source, out = tmp_path / "input.json", tmp_path / "out"
+    source.write_text(json.dumps(_registration(tmp_path)))
+    with (tmp_path / "batch").open("a") as script:
+        script.write('if [ "$stage" = initial ]; then touch "$dir/ready"; sleep 5; fi\n')
+    command = [sys.executable, "-m", "rsi_eda.synthetic.demo",
+               "--profile", str(source), "--out", str(out)]
+    with subprocess.Popen(command, start_new_session=True, stderr=subprocess.PIPE) as cli:
+        deadline = monotonic() + 15
+        while not (tmp_path / "ready").exists():
+            assert cli.poll() is None and monotonic() < deadline
+            sleep(.01)
+        cli.send_signal(signal.SIGINT)
+        _, stderr = cli.communicate(timeout=15)
+        assert cli.returncode != 0 and b"KeyboardInterrupt" in stderr
+    trial = json.loads((out / "result.json").read_bytes())
+    bill = trial["fees"]["drc"]
+    assert bill["charged"] == 2 and bill["failed"] == 1 and bill["completed"] == 1
+    assert bill["reserved"] == 0 and trial["g1"] == "UNVERIFIED"
+    assert trial["commit"] == "NOT_REQUESTED" and "KeyboardInterrupt" in trial["reason"]
+    last = json.loads((out / "events.jsonl").read_text().splitlines()[-1])
+    assert last["kind"] == "settlement" and last["fees"]["drc"] == bill
