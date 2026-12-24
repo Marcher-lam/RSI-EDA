@@ -15,12 +15,17 @@ from time import monotonic
 from typing import Any, TypeVar
 
 from rsi_eda.core.geometry import Interval, Rect, gap
+from rsi_eda.gates.g1 import Admission, Scenario, admit_initial
+from rsi_eda.gates.g2 import Policy, judge
 from rsi_eda.gates.locations import Location, diff
 from rsi_eda.gates.pair_checks import Endpoint, HardChecks, inspect_pair
-from rsi_eda.gates.target import Marker, locate
+from rsi_eda.gates.target import Marker, Match
 from rsi_eda.physical.full_drc import DockerConfig, DrcEvidence, check
-from rsi_eda.physical.pair_gds import PairLayout, round_trip
+from rsi_eda.physical.pair_gds import BoundGds, PairLayout, round_trip
 from rsi_eda.physical.preflight import Preflight, ProbeRecord, ProcessProfile, probe
+from rsi_eda.runtime.binding import (
+    ActionRecord, Candidate, EvidenceSet, Verification, bind,
+)
 from rsi_eda.runtime.budget import (
     Balance, BudgetExhausted, Charge, Event, Ledger, Permit, Resource, reserve,
 )
@@ -209,6 +214,9 @@ class Trial:
     checks: dict[str, dict[str, object]] = field(default_factory=dict)
     parent_digest: str | None = None
     draft_revision: str | None = None
+    marker_keys: tuple[str, ...] = ()
+    admission: Admission | None = None
+    verification: Verification | None = None
     delta: dict[str, object] | None = None
     hard_checks: HardChecks | None = None
     xor_dbu2: int | None = None
@@ -247,6 +255,7 @@ class _Run:
             seconds=budget.timeout_s,
         )
         self.permits: dict[str, Permit] = {}
+        self.runs: dict[str, tuple[BoundGds, DrcEvidence]] = {}
         self.log = bytearray()
 
     def bind(self, path: Path, digest: str) -> None:
@@ -313,7 +322,7 @@ class _Run:
         for stage in _STAGES:
             self.permits[stage] = self.permit("drc", stage)
 
-    def inspect(self, stage: str, geometry: Pair) -> tuple[PairLayout, tuple[Marker, ...]]:
+    def inspect(self, stage: str, geometry: Pair) -> tuple[BoundGds, tuple[Marker, ...]]:
         folder = self.out / stage
         folder.mkdir()
         profile = self.case.profile
@@ -325,7 +334,8 @@ class _Run:
                                  lambda: gap(geometry.left, geometry.right, self.case.target.interval))
         run = check(gds, self.config.process, folder, permit=self.permits.pop(stage),
                     docker=self.config.docker)
-        return gds.layout, self.archive(stage, run, distance)
+        self.runs[stage] = (gds, run)
+        return gds, self.archive(stage, run, distance)
 
     def archive(self, stage: str, run: DrcEvidence, distance: int) -> tuple[Marker, ...]:
         """Preserve M04 originals, then check scope before exposing a count to the gates."""
@@ -387,20 +397,32 @@ class _Run:
             raise _Rejected("dirty_baseline")
         # M02 and M19 need the proposed geometry. Only now materialize it.
         self.save(self.out / "case.json", case)
-        layout, initial = self.inspect("initial", case.initial)
-        original = inspect_pair(case, layout, endpoints=self.config.endpoints)
+        initial_gds, initial = self.inspect("initial", case.initial)
+        original = inspect_pair(case, initial_gds.layout, endpoints=self.config.endpoints)
         trial.parent_digest = original.parent_digest
         if original.status != "PASSED":
             raise ValueError(f"initial reachability: {original.reachability.details}")
-        match = locate(case.target, initial)
-        if match.reason:
-            raise _Rejected(match.reason)
-        if sum(m.multiplicity for m in initial) != 1:
-            raise _Rejected("incidental")
+        scenario = Scenario(
+            targets=(case.target,),
+            grant=case.profile.grant,
+            max_dx=case.profile.max_dx,
+            fixed_roles=case.fixed_roles,
+            bounds=case.profile.bounds,
+            solvability=case.solvability,
+        )
+        admission = admit_initial(scenario, self.runs["initial"][1])
+        if admission.status == "UNVERIFIED":
+            raise ValueError(admission.reason)
+        if admission.status != "ADMITTED":
+            raise _Rejected(admission.reason)
+        marker_key = admission.goals[0].marker_keys[0]
+        trial.admission = admission
+        trial.marker_keys = (marker_key,)
         trial.g1 = "ADMITTED"
         trial.g1_reason = "unique_target"
+        match = Match(case.target.target_id, (marker_key,))
         self.event("gate", "g1", status=trial.g1, target=match, reason=trial.g1_reason)
-        self.repair(initial, Location(case.target.rule, match.marker_keys[0]))
+        self.repair(initial, Location(case.target.rule, marker_key))
 
     def repair(self, initial: tuple[Marker, ...], target: Location) -> None:
         case, trial = self.case, self.trial
@@ -412,7 +434,8 @@ class _Run:
             raise _Invalid("draft parent mismatch")
         trial.draft_revision = draft.revision
         self.event("action", "action", move=draft.edit, source="profile.json", draft=draft)
-        layout, candidate = self.inspect("candidate", draft.geometry)
+        candidate_gds, candidate = self.inspect("candidate", draft.geometry)
+        layout = candidate_gds.layout
         delta = diff(_positions(initial), _positions(candidate))
         trial.delta = dict(removed=_rows(delta.removed), added=_rows(delta.added),
                            retained=_rows(delta.retained), by_rule=delta.by_rule)
@@ -424,19 +447,48 @@ class _Run:
         trial.xor_dbu2 = 2 * width * (before.y1 - before.y0)
         if hard.parent_digest != trial.parent_digest:
             raise ValueError("missing or unbound hard checks")
-        if hard.status == "REJECTED":
-            raise _Rejected("hard_checks")
-        if hard.status == "UNVERIFIED":
-            raise ValueError("incomplete hard checks")
+        initial_gds, initial_run = self.runs["initial"]
+        candidate_run = self.runs["candidate"][1]
+        action = ActionRecord(
+            parent_digest=trial.parent_digest,
+            revision=draft.revision,
+            inputs=json.dumps(
+                {"role": draft.edit.role, "action": draft.edit.action, "dx": draft.edit.dx},
+                sort_keys=True,
+            ),
+        )
+        locked = Candidate(
+            parent_digest=trial.parent_digest,
+            revision=draft.revision,
+            action=action,
+            gds=candidate_gds,
+        )
+        evidence = EvidenceSet(
+            parent_digest=trial.parent_digest,
+            parent_gds_sha256=initial_gds.sha256,
+            parent_report=initial_run,
+            report=candidate_run,
+            hard_checks=hard,
+            catalog=self.config.catalog,
+        )
+        verification = bind(locked, evidence)
+        if verification.status == "UNVERIFIED":
+            raise ValueError(verification.reason)
+        if verification.status == "INVALID":
+            raise _Invalid(verification.reason)
+        trial.verification = verification
         if trial.xor_dbu2 > self.config.xor_limit_dbu2:
             raise _Rejected("xor_limit")
-        if delta.added:
-            raise _Rejected("new_location")
-        if delta.retained or delta.removed[target] != 1:
-            raise _Rejected("target_retained")
+        verdict = judge(verification, Policy("target_strict", targets=(target,)))
+        if verdict.decision == "UNVERIFIED":
+            raise ValueError(verdict.reason)
+        if verdict.decision == "INVALID":
+            raise _Invalid(verdict.reason)
+        if verdict.decision != "ADVANCE":
+            raise _Rejected(verdict.reason)
         trial.g2 = "PASSED"
         trial.outcome = "REPAIRED"
-        trial.g2_reason = trial.reason = "target_removed"
+        trial.g2_reason = trial.reason = verdict.reason
         self.event("gate", "g2", status=trial.g2, reason=trial.reason)
 
 
