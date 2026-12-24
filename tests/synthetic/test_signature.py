@@ -279,3 +279,89 @@ def test_unbound_grant() -> None:
 )
 def test_relative_scene(changed: PairCase) -> None:
     assert signature(changed, INVARIANT) != signature(ORIGINAL, INVARIANT)
+
+
+def pair_with_incidentals(
+    entries: tuple[Incidental, ...], *, task_id: str = "original",
+) -> PairCase:
+    spec = PairSpec(
+        task=replace(ORIGINAL.task, task_id=task_id),
+        profile=replace(PROFILE, allowed_incidental=entries),
+        left=ORIGINAL.baseline.left,
+        right=ORIGINAL.baseline.right,
+        move_role="right_route",
+        dx=ORIGINAL.dx,
+        target_id=TARGET.target_id,
+        window=TARGET.window,
+        interval=TARGET.interval,
+        min_count=TARGET.min_count,
+        max_count=TARGET.max_count,
+    )
+    return resolve(spec)
+
+
+INCIDENTAL_A = Incidental(
+    rule="TEST.A", region=Rect(18, -1, 20, 1),
+    min_count=0, max_count=1, must_clear=True,
+)
+INCIDENTAL_VARIANTS = [
+    pytest.param(
+        Incidental(
+            rule="TEST.B", region=Rect(20, 1, 22, 3),
+            min_count=0, max_count=2, must_clear=False,
+        ),
+        id="different-rules",
+    ),
+    pytest.param(replace(INCIDENTAL_A, rule="TEST.B"), id="rule"),
+    pytest.param(replace(INCIDENTAL_A, region=Rect(17, -1, 20, 1)), id="x0"),
+    pytest.param(replace(INCIDENTAL_A, region=Rect(18, -2, 20, 1)), id="y0"),
+    pytest.param(replace(INCIDENTAL_A, region=Rect(18, -1, 21, 1)), id="x1"),
+    pytest.param(replace(INCIDENTAL_A, region=Rect(18, -1, 20, 2)), id="y1"),
+    pytest.param(replace(INCIDENTAL_A, min_count=1), id="min-count"),
+    pytest.param(replace(INCIDENTAL_A, max_count=2), id="max-count"),
+    pytest.param(replace(INCIDENTAL_A, must_clear=False), id="must-clear"),
+]
+
+
+@pytest.mark.parametrize("second_entry", INCIDENTAL_VARIANTS)
+def test_incidental_order(second_entry: Incidental) -> None:
+    original = pair_with_incidentals((INCIDENTAL_A, second_entry))
+    copy = pair_with_incidentals((second_entry, INCIDENTAL_A), task_id="copy")
+    assert original.initial == copy.initial
+
+    registry = SceneRegistry()
+    sent: list[PairCase] = []
+    first = registry.screen(
+        original, INVARIANT, attempt_id=1, event_id="first", generation_cost=3,
+        on_unique=sent.append,
+    )
+    second = registry.screen(
+        copy, INVARIANT, attempt_id=1, event_id="copy", generation_cost=7,
+        on_unique=sent.append,
+    )
+    assert first.key == second.key
+    assert (first.status, second.status) == ("UNIQUE", "REJECTED")
+    assert sent == [original]
+    assert registry.records == (first, second)
+    assert [row.generation_cost for row in registry.records] == [3, 7]
+    assert (second.task, second.event_id) == (copy.task, "copy")
+    assert original.target.allowed_incidental == (INCIDENTAL_A, second_entry)
+    assert copy.target.allowed_incidental == (second_entry, INCIDENTAL_A)
+    assert original.profile.allowed_incidental == (INCIDENTAL_A, second_entry)
+    assert copy.profile.allowed_incidental == (second_entry, INCIDENTAL_A)
+
+
+@pytest.mark.parametrize("changed", INCIDENTAL_VARIANTS)
+def test_incidental_semantics(changed: Incidental) -> None:
+    original = pair_with_incidentals((INCIDENTAL_A,))
+    different = pair_with_incidentals((changed,))
+    assert signature(original, INVARIANT) != signature(different, INVARIANT)
+
+
+def test_incidental_multiplicity() -> None:
+    other = replace(INCIDENTAL_A, rule="TEST.B")
+    original = pair_with_incidentals((INCIDENTAL_A, other, INCIDENTAL_A))
+    reordered = pair_with_incidentals((other, INCIDENTAL_A, INCIDENTAL_A))
+    reduced = pair_with_incidentals((other, INCIDENTAL_A))
+    assert signature(original, INVARIANT) == signature(reordered, INVARIANT)
+    assert signature(original, INVARIANT) != signature(reduced, INVARIANT)

@@ -64,15 +64,24 @@ def signature(scene: PairCase, grid: GridPolicy) -> SceneKey:
         return Rect(rect.x0 - x, rect.y0 - y, rect.x1 - x, rect.y1 - y)
 
     target = scene.target
+    # Declaration order has no priority. Sort all fields and retain repeated entries.
+    incidentals = sorted(
+        (
+            replace(item, region=relative(item.region))
+            for item in target.allowed_incidental
+        ),
+        key=lambda item: (
+            item.rule,
+            item.region.x0, item.region.y0, item.region.x1, item.region.y1,
+            item.min_count, item.max_count, item.must_clear,
+        ),
+    )
     relative_target = replace(
         target,
         target_id="target",
         window=relative(target.window),
         interval=Interval(target.interval.lo - y, target.interval.hi - y),
-        allowed_incidental=tuple(
-            replace(item, region=relative(item.region))
-            for item in target.allowed_incidental
-        ),
+        allowed_incidental=tuple(incidentals),
     )
     return SceneKey(
         grid=grid,
