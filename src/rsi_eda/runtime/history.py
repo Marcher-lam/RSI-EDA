@@ -99,21 +99,32 @@ def _revision(
     )
 
 
-def start(origin: PairCase, *, xor_limit_dbu2: int) -> DraftState:
-    """Create the first draft state for an immutable repair origin."""
+def start(
+    origin: PairCase, *, xor_limit_dbu2: int, parent_digest: str | None = None
+) -> DraftState:
+    """Create the first draft state for an immutable repair origin.
+
+    ``parent_digest`` lets an enclosing multi-object fixture supply the
+    shared accepted-parent identity; by default it is the origin case digest.
+    """
     if type(xor_limit_dbu2) is not int or xor_limit_dbu2 < 0:
         raise ValueError("xor_limit_dbu2 must be a nonnegative integer")
     origin_digest = _case_digest(origin)
+    if parent_digest is not None and (
+        not isinstance(parent_digest, str) or not parent_digest.strip()
+    ):
+        raise ValueError("parent_digest must be a nonblank string")
+    accepted_digest = origin_digest if parent_digest is None else parent_digest
     geometry = origin.initial
     return DraftState(
         origin=origin,
         accepted_parent=geometry,
-        accepted_digest=origin_digest,
+        accepted_digest=accepted_digest,
         geometry=geometry,
         history=(),
         actions=(),
         sequence=0,
-        revision=_revision(origin_digest, origin_digest, geometry, (), 0),
+        revision=_revision(origin_digest, accepted_digest, geometry, (), 0),
         xor_limit_dbu2=xor_limit_dbu2,
     )
 

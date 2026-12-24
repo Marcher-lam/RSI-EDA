@@ -5,23 +5,58 @@ import os
 import re
 import signal
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 import klayout.rdb as rdb
 
 from rsi_eda.core.geometry import Interval, Rect
-from rsi_eda.physical.pair_gds import BoundGds, PairLayout
 from rsi_eda.physical.preflight import Preflight
 from rsi_eda.runtime.budget import BudgetExhausted, Charge, Permit
+
+
+class LayoutData(Protocol):
+    """Read-only flat layout facts needed by a full check.
+
+    M03's two-object PairLayout satisfies this view. Multi-object repair
+    layouts may supply the same fields without weakening M03's contract.
+    """
+
+    @property
+    def top_cell(self) -> str: ...
+
+    @property
+    def dbu(self) -> float: ...
+
+    @property
+    def layer(self) -> int: ...
+
+    @property
+    def datatype(self) -> int: ...
+
+    @property
+    def objects(self) -> Mapping[str, Rect]: ...
+
+
+class BoundData(Protocol):
+    """File bytes and the layout that was read back from exactly those bytes."""
+
+    @property
+    def path(self) -> Path: ...
+
+    @property
+    def sha256(self) -> str: ...
+
+    @property
+    def layout(self) -> LayoutData: ...
 
 
 @dataclass(frozen=True)
@@ -48,7 +83,7 @@ _EDGE = rf"\({_COORD},{_COORD};{_COORD},{_COORD}\)"
 _PAIR = re.compile(rf"edge-pair: {_EDGE}/{_EDGE}")
 
 
-def _marker(rule: str, value: str, count: int, layout: PairLayout) -> Marker:
+def _marker(rule: str, value: str, count: int, layout: LayoutData) -> Marker:
     # KLayout writes edge-pair coordinates in micrometres. Never round to a DBU.
     match = _PAIR.fullmatch(value)
     if not match:
@@ -95,7 +130,7 @@ class DrcEvidence:
     """A report binding, not a G1 or G2 decision. None means no valid count."""
 
     verification_id: str
-    gds: BoundGds
+    gds: BoundData
     env: Preflight
     request: Charge | None
     command: tuple[str, ...]
@@ -633,7 +668,7 @@ def _execute(run: DrcEvidence, permit: Permit) -> DrcEvidence:
 
 
 def _binding(
-    gds: BoundGds, env: Preflight, out: Path, permit: Permit | None, docker: DockerConfig | None,
+    gds: BoundData, env: Preflight, out: Path, permit: Permit | None, docker: DockerConfig | None,
 ) -> DrcEvidence:
     folder = out / uuid4().hex
     report = (folder / "output" if docker else folder) / "report.lyrdb"
@@ -648,10 +683,10 @@ def _binding(
 
 
 def check(
-    gds: BoundGds, env: Preflight, out: Path, *, permit: Permit | None = None,
+    gds: BoundData, env: Preflight, out: Path, *, permit: Permit | None = None,
     docker: DockerConfig | None = None,
 ) -> DrcEvidence:
-    """Check M03 bytes with an approved M01 tool and a timed M10 reservation.
+    """Check layout bytes with an approved M01 tool and a timed M10 reservation.
 
     Caller supplies a trusted preflight and binding. No permit means no launch.
     Container profiles require a Docker binding to the host's approved deck.

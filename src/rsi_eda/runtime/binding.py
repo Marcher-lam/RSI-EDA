@@ -5,15 +5,52 @@ import re
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
-from rsi_eda.gates.pair_checks import HardChecks
-from rsi_eda.physical.full_drc import DrcEvidence
-from rsi_eda.physical.pair_gds import BoundGds, PairLayout
+from rsi_eda.physical.full_drc import BoundData, DrcEvidence, LayoutData
 
 Status = Literal["VERIFIED", "UNVERIFIED", "INVALID"]
 CheckStatus = Literal["PASSED", "REJECTED", "UNVERIFIED"]
 _DIGEST = re.compile("[0-9a-f]{64}")
+
+
+class CheckItem(Protocol):
+    @property
+    def status(self) -> CheckStatus: ...
+
+    @property
+    def details(self) -> tuple[str, ...]: ...
+
+
+class HardChecksView(Protocol):
+    """Structural view of hard checks for two- or multi-object layouts."""
+
+    @property
+    def parent_digest(self) -> str: ...
+
+    @property
+    def candidate(self) -> LayoutData: ...
+
+    @property
+    def objects(self) -> CheckItem: ...
+
+    @property
+    def authorization(self) -> CheckItem: ...
+
+    @property
+    def protection(self) -> CheckItem: ...
+
+    @property
+    def reachability(self) -> CheckItem: ...
+
+    @property
+    def partitions(self) -> CheckItem: ...
+
+    @property
+    def no_shorts(self) -> CheckItem: ...
+
+    @property
+    def status(self) -> CheckStatus: ...
 
 
 @dataclass(frozen=True)
@@ -63,7 +100,7 @@ class Candidate:
     parent_digest: str
     revision: str
     action: ActionRecord
-    gds: BoundGds
+    gds: BoundData
 
 
 @dataclass(frozen=True)
@@ -74,7 +111,7 @@ class EvidenceSet:
     parent_gds_sha256: str
     parent_report: DrcEvidence | None
     report: DrcEvidence | None
-    hard_checks: HardChecks | None
+    hard_checks: HardChecksView | None
     catalog: tuple[str, ...]
 
 
@@ -156,7 +193,7 @@ def _facts(items: tuple[MarkerFact, ...] | None) -> list[list[object]] | None:
     return [[item.rule, item.key, item.multiplicity] for item in items]
 
 
-def _same_layout(left: PairLayout, right: PairLayout) -> bool:
+def _same_layout(left: LayoutData, right: LayoutData) -> bool:
     return (
         left.top_cell == right.top_cell
         and left.dbu == right.dbu
@@ -216,7 +253,7 @@ def _verify_report(
     report: DrcEvidence | None,
     *,
     role: str,
-    expected_gds: BoundGds | None,
+    expected_gds: BoundData | None,
     expected_gds_sha256: str | None,
     catalog: tuple[str, ...],
 ) -> _ReportOutcome:
