@@ -5,11 +5,15 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal, localcontext
 from hashlib import sha256
 from pathlib import Path
 from select import select
+from time import sleep
+from typing import IO, Any
 
 import klayout.db as db
 import klayout.rdb as rdb
@@ -293,6 +297,75 @@ def test_changed_installation(tmp_path: Path) -> None:
     assert not result.report.exists() and ledger.balance("drc").started == 0
 
 
+@pytest.mark.parametrize("failure", [FileNotFoundError, KeyboardInterrupt])
+def test_unavailable_output_cancels_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[BaseException],
+) -> None:
+    gds = _pair(tmp_path)
+    env = _environment(tmp_path, "pass")
+    ledger = Ledger("task", {"drc": 1}, seconds=10)
+    permit = _reserve(ledger, gds)
+    error = failure("cannot resolve current directory")
+    out = Path("relative-output")
+    absolute = Path.absolute
+
+    def unavailable(path: Path) -> Path:
+        if path == out:
+            raise error
+        return absolute(path)
+
+    monkeypatch.setattr(Path, "absolute", unavailable)
+    if failure is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            check(gds, env, out, permit=permit)
+        assert caught.value is error
+    else:
+        result = check(gds, env, out, permit=permit)
+        assert result.status == "UNVERIFIED" and result.reason == str(error)
+    assert [e.state for e in ledger.events] == ["reserved", "cancelled"]
+    assert ledger.balance("drc").remaining == 1
+
+
+@pytest.mark.parametrize("source", ["source.gds", "controlled.lydrc"])
+@pytest.mark.parametrize("failure", [KeyboardInterrupt, RuntimeError], ids=["interrupt", "error"])
+def test_copy_failure_cancels_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, failure: type[BaseException],
+) -> None:
+    gds = _pair(tmp_path)
+    env = _environment(tmp_path, "pass")
+    ledger = Ledger("task", {"drc": 1}, seconds=10)
+    permit = _reserve(ledger, gds)
+    error = failure(f"copy interrupted at {source}")
+    read_bytes = Path.read_bytes
+    reads: list[Path] = []
+
+    def interrupt(path: Path) -> bytes:
+        if path == tmp_path / source:
+            reads.append(path)
+            raise error
+        return read_bytes(path)
+
+    def unexpected_launch(*args: object, **kwargs: object) -> None:
+        pytest.fail("started a tool during input preparation")
+
+    monkeypatch.setattr(Path, "read_bytes", interrupt)
+    monkeypatch.setattr(subprocess, "Popen", unexpected_launch)
+    if failure is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            check(gds, env, tmp_path / "out", permit=permit)
+        assert caught.value is error
+    else:
+        result = check(gds, env, tmp_path / "out", permit=permit)
+        assert result.status == "UNVERIFIED" and result.reason == str(error)
+        assert result.exit_code is None and not result.report.exists()
+    assert reads == [tmp_path / source]
+    assert [e.state for e in ledger.events] == ["reserved", "cancelled"]
+    assert ledger.events[-1].reason == str(error)
+    balance = ledger.balance("drc")
+    assert balance.started == balance.charged == balance.reserved == 0
+    assert balance.remaining == 1
+
+
 def test_no_reservation_or_spent_reservation(tmp_path: Path) -> None:
     gds = _pair(tmp_path)
     env = _environment(tmp_path, f"report.write_bytes({_report(tmp_path)!r})")
@@ -356,6 +429,136 @@ def test_dbu_is_exact_under_limited_precision(tmp_path: Path) -> None:
         result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds))
     assert result.status == "UNVERIFIED" and result.exit_code is None
     assert ledger.balance("drc").charged == 0
+
+
+class _BrokenMessage(RuntimeError):
+    def __str__(self) -> str:
+        raise RuntimeError("formatter failed")
+
+
+class _BrokenInterrupt(KeyboardInterrupt):
+    def __str__(self) -> str:
+        raise RuntimeError("formatter failed")
+
+
+@pytest.mark.parametrize(("error", "exited"), [
+    pytest.param(OSError(), False, id="empty-oserror"),
+    pytest.param(InterruptedError(), False, id="empty-interrupted"),
+    pytest.param(TimeoutError(), True, id="empty-timeout-after-exit"),
+    pytest.param(_BrokenMessage(), True, id="broken-message"),
+    pytest.param(_BrokenInterrupt(), False, id="broken-interrupt"),
+])
+def test_wait_failure_after_empty_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: BaseException, exited: bool,
+) -> None:
+    gds = _pair(tmp_path)
+    raw = _report(tmp_path)
+    ready = tmp_path / "ready"
+    env = _environment(tmp_path, f"""
+report.write_bytes({raw!r})
+Path({str(ready)!r}).touch()
+{'pass' if exited else 'time.sleep(15)'}
+""")
+    ledger = Ledger("task", {"drc": 1}, seconds=10)
+    out = tmp_path / "out"
+    wait = subprocess.Popen.wait
+    leaders: list[subprocess.Popen[bytes]] = []
+
+    def interrupt(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        if isinstance(process.args, (list, tuple)) and "-b" in process.args and not leaders:
+            leaders.append(process)
+            if exited:
+                assert wait(process, timeout=5) == 0
+            else:
+                for _ in range(500):
+                    if ready.exists():
+                        break
+                    sleep(0.01)
+            assert ready.exists()
+            raise error
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", interrupt)
+    permit = _reserve(ledger, gds)
+    if isinstance(error, KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt) as caught:
+            check(gds, env, out, permit=permit)
+        assert caught.value is error
+    else:
+        result = check(gds, env, out, permit=permit)
+        assert result.status == "UNVERIFIED" and result.markers is None
+        assert type(error).__name__ in result.reason
+        assert result.exit_code == (0 if exited else -signal.SIGKILL)
+        assert result.report_sha256 == sha256(raw).hexdigest()
+    assert [p.read_bytes() for p in out.glob("*/report.lyrdb")] == [raw]
+    assert [p.returncode for p in leaders] == [0 if exited else -signal.SIGKILL]
+    assert [e.state for e in ledger.events] == ["reserved", "charged", "started", "failed"]
+    assert type(error).__name__ in ledger.events[-1].reason
+
+
+@pytest.mark.parametrize("mode", ["ignored", "external-handler"])
+@pytest.mark.parametrize("code", [-9, 7])
+def test_unowned_child_status_cancels_before_launch(tmp_path: Path, mode: str, code: int) -> None:
+    gds = _pair(tmp_path)
+    raw = _report(tmp_path)
+    ending = "os.kill(os.getpid(), signal.SIGKILL)" if code == -9 else "sys.exit(7)"
+    env = _environment(tmp_path, f"import os, signal\nreport.write_bytes({raw!r})\n{ending}")
+    ledger = Ledger("task", {"drc": 1}, seconds=10)
+
+    def external_handler(signum: int, frame: object) -> None:
+        # The host owns child notifications. Do not reap unrelated pytest children.
+        pass
+
+    handler = signal.SIG_IGN if mode == "ignored" else external_handler
+    previous = signal.signal(signal.SIGCHLD, handler)
+    try:
+        result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds))
+        assert signal.getsignal(signal.SIGCHLD) == handler
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+    assert result.status == "UNVERIFIED" and result.markers is None
+    assert "SIGCHLD" in result.reason and result.exit_code is None
+    assert not result.report.exists() and not (result.directory / "batch.log").exists()
+    assert [e.state for e in ledger.events] == ["reserved", "cancelled"]
+    assert ledger.balance("drc").remaining == 1
+
+
+def test_child_status_lost_during_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gds = _pair(tmp_path)
+    raw = _report(tmp_path)
+    release = tmp_path / "release"
+    env = _environment(tmp_path, f"""
+import os, signal
+for _ in range(500):
+    if Path({str(release)!r}).exists():
+        report.write_bytes({raw!r})
+        os.kill(os.getpid(), signal.SIGKILL)
+    time.sleep(0.01)
+sys.exit(99)
+""")
+    ledger = Ledger("task", {"drc": 1}, seconds=10)
+    wait = subprocess.Popen.wait
+    previous = signal.getsignal(signal.SIGCHLD)
+    assert previous == signal.SIG_DFL
+
+    def lose_status(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        if isinstance(process.args, (list, tuple)) and "-b" in process.args:
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+            release.touch()
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", lose_status)
+    try:
+        result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds))
+        assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    assert result.report.read_bytes() == raw
+    assert result.status == "UNVERIFIED" and result.markers is None
+    assert "SIGCHLD" in result.reason and result.exit_code is None
+    assert [e.state for e in ledger.events] == ["reserved", "charged", "started", "failed"]
 
 
 def test_wait_error_reaps_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -467,6 +670,114 @@ subprocess.Popen([sys.executable, "-c", {descendant!r}, str(report)])
                 wait(process, timeout=5)
         finally:
             os.close(reader)
+
+
+@pytest.mark.parametrize(("code", "transient_denial"), [
+    pytest.param(0, False, id="0"),
+    pytest.param(7, False, id="7"),
+    pytest.param(0, True, id="transient-eperm"),
+])
+def test_normal_exit_stops_report_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, transient_denial: bool,
+) -> None:
+    gds = _pair(tmp_path)
+    raw = _report(tmp_path)
+    marked = _report(tmp_path, marked=True)
+    assert marked.count(b"<item>") == 3
+    ready, release = tmp_path / "ready", tmp_path / "release"
+    fifo = tmp_path / "writer.pipe"
+    os.mkfifo(fifo)
+    writer = f"""
+import os, sys, time
+from pathlib import Path
+assert os.getpgrp() == int(sys.argv[2])
+with Path({str(fifo)!r}).open("wb", buffering=0) as pipe:
+    Path({str(ready)!r}).touch()
+    for _ in range(1500):
+        if Path({str(release)!r}).exists():
+            Path(sys.argv[1]).write_bytes({marked!r})
+            pipe.write(b"rewritten")
+            break
+        time.sleep(0.01)
+"""
+    env = _environment(tmp_path, f"""
+import os, subprocess
+assert os.getpgrp() == os.getpid()
+report.write_bytes({raw!r})
+subprocess.Popen([sys.executable, "-c", {writer!r}, str(report), str(os.getpgrp())])
+for _ in range(500):
+    if Path({str(ready)!r}).exists():
+        sys.exit({code})
+    time.sleep(0.01)
+sys.exit(99)
+""")
+    killpg = os.killpg
+    signalled: int | None = None
+    injected = False
+
+    def observe_group(pid: int, sig: int) -> None:
+        nonlocal signalled, injected
+        if sig == 0 and pid == signalled and not injected:
+            injected = True
+            raise PermissionError("group is exiting")
+        killpg(pid, sig)
+        if sig == signal.SIGKILL:
+            signalled = pid
+
+    if transient_denial:
+        monkeypatch.setattr(os, "killpg", observe_group)
+    ledger = Ledger("task", {"drc": 1}, seconds=10)
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds))
+        assert injected == transient_denial
+        assert ready.exists() and result.exit_code == code
+        assert result.report.read_bytes() == raw
+        release.touch()  # Only a writer surviving check() can replace the report.
+        assert select([reader], [], [], 5)[0], "writer still owns its pipe"
+        notice = os.read(reader, 64)
+        assert result.report.read_bytes() == raw, "late write replaced the empty report"
+        assert notice == b""
+        assert result.report_sha256 == sha256(raw).hexdigest()
+        assert result.status == "UNVERIFIED" and result.markers is None and result.reason
+        assert [e.state for e in ledger.events] == ["reserved", "charged", "started", "failed"]
+    finally:
+        release.touch()
+        os.close(reader)
+
+
+@pytest.mark.parametrize("wait_error", [False, True], ids=["normal-wait", "failed-wait"])
+def test_unconfirmed_group_cleanup_prevents_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wait_error: bool,
+) -> None:
+    gds = _pair(tmp_path)
+    raw = _report(tmp_path)
+    env = _environment(tmp_path, f"report.write_bytes({raw!r})")
+    ledger = Ledger("task", {"drc": 1}, seconds=10)
+
+    def denied(pid: int, sig: int) -> None:
+        raise PermissionError("cannot check process group")
+
+    wait = subprocess.Popen.wait
+    injected = False
+
+    def interrupt(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        nonlocal injected
+        code = wait(process, timeout)
+        if wait_error and not injected and isinstance(process.args, (tuple, list)) and "-b" in process.args:
+            injected = True
+            raise InterruptedError()
+        return code
+
+    monkeypatch.setattr(subprocess.Popen, "wait", interrupt)
+    monkeypatch.setattr(os, "killpg", denied)
+    result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds))
+    assert result.status == "UNVERIFIED" and result.markers is None
+    assert "cannot check process group" in result.reason
+    if wait_error:
+        assert injected and "InterruptedError" in result.reason
+    assert result.report.read_bytes() == raw and result.report_sha256 is None
+    assert [e.state for e in ledger.events] == ["reserved", "charged", "started", "failed"]
 
 
 # Docker's external JSON/CLI boundary, based on the version-only API probe.
@@ -611,6 +922,60 @@ def _docker_environment(tmp_path: Path, case: str = "clean") -> tuple[Preflight,
                         image_digest=actual.image_digest))
     assert env.runnable
     return env, DockerConfig(str(client), tmp_path / "controlled.lydrc")
+
+
+@pytest.mark.parametrize("docker_mode", [False, True], ids=["local", "docker"])
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
+def test_log_close_after_launch_settles_started_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_mode: bool, failure: type[BaseException],
+) -> None:
+    gds = _pair(tmp_path)
+    if docker_mode:
+        env, docker = _docker_environment(tmp_path)
+    else:
+        env = _environment(tmp_path, "time.sleep(15)")
+        docker = None
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    permit = _reserve(ledger, gds)
+    error = failure("batch log close failed")
+    original_open = Path.open
+    popen = subprocess.Popen
+    children: list[subprocess.Popen[bytes]] = []
+
+    @contextmanager
+    def fail_close(path: Path, *args: Any, **kwargs: Any) -> Iterator[IO[Any]]:
+        with original_open(path, *args, **kwargs) as stream:
+            yield stream
+        if path.name == "batch.log":
+            raise error
+
+    def capture(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        child: subprocess.Popen[bytes] = popen(*args, **kwargs)
+        if isinstance(child.args, (tuple, list)) and (
+            "-b" in child.args[:2] or tuple(child.args[1:]) == ("start", "--attach", "2" * 64)
+        ):
+            children.append(child)
+        return child
+
+    monkeypatch.setattr(Path, "open", fail_close)
+    monkeypatch.setattr(subprocess, "Popen", capture)
+    try:
+        if failure is KeyboardInterrupt:
+            with pytest.raises(KeyboardInterrupt) as caught:
+                check(gds, env, tmp_path / "out", permit=permit, docker=docker)
+            assert caught.value is error
+        else:
+            result = check(gds, env, tmp_path / "out", permit=permit, docker=docker)
+            assert result.status == "UNVERIFIED" and result.reason == str(error)
+        assert [e.state for e in ledger.events] == ["reserved", "charged", "started", "failed"]
+        assert len(children) == 1 and children[0].returncode is not None
+        if docker_mode:
+            assert json.loads((tmp_path / "docker-state.json").read_text()) == {}
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
 
 
 def test_docker_clean_report(tmp_path: Path) -> None:
@@ -767,6 +1132,39 @@ def test_docker_probe_cancellation_survives_cleanup_error(
         subprocess.run([docker.executable, "rm", "--force", "1" * 64], check=True, capture_output=True)
 
 
+def test_local_log_open_cannot_start_past_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gds = _pair(tmp_path)
+    env = _environment(tmp_path, "pass")
+    now = 0.0
+    ledger = Ledger("task", {"drc": 1}, seconds=5, clock=lambda: now)
+    original_open = Path.open
+    popen = subprocess.Popen
+    starts: list[float] = []
+
+    @contextmanager
+    def slow_open(path: Path, *args: Any, **kwargs: Any) -> Iterator[IO[Any]]:
+        nonlocal now
+        with original_open(path, *args, **kwargs) as stream:
+            if path.name == "batch.log":
+                now = 5.1
+            yield stream
+
+    def observe(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        if "-b" in args[0]:
+            starts.append(ledger.remaining_seconds)
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr("rsi_eda.physical.full_drc.monotonic", lambda: now)
+    monkeypatch.setattr(Path, "open", slow_open)
+    monkeypatch.setattr(subprocess, "Popen", observe)
+    result = check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds))
+    assert now == 5.1 and starts == []
+    assert result.status == "UNVERIFIED" and result.exit_code is None
+    assert [e.state for e in ledger.events] == ["reserved", "charged", "not_started"]
+
+
 def test_docker_inspection_cannot_start_past_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -801,9 +1199,9 @@ def test_docker_inspection_cannot_start_past_deadline(
     assert json.loads((tmp_path / "docker-state.json").read_text()) == {}
 
 
-@pytest.mark.parametrize("cancelled", [False, True], ids=["error", "interrupt"])
+@pytest.mark.parametrize("mode", ["error", "interrupt", "broken-wait"])
 def test_docker_diagnostic_failure_still_settles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancelled: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
     gds = _pair(tmp_path)
     env, docker = _docker_environment(tmp_path, "remove-failed")
@@ -822,17 +1220,20 @@ def test_docker_diagnostic_failure_still_settles(
     def interrupt(process: subprocess.Popen[bytes], timeout: float | None = None) -> int:
         nonlocal injected
         code = wait(process, timeout)
-        if cancelled and not injected and isinstance(process.args, (tuple, list)) and tuple(
+        if mode != "error" and not injected and isinstance(process.args, (tuple, list)) and tuple(
             process.args[1:]
         ) == ("start", "--attach", "2" * 64):
             injected = True
+            if mode == "broken-wait":
+                assert code == 0
+                raise _BrokenMessage()
             raise interruption
         return code
 
     monkeypatch.setattr(Path, "write_text", disk_full)
     monkeypatch.setattr(subprocess.Popen, "wait", interrupt)
     try:
-        if cancelled:
+        if mode == "interrupt":
             with pytest.raises(KeyboardInterrupt) as caught:
                 check(gds, env, tmp_path / "out", permit=_reserve(ledger, gds), docker=docker)
             assert caught.value is interruption
@@ -843,6 +1244,8 @@ def test_docker_diagnostic_failure_still_settles(
         assert ledger.balance("drc").charged == ledger.balance("drc").failed == 1
         assert "cleanup unavailable" in ledger.events[-1].reason
         assert "diagnostic volume full" in ledger.events[-1].reason
+        if mode == "broken-wait":
+            assert injected and "_BrokenMessage" in ledger.events[-1].reason
     finally:
         (tmp_path / "docker-case").write_text("clean")
         subprocess.run([docker.executable, "rm", "--force", "2" * 64], check=True, capture_output=True)

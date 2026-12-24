@@ -6,12 +6,12 @@ import re
 import signal
 import subprocess
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from typing import Literal, cast
 from uuid import uuid4
 from xml.etree import ElementTree as ET
@@ -239,7 +239,15 @@ def _verify_files(evidence: DrcEvidence) -> None:
             raise ValueError(f"digest mismatch: {path.name}")
 
 
+def _require_child_status() -> None:
+    # With SIGCHLD ignored or owned by another reaper, Popen.wait can translate
+    # a lost child status (ECHILD) into 0. Never change the host's signal policy.
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise ValueError("DRC requires the default SIGCHLD disposition")
+
+
 def _prepare(evidence: DrcEvidence) -> None:
+    _require_child_status()
     gds, env, request = evidence.gds, evidence.env, evidence.request
     profile, actual = env.profile, env.actual
     if not env.runnable or not actual.deck_path:
@@ -269,7 +277,9 @@ def _prepare(evidence: DrcEvidence) -> None:
     _verify_files(evidence)
 
 
-def _launch(evidence: DrcEvidence, timeout: float | None) -> tuple[subprocess.Popen[bytes], float]:
+def _launch(
+    evidence: DrcEvidence, timeout: float | None, logs: ExitStack,
+) -> tuple[subprocess.Popen[bytes], float]:
     if timeout is None:
         raise ValueError("missing DRC deadline")
     deadline = monotonic() + timeout
@@ -283,14 +293,45 @@ def _launch(evidence: DrcEvidence, timeout: float | None) -> tuple[subprocess.Po
     if os.path.lexists(evidence.report):
         raise ValueError("report exists before launch")
     _verify_files(evidence)
+    log = logs.enter_context((folder / "batch.log").open("xb"))
     if monotonic() >= deadline:
         raise BudgetExhausted("timeout before DRC")
-    with (folder / "batch.log").open("xb") as log:
-        process = subprocess.Popen(
-            evidence.command, cwd=folder, stdin=subprocess.DEVNULL,
-            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-        )
+    process = subprocess.Popen(
+        evidence.command, cwd=folder, stdin=subprocess.DEVNULL,
+        stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+    )
     return process, deadline
+
+
+def _diagnostic(exc: BaseException) -> str:
+    """A missing or broken error message must never prevent settlement."""
+    try:
+        return str(exc) or type(exc).__name__
+    except BaseException:
+        return type(exc).__name__
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _confirm_group_exit(pgid: int) -> None:
+    # SIGKILL is asynchronous. Never snapshot a report while writers may remain.
+    for _ in range(100):
+        try:
+            if not _group_exists(pgid):
+                return
+        except PermissionError:
+            # macOS can report EPERM briefly between SIGKILL and ESRCH.
+            # Only ESRCH confirms exit. Propagate a persistent denial below.
+            pass
+        sleep(0.01)
+    if _group_exists(pgid):
+        raise RuntimeError("batch process group did not exit")
 
 
 def _terminate(process: subprocess.Popen[bytes]) -> int:
@@ -308,7 +349,9 @@ def _terminate(process: subprocess.Popen[bytes]) -> int:
         finally:
             process.wait(timeout=5)
         raise
-    return process.wait()
+    code = process.wait(timeout=5)
+    _confirm_group_exit(process.pid)
+    return code
 
 
 @contextmanager
@@ -349,7 +392,7 @@ def _docker_remove(run: DrcEvidence, container: str) -> None:
             _docker(run, ("rm", "--force", container), 5)
             return
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            if "No such container" in str(exc):
+            if "No such container" in _diagnostic(exc):
                 return
             if attempt:
                 raise
@@ -426,7 +469,7 @@ def _docker_inspect(
 
 
 def _launch_docker(
-    run: DrcEvidence, timeout: float | None,
+    run: DrcEvidence, timeout: float | None, logs: ExitStack,
 ) -> tuple[subprocess.Popen[bytes], float, DrcEvidence]:
     assert run.docker is not None and run.env.actual.image_digest is not None
     if timeout is None:
@@ -463,13 +506,14 @@ def _launch_docker(
         container = _docker_create(run, name, run.command, deadline)
         _docker_inspect(run, container, "container-created", run.command,
                         min(5, deadline - monotonic()))
-        with (run.directory / "batch.log").open("xb") as log:
-            if monotonic() >= deadline:
-                raise BudgetExhausted("timeout before DRC")
-            process = subprocess.Popen((run.docker.executable, "start", "--attach", container),
-                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                       start_new_session=True)
-        return process, deadline, replace(run, container_id=container)
+        log = logs.enter_context((run.directory / "batch.log").open("xb"))
+        bound = replace(run, container_id=container)
+        if monotonic() >= deadline:
+            raise BudgetExhausted("timeout before DRC")
+        process = subprocess.Popen((run.docker.executable, "start", "--attach", container),
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+        return process, deadline, bound
 
 
 def _finish_docker(run: DrcEvidence) -> DrcEvidence:
@@ -491,68 +535,88 @@ def _finish_docker(run: DrcEvidence) -> DrcEvidence:
                    reason=run.reason or (f"container exit {code}" if code else ""))
 
 
-def _wait(process: subprocess.Popen[bytes], deadline: float, run: DrcEvidence) -> DrcEvidence:
+def _wait(
+    process: subprocess.Popen[bytes], deadline: float, run: DrcEvidence,
+) -> tuple[DrcEvidence, bool]:
+    """Return the observed exit and whether the whole group finished normally."""
     try:
         code = process.wait(timeout=max(0, deadline - monotonic()))
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        reason = "batch timeout" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
-        return replace(run, exit_code=_terminate(process), reason=reason)
-    return replace(run, exit_code=code, reason=f"batch exit {code}" if code else "")
+    except (subprocess.TimeoutExpired, OSError, RuntimeError) as exc:
+        reason = "batch timeout" if isinstance(exc, subprocess.TimeoutExpired) else _diagnostic(exc)
+        return replace(run, reason=reason), False
+    _require_child_status()
+    if _group_exists(process.pid):
+        return replace(run, exit_code=code, reason="batch left descendants running"), False
+    return replace(run, exit_code=code, reason=f"batch exit {code}" if code else ""), True
 
 
-def _collect(run: DrcEvidence) -> DrcEvidence:
+def _collect(run: DrcEvidence, *, batch_ok: bool) -> DrcEvidence:
     report = run.report
     try:
         if report.is_symlink() or not report.is_file() or report.stat().st_nlink != 1:
             raise ValueError("missing regular report")
         raw = report.read_bytes()
         run = replace(run, report_sha256=sha256(raw).hexdigest())
-        if run.reason:
+        if not batch_ok or run.exit_code != 0:
             return run
         _verify_files(run)
         return _parse(raw, run)
     except (OSError, ValueError, ET.ParseError, LookupError) as exc:
-        return replace(run, reason=run.reason or str(exc))
+        return replace(run, reason=run.reason or _diagnostic(exc))
+
+
+def _abort(
+    run: DrcEvidence, process: subprocess.Popen[bytes], exc: BaseException,
+) -> str:
+    """Stop local and daemon-owned writers, keeping the original failure first."""
+    reason = _diagnostic(exc)
+    if run.reason:
+        reason = f"{run.reason}; {reason}"
+    cleanup_errors = []
+    try:
+        _terminate(process)
+    except BaseException as cleanup:
+        cleanup_errors.append(_diagnostic(cleanup))
+    if run.container_id:
+        try:
+            _docker_remove(run, run.container_id)
+        except BaseException as cleanup:
+            cleanup_errors.append(_diagnostic(cleanup))
+    if cleanup_errors:
+        reason += "; cleanup failed: " + "; ".join(cleanup_errors)
+        try:
+            (run.directory / "cleanup-errors.json").write_text(json.dumps(cleanup_errors))
+        except BaseException as diagnostic:
+            # An audit write must not strand the charge or mask cancellation.
+            reason += "; diagnostic failed: " + _diagnostic(diagnostic)
+    return reason
 
 
 def _execute(run: DrcEvidence, permit: Permit) -> DrcEvidence:
-    try:
-        _prepare(run)
-    except (OSError, ValueError) as exc:
-        permit.cancel(str(exc))
-        return replace(run, reason=str(exc))
-
     # Permit.start settles a failed launch itself. Only a started process
     # may be marked failed or completed by this caller.
-    if run.docker is None:
-        process, deadline = permit.start(lambda timeout: _launch(run, timeout))
-    else:
-        process, deadline, run = permit.start(lambda timeout: _launch_docker(run, timeout))
+    logs = ExitStack()
+    with _cleanup_on_error(logs.close):
+        if run.docker is None:
+            process, deadline = permit.start(lambda timeout: _launch(run, timeout, logs))
+        else:
+            process, deadline, run = permit.start(lambda timeout: _launch_docker(run, timeout, logs))
+    result = run
     try:
-        result = _wait(process, deadline, run)
+        # Closing the parent's log can fail after Popen has returned a live child.
+        # The permit must already be started and the handle available for cleanup.
+        logs.close()
+        result, finished = _wait(process, deadline, run)
+        if not finished:
+            # Preserve the wait failure even if reaping reports zero or itself fails.
+            result = replace(result, exit_code=_terminate(process))
+        batch_ok = finished and result.exit_code == 0
         if run.docker:
             result = _finish_docker(result)
-        result = _collect(result)
+        result = _collect(result, batch_ok=batch_ok)
     except BaseException as exc:
         # Even an interrupted wait or failure to reap must settle the charge.
-        cleanup_errors = []
-        try:
-            _terminate(process)
-        except BaseException as cleanup:
-            cleanup_errors.append(str(cleanup) or type(cleanup).__name__)
-        if run.container_id:
-            try:
-                _docker_remove(run, run.container_id)
-            except BaseException as cleanup:
-                cleanup_errors.append(str(cleanup) or type(cleanup).__name__)
-        reason = str(exc) or type(exc).__name__
-        if cleanup_errors:
-            reason += "; cleanup failed: " + "; ".join(cleanup_errors)
-            try:
-                (run.directory / "cleanup-errors.json").write_text(json.dumps(cleanup_errors))
-            except BaseException as diagnostic:
-                # An audit write must not strand the charge or mask cancellation.
-                reason += "; diagnostic failed: " + (str(diagnostic) or type(diagnostic).__name__)
+        reason = _abort(result, process, exc)
         permit.fail(reason)
         if isinstance(exc, (OSError, ValueError, RuntimeError, BudgetExhausted, subprocess.TimeoutExpired)):
             return replace(run, reason=reason)
@@ -564,8 +628,23 @@ def _execute(run: DrcEvidence, permit: Permit) -> DrcEvidence:
             permit.complete()
         except BudgetExhausted as exc:
             # M10 already recorded the missed deadline.
-            return replace(result, reason=str(exc), markers=None)
+            return replace(result, reason=_diagnostic(exc), markers=None)
     return result
+
+
+def _binding(
+    gds: BoundGds, env: Preflight, out: Path, permit: Permit | None, docker: DockerConfig | None,
+) -> DrcEvidence:
+    folder = out / uuid4().hex
+    report = (folder / "output" if docker else folder) / "report.lyrdb"
+    tool_folder = Path("/inputs") if docker else folder
+    command = (
+        env.actual.klayout_path or "", "-b", "-r", str(tool_folder / "deck.lydrc"),
+        "-rd", f"in_gds={tool_folder / 'input.gds'}", "-rd",
+        f"report_file={'/out/report.lyrdb' if docker else report}",
+    )
+    request = None if permit is None else permit.request
+    return DrcEvidence(folder.name, gds, env, request, command, report, docker=docker)
 
 
 def check(
@@ -579,20 +658,25 @@ def check(
     Every attempt uses a fresh directory. Only a complete report yields markers.
     """
     start = monotonic()
-    folder = out.absolute() / uuid4().hex
-    report = (folder / "output" if docker else folder) / "report.lyrdb"
-    tool_folder = Path("/inputs") if docker else folder
-    command = (
-        env.actual.klayout_path or "", "-b", "-r", str(tool_folder / "deck.lydrc"),
-        "-rd", f"in_gds={tool_folder / 'input.gds'}", "-rd",
-        f"report_file={'/out/report.lyrdb' if docker else report}",
-    )
-    request = None if permit is None else permit.request
-    run = DrcEvidence(folder.name, gds, env, request, command, report, docker=docker)
-    if permit is None:
-        return replace(run, reason="missing DRC reservation")
+    run = None
+    try:
+        run = _binding(gds, env, out.absolute(), permit, docker)
+        if permit is None:
+            return replace(run, reason="missing DRC reservation")
+        _prepare(run)
+    except BaseException as exc:
+        reason = _diagnostic(exc)
+        if permit is not None:
+            permit.cancel(reason)
+        if not isinstance(exc, (OSError, ValueError, RuntimeError)):
+            raise
+        # If even the working directory is unavailable, retain the requested
+        # relative destination for diagnostics only. Never launch from it.
+        if run is None:
+            run = _binding(gds, env, out, permit, docker)
+        return replace(run, reason=reason, elapsed_seconds=monotonic() - start)
     try:
         result = _execute(run, permit)
     except (OSError, ValueError, RuntimeError, BudgetExhausted, subprocess.TimeoutExpired) as exc:
-        result = replace(run, reason=str(exc))
+        result = replace(run, reason=_diagnostic(exc))
     return replace(result, elapsed_seconds=monotonic() - start)
