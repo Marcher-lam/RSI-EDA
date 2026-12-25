@@ -606,6 +606,7 @@ def test_blocked_feedback(
     revision = _revision() if operation == "add" else None
     commits_before = len(list((root / "commits").glob("*.json")))
     snapshots_before = len(list((root / "snapshots").glob("*.json")))
+    views_before = sorted(path.name for path in (root / "views").glob("*"))
     pointer_before = read_pointer(store)
 
     settlement = settle_one(
@@ -617,6 +618,7 @@ def test_blocked_feedback(
     assert read_pointer(store) == pointer_before
     assert len(list((root / "commits").glob("*.json"))) == commits_before
     assert len(list((root / "snapshots").glob("*.json"))) == snapshots_before
+    assert sorted(path.name for path in (root / "views").glob("*")) == views_before
     assert not (root / "experiences").exists()
     assert not (root / "audit").exists()
 

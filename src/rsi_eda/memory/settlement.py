@@ -594,8 +594,12 @@ def replay_settlement(
         )
 
     checked.append("evidence")
+    try:
+        evidence_refs = _str_list(task_data, "evidence")
+    except ValueError as exc:
+        return _mismatch(event_id, f"evidence refs invalid: {exc}", checked)
     recomputed_review = resolve_evidence(
-        _str_list(task_data, "evidence"), context.archive, context.permits
+        evidence_refs, context.archive, context.permits
     )
     recomputed_plain = _review_json(recomputed_review)
     recorded_plain = _review_json(recorded_review)

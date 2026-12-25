@@ -34,7 +34,7 @@ _KINDS = frozenset({"empty", "text"})
 class BindingRequest:
     mode: BindingMode
     registry: FactRegistry
-    retrieval_strategy: str = "default"
+    retrieval_strategy: str = "rank-v1"
     snapshot_ref: SnapshotRef | None = None
     expected_commit: str | None = None
     view_id: str | None = None

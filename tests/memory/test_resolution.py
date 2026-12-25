@@ -179,7 +179,7 @@ def test_split_overlap() -> None:
 
 
 @pytest.mark.parametrize(
-    ("current", "proposal", "evidence"),
+    ("current", "proposal", "evidence", "keyword"),
     [
         pytest.param(
             _current((0, 18)),
@@ -188,6 +188,7 @@ def test_split_overlap() -> None:
                 _fact("evidence-00001"),
                 _fact("evidence-00002", outcome="failed", hard_status="REJECTED"),
             ),
+            "separable boundary",
             id="whole-range-disputed",
         ),
         pytest.param(
@@ -197,6 +198,7 @@ def test_split_overlap() -> None:
                 _fact("evidence-00001"),
                 _fact("evidence-00002", outcome="failed", hard_status="REJECTED"),
             ),
+            "separable boundary",
             id="missing-interval",
         ),
         pytest.param(
@@ -206,6 +208,7 @@ def test_split_overlap() -> None:
                 _fact("evidence-00001"),
                 _fact("evidence-00002", outcome="failed", hard_status="REJECTED"),
             ),
+            "does not authorize",
             id="rejected-proposal",
         ),
         pytest.param(
@@ -216,19 +219,49 @@ def test_split_overlap() -> None:
                 _fact("evidence-00002", outcome="failed", hard_status="REJECTED"),
                 publishable=False,
             ),
+            "evidence is insufficient",
             id="insufficient-evidence",
+        ),
+        pytest.param(
+            _current((0, 36)),
+            ResolutionProposal(operation="split", reason="证据范围不符仍拆分"),
+            _review(
+                _fact("evidence-00001", action="shift_left_route"),
+                _fact(
+                    "evidence-00002",
+                    action="shift_left_route",
+                    outcome="failed",
+                    hard_status="REJECTED",
+                ),
+            ),
+            "evidence is insufficient",
+            id="scope-mismatch-evidence",
+        ),
+        pytest.param(
+            _current((0, 36)),
+            ResolutionProposal(operation="split", reason="证据方向不相反仍拆分"),
+            _review(
+                _fact("evidence-00001"),
+                _fact("evidence-00002"),
+            ),
+            "evidence is insufficient",
+            id="non-opposing-evidence",
         ),
     ],
 )
 def test_pause_all(
-    current: Scope, proposal: ResolutionProposal, evidence: EvidenceReview
+    current: Scope,
+    proposal: ResolutionProposal,
+    evidence: EvidenceReview,
+    keyword: str,
 ) -> None:
     dispute = _dispute()
 
     plan = resolve_dispute(dispute, current, proposal, evidence)
 
     assert plan.outcome == "pause"
-    assert plan.reason
+    assert keyword in plan.reason
+    assert plan.retired == ()
     assert len(plan.entries) == 1
     entry = plan.entries[0]
     assert entry.status == "pending"
