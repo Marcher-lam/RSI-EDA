@@ -1,15 +1,21 @@
-"""Wide development worker. Only fixed offline recordings may reach the Actor."""
+"""Independent admitted tasks. Literal recordings, isolated playback and local calls use distinct entries."""
 import ast
 import json
+import math
 from tempfile import mkdtemp
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
+from rsi_eda.actor.dispatch import Binding as EditBinding
+from rsi_eda.actor.dispatch import Context, EditLock, EditScope, Workspace, run_bound_edit
+from rsi_eda.actor.interpreter import Limits as ProgramLimits
+from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
 from rsi_eda.actor.request import Program
 from rsi_eda.actor.session import Answer, ApiBudget, Request, Session, ask
+from rsi_eda.block.permissions import BLOCK_METAL_LAYERS, BLOCK_VIA_LAYERS
 from rsi_eda.gates.g2 import judge
 from rsi_eda.memory.binding import Binding, BindingRequest, bind
 from rsi_eda.memory.objects import ObjectStore
@@ -17,16 +23,19 @@ from rsi_eda.memory.match import Contributor, LocalFacts, Target
 from rsi_eda.memory.retrieval import SUPPORTED_STRATEGIES, Retrieval
 from rsi_eda.repair.diagnose import Opening
 from rsi_eda.repair.guidance import Focus, FocusResult, Observation, query_focus
+from rsi_eda.tools.expand import Candidate
 from rsi_eda.tools.inspect import ObjectView
 from rsi_eda.tools.measure import measure
-from rsi_eda.tools.preview import Parent
+from rsi_eda.tools.preview import Draft, Parent
+from rsi_eda.tools.preview import Limits as ViewLimits
 from rsi_eda.tools.rules import RuleBundle, RuleEntry
 from rsi_eda.wide.admission import AdmissionTrace, Initial, verify_trace
-from rsi_eda.runtime.budget import reserve
+from rsi_eda.runtime.budget import Ledger, Resource, reserve
 from rsi_eda.wide import mechanism, transfer
 from rsi_eda.wide.mechanism_backend import Action, _evidence, box, edit_mechanism
 from rsi_eda.wide.transfer_backend import TransferEnvironment, edit_transfer
-from rsi_eda.wide.allocation import BatchPlan
+from rsi_eda.wide.allocation import BatchPlan, Funds, plan_batch
+from rsi_eda.wide.explore import CellProposals
 
 
 @dataclass(frozen=True)
@@ -34,6 +43,88 @@ class RecordedActor:
     request: BindingRequest
     store: ObjectStore
     responses: tuple[tuple[str, Answer], ...]
+
+
+@dataclass(frozen=True)
+class WorkerFunds(Funds):
+    """Extend W08's additive reservation before W09 seals any slot."""
+    preview: int = 0
+    program: int = 0
+    measure: int = 0
+
+    def __add__(self, other: Funds) -> "WorkerFunds":
+        return WorkerFunds(**{key: value + getattr(other, key, 0) for key, value in asdict(self).items()})
+
+    def __radd__(self, other: Funds) -> "WorkerFunds":
+        return self + other
+
+
+def reserve_workers(plan: BatchPlan, *, previews: int) -> BatchPlan:
+    """The two registered W10 base cells. Only the transfer slot may be revised."""
+    demands = plan.policy.demands
+    if (tuple(d.kind for d in demands) != ("mechanism", "transfer") or plan.skipped
+            or any(d.base != 1 or d.goal != 1 or d.cost.api != 1 for d in demands)
+            or tuple(d.cell for d in demands) != tuple(p.cell for p in plan.selected)):
+        raise ValueError("expected two frozen W10 base cells")
+    policy = replace(plan.policy, demands=tuple(
+        replace(d, cost=WorkerFunds(**asdict(replace(d.cost, generation=i, initial=i)),
+                                    preview=1, program=1, measure=2))
+        for i, d in enumerate(demands, 1)
+    ))
+    total = WorkerFunds(**asdict(plan.remaining), preview=previews, program=2, measure=4)
+    cells = CellProposals(tuple(d.cell for d in demands), (), plan.archive)
+    chosen = plan_batch(plan.previous, cells, policy, total)
+    return replace(chosen, spent=WorkerFunds(), reserved=chosen.reserved if chosen.selected else WorkerFunds())
+
+
+def _quotas(funds: Funds) -> dict[Resource, int]:
+    if not isinstance(funds, WorkerFunds):
+        raise ValueError("missing program or preview reservation")
+    return {"api": funds.api, "program": funds.program, "preview": funds.preview,
+            "drc": funds.baseline + funds.initial + funds.candidate, "measure": funds.measure}
+
+
+@dataclass(frozen=True, init=False)
+class WorkerAccounts:
+    """The batch ledger and the exact task ledgers supplied to admission."""
+
+    plan: BatchPlan
+    group: Ledger
+    tasks: tuple[Ledger, ...]
+
+    def __init__(self, plan: BatchPlan, *, seconds: float, api_timeout: float) -> None:
+        held = WorkerFunds()
+        for pick in plan.selected:
+            funds = pick.reserved
+            if (not isinstance(funds, WorkerFunds) or funds.preview != 1 or funds.api != 1
+                    or funds.program != 1 or funds.measure != 2 or funds.candidate != 1):
+                raise ValueError("wrong task reservation")
+            held += funds
+        if (held != plan.reserved or not isinstance(plan.remaining, WorkerFunds)
+                or not held.fits(plan.remaining) or not 0 < api_timeout <= seconds or not math.isfinite(seconds)):
+            raise ValueError("invalid batch reservation")
+        group = Ledger(plan.policy.batch_id, _quotas(held), seconds=seconds)
+        tasks = tuple(Ledger(p.seed.task_id, _quotas(p.reserved), parent=group,
+                             seconds=seconds, api_timeout=api_timeout) for p in plan.selected)
+        object.__setattr__(self, "plan", plan)
+        object.__setattr__(self, "group", group)
+        object.__setattr__(self, "tasks", tasks)
+
+
+@dataclass(frozen=True)
+class IsolatedRecords(RecordedActor):
+    accounts: WorkerAccounts
+    route: LocalRoute
+
+
+@dataclass(frozen=True)
+class LocalActor:
+    request: BindingRequest
+    store: ObjectStore
+    accounts: WorkerAccounts
+    route: LocalRoute
+    approvals: tuple[tuple[str, Approval], ...]
+    secret: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -53,7 +144,7 @@ class TaskArchive:
     error: str = ""
 
 
-def _lock(plan: BatchPlan, actor: RecordedActor) -> Binding:
+def _lock(plan: BatchPlan, actor: RecordedActor | LocalActor) -> Binding:
     request = actor.request
     previous = plan.previous
     if (request.mode != "repair" or not request.snapshot_ref or request.allow_empty_fallback
@@ -69,18 +160,27 @@ def _lock(plan: BatchPlan, actor: RecordedActor) -> Binding:
     return locked
 
 
-def _query(initial: Initial, locked: Binding) -> FocusResult:
+def _opening(initial: Initial) -> Opening:
     parent, env = initial.parent, initial.env
     scene, report = parent.scene, parent.report
-    rule, goal = env.rule, initial.binding.goal
+    rule = env.rule
     proof = _evidence(report, scene, initial.binding.material.top, env)
     objects = {f.role: ObjectView(f.role, f.layer, f.datatype, box(f), source=f.source,
+                                  instance=f.path[0].placement if f.path else None,
                                   editable=bool(f.actions), protected=f.protected,
                                   polygon=len(f.points) != 4) for f in scene.features}
     rules = RuleBundle(rule.digest, rule.digest, {
         rule.name: RuleEntry(f"spacing >= {rule.spacing_dbu}", "DBU"),
     })
-    opening = Opening(parent=Parent(report.gds_sha256, objects), report=proof, rules=rules)
+    return Opening(parent=Parent(report.gds_sha256, objects), report=proof, rules=rules)
+
+
+def _query(initial: Initial, locked: Binding) -> FocusResult:
+    parent, env = initial.parent, initial.env
+    scene, report = parent.scene, parent.report
+    rule, goal = env.rule, initial.binding.goal
+    opening = _opening(initial)
+    objects = opening.parent.objects
     interval = goal.interval
     if interval is None:
         raise ValueError("missing interval")
@@ -189,6 +289,115 @@ def _simulate(initial: Initial, program: Program, out: Path, data: dict[str, obj
         permit.fail(type(exc).__name__)
         raise
     permit.complete()
+    return _verify_action(initial, action, out, data, None)
+
+
+def _check_preview(locked: Candidate, lock: EditLock) -> list[str]:
+    """Resolve conservative rectangle warnings only with stronger source evidence."""
+    if lock.draft != locked.first.draft_digest:
+        raise ValueError("different preview draft")
+    resolved = []
+    covered = set()
+    if lock.grant.action == "move_edge":
+        # A fully uncovered cut disappears from preview's overlap list.
+        for role in lock.grant.placements:
+            pad = locked.parent.objects[role]
+            for key, cut in locked.parent.objects.items():
+                if (cut.polygon or not cut.protected or cut.layer not in BLOCK_VIA_LAYERS
+                        or pad.layer not in BLOCK_METAL_LAYERS or cut.datatype or pad.datatype
+                        or not cut.instance or cut.instance != pad.instance
+                        or not cut.source or not cut.source.startswith(lock.grant.owner + "/")):
+                    continue
+                rect, r = cut.bounds, pad.bounds
+                if r.x0 <= rect.x0 < rect.x1 <= r.x1 and r.y0 <= rect.y0 < rect.y1 <= r.y1:
+                    new = locked.draft.objects[role].bounds
+                    if (cut != locked.draft.objects[key]
+                            or not (new.x0 <= rect.x0 < rect.x1 <= new.x1
+                                    and new.y0 <= rect.y0 < rect.y1 <= new.y1)):
+                        raise ValueError(f"protected_overlap: lost enclosure of {key}")
+                    covered.add((role, key))
+                    resolved.append(f"{role}: existing protected cut {key} remains enclosed")
+    for blocker in locked.first.blockers:
+        role = blocker.moved
+        if role not in lock.grant.placements or lock.kind not in ("move_left", "move_right"):
+            raise ValueError("preview blocker")
+        if blocker.kind == "deformed":
+            resolved.append(f"{role}: authorized single-edge resize")
+        elif blocker.kind != "protected_overlap" or (role, blocker.neighbor) not in covered:
+            raise ValueError(f"preview blocker: {role} {blocker.kind}")
+    return resolved
+
+
+def _argument(value: object) -> object:
+    """Preserve rejected arguments too, including mixed and tuple dictionary keys."""
+    if isinstance(value, dict):
+        return ["dict", [[_argument(k), _argument(v)] for k, v in value.items()]]
+    if isinstance(value, (tuple, list)):
+        return [type(value).__name__, [_argument(v) for v in value]]
+    return value
+
+
+def _isolated_edit(initial: Initial, program: Program, out: Path, data: dict[str, object],
+                   snapshot: str) -> str:
+    env, parent, source = initial.env, initial.parent, program.source
+    spec, material = env.template.spec, initial.binding.material
+    opening = _opening(initial)
+    work = Workspace(opening.parent, opening.report, opening.rules, bounds=env.bounds)
+    charge = replace(env.charge, resource="program", purpose="wide-edit",
+                     input_digest=sha256(source.encode()).hexdigest(),
+                     event_id=env.charge.event_id + "/program")
+    binding = EditBinding(run_id=charge.run_id, task_id=charge.task_id, revision=charge.revision,
+                          attempt_id=charge.attempt_id, event_id=charge.event_id,
+                          parent_digest=parent.report.gds_sha256, batch_id=charge.batch_id,
+                          snapshot=snapshot)
+    targets = tuple(f"{t.rule}@{t.key}" for t in parent.policy.targets)
+    grants = tuple(g for g in spec.actions if g in env.permissions.grants)
+    scope = EditScope(binding, targets, grants, env.max_delta, spec.grid)
+    if isinstance(initial.binding, mechanism.Binding) and isinstance(initial.sample, mechanism.ResolvedScene):
+        scope = replace(scope, flat=tuple(
+            (p.role, material.top, "via" if p.via else "rect") for p in initial.binding.material.plates
+        ))
+    elif isinstance(initial.binding, transfer.Binding) and isinstance(initial.sample, transfer.ResolvedScene):
+        scope = replace(scope, placements=transfer.map_hierarchy(initial.sample.material),
+                        policy=initial.binding.policy, policy_source=initial.binding.policy_source)
+    else:
+        raise ValueError("unbound task material")
+    context = Context(binding=binding, work=work, ledger=env.ledger,
+                      limits=ViewLimits(256, 64), basis=program.basis)
+    permit = reserve(env.ledger, charge)
+    launch = permit.start(lambda _: run_bound_edit)
+    try:
+        limits = ProgramLimits(source_bytes=4096, nodes=256, steps=512, depth=16, calls=3,
+                               values=20000, seconds=min(5, env.ledger.remaining_seconds))
+        data["program_limits"] = asdict(limits)
+        result = launch(context, scope, program, limits)
+        ran = result.execution.program
+        data["program"] = {**vars(ran), "exchanges": [
+            dict(tool=e.tool, arguments=[_argument(a) for a in e.arguments],
+                 keywords={k: _argument(v) for k, v in e.keywords.items()}, reply=asdict(e.reply))
+            for e in ran.exchanges
+        ]}
+        if result.execution.isolation:
+            data["isolation"] = asdict(result.execution.isolation)
+        if work.locked:
+            data["preview"] = asdict(work.locked.first)
+        lock = result.lock
+        if not work.locked or not lock or lock.binding != binding:
+            raise ValueError(f"no verified program lock: {ran.outcome} {ran.reason}")
+        data["lock"] = asdict(lock)
+        locked = work.locked
+        data["preview_review"] = _check_preview(locked, lock)
+        action = Action(lock.role, lock.kind, lock.delta, binding.parent_digest, 1)
+    except BaseException as exc:
+        permit.fail(type(exc).__name__)
+        raise
+    permit.complete()
+    return _verify_action(initial, action, out, data, locked.draft)
+
+
+def _verify_action(initial: Initial, action: Action, out: Path, data: dict[str, object],
+                   draft: Draft | None) -> str:
+    env = replace(initial.env, out=out)
     data.update(action=asdict(action))
     parent = initial.parent
     if isinstance(initial.sample, mechanism.ResolvedScene):
@@ -197,6 +406,12 @@ def _simulate(initial: Initial, program: Program, out: Path, data: dict[str, obj
         candidate = edit_transfer(initial.sample, action, parent, TransferEnvironment(env, initial.binding))
     else:
         raise ValueError("mismatched backend")
+    if draft:
+        actual = {f.role: (f.layer, f.datatype, box(f), f.source) for f in candidate.scene.features}
+        expected = {k: (v.layer, v.datatype, v.bounds, v.source) for k, v in draft.objects.items()}
+        if actual != expected or candidate.verification.parent_gds_sha256 != draft.parent_digest:
+            raise ValueError("different candidate from the locked draft")
+        data["matched_geometry"] = True
     verdict = judge(candidate.verification, parent.policy)
     outcome = asdict(replace(verdict, delta=None))
     if verdict.delta is not None:
@@ -209,7 +424,8 @@ def _simulate(initial: Initial, program: Program, out: Path, data: dict[str, obj
     return "SIMULATED_PASS" if verdict.advance else verdict.decision
 
 
-def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer]) -> TaskArchive:
+def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
+         isolated: IsolatedRecords | LocalActor | None, account: Ledger | None) -> TaskArchive:
     task = trace.slot.pick.seed.task_id
     verify_trace(trace)
     out = trace.slot.binding.out / "worker"
@@ -222,6 +438,8 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer]) -
         "steps": [asdict(s) for s in trace.steps], "decision": None, "online_calls": 0,
         "submission": "NOT_REQUESTED", "accepted": False,
     }
+    if isolated:
+        data["route_kind"] = "local-model" if isinstance(isolated, LocalActor) else "isolated-recording"
     try:
         out.mkdir()
     except OSError as exc:
@@ -230,7 +448,7 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer]) -
         data["error"] = f"output: {exc}"
     else:
         if ready is None:
-            return _seal(trace, status, data, out)
+            return _seal(trace, status, data, out, account)
         status = "UNVERIFIED"
         try:
             env = ready.env
@@ -245,12 +463,28 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer]) -
             focus = _query(ready, locked)
             found = focus.result
             data.update(query=asdict(found), observations=focus.observations)
-            session = Session(RecordedService(responses[task]), "wide-offline-recording")
+            local = None
+            if isolated and env.ledger.balance("preview").remaining < 1:
+                raise ValueError("preview unavailable")
+            if isinstance(isolated, LocalActor):
+                approval = dict(isolated.approvals)[task]
+                data["manifest"] = approval.manifest
+                local = LocalService(isolated.route, approval, secret=isolated.secret)
+                session = local.session(env.charge.run_id, task)
+            elif isolated:
+                config = isolated.route.frozen
+                session = Session(RecordedService(responses[task]), config.route, config.prompt,
+                                  parameters=config.parameters, task=(env.charge.run_id, task))
+            else:
+                session = Session(RecordedService(responses[task]), "wide-offline-recording")
             data["session"] = session.frozen.sealed()
             charge = replace(env.charge, resource="api", purpose="wide-act",
                              event_id=env.charge.event_id + "/wide-act")
             decision = ask(session, _visible(ready, found), ApiBudget(env.ledger, charge))
             data["decision"] = decision.sealed()
+            if local:
+                data.update(online_calls=int(local.started), provider_reply=local.received,
+                            provider_usage=local.usage)
             request = decision.decision
             visible = {key for item in found.suggestions for key in (item.short_id, item.experience_id)}
             visible.update(item.experience_id for item in found.reminders)
@@ -261,19 +495,23 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer]) -
             elif decision.outcome == "ANSWERED" and request and request.kind == "edit" and request.program:
                 if request.submit:
                     data["submission"] = "SIMULATED"
-                status = _simulate(ready, request.program, out, data)
+                if isolated:
+                    status = _isolated_edit(ready, request.program, out, data, trace.plan.previous.snapshot_digest)
+                else:
+                    status = _simulate(ready, request.program, out, data)
         except Exception as exc:
             data["error"] = f"{type(exc).__name__}: {exc}"
-    return _seal(trace, status, data, out)
+    return _seal(trace, status, data, out, account)
 
 
-def _seal(trace: AdmissionTrace, status: str, data: dict[str, object], out: Path) -> TaskArchive:
+def _seal(trace: AdmissionTrace, status: str, data: dict[str, object], out: Path,
+          account: Ledger | None) -> TaskArchive:
     task = trace.slot.pick.seed.task_id
     ready = trace.ready
-    events = ready.env.ledger.events if ready else ()
+    events = ready.env.ledger.events if ready else account.events if account else ()
     spent = {k: sum(e.state == "charged" and e.request.resource == k for e in events)
              for k in ("api", "drc", "measure", "program", "preview", "sanity")}
-    if ready is None:
+    if ready is None and account is None:
         spent["drc"] = sum(s.cost.baseline + s.cost.initial for s in trace.steps)
     step = trace.steps[-1]
     identity = trace.slot.binding.out / f"admission-v{step.revision}-t{step.attempt_id}.json"
@@ -307,28 +545,68 @@ def _seal(trace: AdmissionTrace, status: str, data: dict[str, object], out: Path
 
 def run_admitted(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
                  actor: RecordedActor, workers: int) -> tuple[TaskArchive, ...]:
+    if type(actor) is not RecordedActor:
+        raise ValueError("legacy literal recordings only")
+    return _batch(plan, admissions, actor, workers)
+
+
+def run_isolated_records(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
+                         actor: IsolatedRecords, workers: int) -> tuple[TaskArchive, ...]:
+    if type(actor) is not IsolatedRecords:
+        raise ValueError("isolated recordings required")
+    return _batch(plan, admissions, actor, workers)
+
+
+def run_local(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
+              actor: LocalActor, workers: int) -> tuple[TaskArchive, ...]:
+    """Only a trusted operator may supply the two approvals from the frozen driver."""
+    if type(actor) is not LocalActor:
+        raise ValueError("local approvals required")
+    ready = tuple(t.slot.pick.seed.task_id for t in admissions if t.ready)
+    if (tuple(key for key, _ in actor.approvals) != ready
+            or len({a.manifest for _, a in actor.approvals}) > 1
+            or any(not a.manifest or a.user != a.manifest or a.s0 != a.manifest
+                   for _, a in actor.approvals)):
+        raise ValueError("missing or mismatched approval")
+    return _batch(plan, admissions, actor, workers)
+
+
+def _batch(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
+           actor: RecordedActor | LocalActor, workers: int) -> tuple[TaskArchive, ...]:
+    isolated = actor if isinstance(actor, (IsolatedRecords, LocalActor)) else None
+    if isolated and (isolated.accounts.plan != plan
+                     or any(t.ready and t.ready.env.ledger is not account for t, account in
+                            zip(admissions, isolated.accounts.tasks, strict=True))):
+        raise ValueError("unbound worker accounts")
     if (type(workers) is not int or not 1 <= workers <= plan.policy.workers
             or tuple(t.slot.pick for t in admissions) != plan.selected
             or any(t.plan != plan for t in admissions)):
         raise ValueError("invalid wide plan")
     locked = _lock(plan, actor)
-    responses = dict(actor.responses)
-    if len(responses) != len(actor.responses):
+    records = actor.responses if isinstance(actor, RecordedActor) else ()
+    responses = dict(records)
+    if len(responses) != len(records):
         raise ValueError("duplicate recording")
     ledgers = set()
-    for trace in admissions:
-        if trace.ready:
-            ledger = trace.ready.env.ledger
+    for i, trace in enumerate(admissions):
+        if isolated or trace.ready:
+            if isolated:
+                ledger = isolated.accounts.tasks[i]
+            else:
+                assert trace.ready
+                ledger = trace.ready.env.ledger
             task = trace.slot.pick.seed.task_id
             initial_charges = tuple(c for s in trace.steps for c in s.charges)
             booked = tuple(e.request for e in ledger.events if e.state == "charged")
-            if (not initial_charges or booked != initial_charges
-                    or trace.result.status != "ADMITTED" or ledger in ledgers
+            if (booked != initial_charges or ledger in ledgers
+                    or (trace.ready and (not initial_charges or trace.result.status != "ADMITTED"))
                     or any(e.request.task_id != task for e in ledger.events)):
                 raise ValueError("task ledger or admission mismatch")
             ledgers.add(ledger)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        jobs = [(t, pool.submit(_run, t, locked, responses)) for t in admissions]
+        jobs = [(t, pool.submit(_run, t, locked, responses, isolated,
+                               isolated.accounts.tasks[i] if isolated else None))
+                for i, t in enumerate(admissions)]
         results = []
         for trace, future in jobs:
             try:

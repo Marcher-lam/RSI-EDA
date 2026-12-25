@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 import pytest
 
+from rsi_eda.actor.model_service import LocalRoute
 from rsi_eda.actor.session import Answer, Request
 from rsi_eda.memory.binding import BindingRequest
 from rsi_eda.memory.genesis import initialize
@@ -14,9 +15,11 @@ from rsi_eda.memory.objects import ObjectStore
 from rsi_eda.memory.revision import FactRegistry
 from rsi_eda.memory.snapshot import SnapshotRef
 from rsi_eda.runtime.budget import Ledger
-from rsi_eda.wide.admission import AdmissionTrace, admit_slot
+from rsi_eda.wide.admission import AdmissionTrace, Slot, admit_slot
 from rsi_eda.wide.allocation import BatchPlan
-from rsi_eda.wide.workers import RecordedActor, RecordedService, run_admitted
+from rsi_eda.wide.workers import (
+    IsolatedRecords, RecordedActor, RecordedService, WorkerAccounts, reserve_workers, run_admitted,
+)
 
 from .test_admission import cases
 
@@ -30,18 +33,7 @@ def batch(root: Path, *, block_second: bool = False, remote: bool = False, api: 
         assert goal.interval
         a = replace(a, binding=replace(a.binding, goal=replace(goal, interval=replace(goal.interval, lo=1))))
     if remote:
-        from rsi_eda.wide.catalog import register_template
-        from rsi_eda.wide.transfer import Binding
-
-        cell = b.binding
-        assert isinstance(cell, Binding)
-        copies = cell.material.copies
-        material = replace(cell.material, copies=(*copies[:2], replace(copies[2], dx=90, dy=50)))
-        source = replace(cell.template.source, material_digest=material.digest)
-        policy = replace(cell.permissions, development=(source,))
-        template = register_template(cell.template.spec, source, policy)
-        cell.registry.sources = (a.binding.template.source, source)
-        b = replace(b, binding=replace(cell, material=material, template=template, permissions=policy))
+        b = remote_slot(a, b)
     if api != 1:
         from rsi_eda.wide.allocation import plan_batch
         from rsi_eda.wide.explore import CellProposals
@@ -338,3 +330,231 @@ def test_optional_observation_preserves_mandatory_measurement_budget(tmp_path: P
     measured = [e["request"]["event_id"] for e in row["events"]
                 if e["state"] == "charged" and e["request"]["resource"] == "measure"]
     assert [m.split("/")[-1] for m in measured] == ["original", "global"]
+
+
+def test_isolated_plan_and_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rsi_eda.wide import workers as runtime
+
+    plan, _, _ = cases(tmp_path / "planning")
+    assert len(runtime.reserve_workers(plan, previews=1).selected) == 1
+    assert not runtime.reserve_workers(plan, previews=0).selected
+    bound, traces, actor = worker_pair(tmp_path / "actual")
+    assert bound.reserved == runtime.WorkerFunds(3, 2, 3, 2, 2, 2, 2, 2, 4)
+    gate = Barrier(2, timeout=3)
+    seen: list[Request] = []
+    start = RecordedService.start
+
+    def overlap(service: RecordedService, request: Request, timeout: float | None) -> Callable[[], Answer]:
+        seen.append(request)
+        gate.wait()
+        if "w-000001" in request.messages[-1].content:
+            raise OSError("controlled offline failure")
+        return start(service, request, timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RecordedService, "start", overlap)
+        results = runtime.run_isolated_records(bound, traces, actor, workers=2)
+    assert len(seen) == 2 and [r.status for r in results] == ["UNVERIFIED", "STOPPED"]
+    assert [r.task_id for r in results] == ["w-000001", "w-000002"]
+    for i, archive in enumerate(results):
+        doc = json.loads(archive.path.read_bytes())
+        assert doc["snapshot"] == bound.previous.snapshot_digest
+        assert doc["route_kind"] == "isolated-recording" and doc["online_calls"] == 0
+        assert doc["query"]["queries_used"] == 1 and doc["reserved"]["preview"] == 1
+        assert doc["spent"]["preview"] == doc["spent"]["program"] == 0
+        messages = doc["decision"]["request"]["messages"]
+        assert [m["role"] for m in messages] == ["system", "user"]
+        shown = messages[-1]["content"]
+        assert archive.task_id in shown and results[1-i].task_id not in shown
+        assert all(term not in shown for term in ("baseline", "patch", "seed", str(tmp_path)))
+        assert "translate_x" in messages[0]["content"] and "move_right" in messages[0]["content"]
+        assert doc["session"]["digest"] == actor.route.frozen.digest
+    assert actor.accounts.group.balance("api").charged == 2
+    assert actor.accounts.group.balance("preview").charged == 0
+
+
+def remote_slot(a: Slot, b: Slot) -> Slot:
+    from rsi_eda.wide.catalog import register_template
+    from rsi_eda.wide.transfer import Binding
+    cell = b.binding
+    assert isinstance(cell, Binding)
+    copies = cell.material.copies
+    material = replace(cell.material, copies=(*copies[:2], replace(copies[2], dx=90, dy=50)))
+    source = replace(cell.template.source, material_digest=material.digest)
+    policy = replace(cell.permissions, development=(source,))
+    template = register_template(cell.template.spec, source, policy)
+    cell.registry.sources = (a.binding.template.source, source)
+    b = replace(b, binding=replace(cell, material=material, template=template, permissions=policy))
+    return b
+
+
+def worker_pair(root: Path, *, no_revision: bool = False, other_account: bool = False) -> tuple[BatchPlan, tuple[AdmissionTrace, ...], IsolatedRecords]:
+    base, a, b = cases(root)
+    b = remote_slot(a, b)
+    facts = FactRegistry({}, frozenset({a.binding.rule.digest}))
+    memory = root / "memory"
+    library = initialize(memory, "runtime-publisher", facts)
+    snapshot = SnapshotRef(library.snapshot_id, library.snapshot_sha256)
+    request = BindingRequest("repair", facts, snapshot_ref=snapshot, expected_commit=library.genesis_commit_id)
+    base = replace(base, previous=replace(base.previous, commit=library.genesis_commit_id,
+                                          snapshot_digest=snapshot.sha256))
+    if no_revision:
+        base = replace(base, policy=replace(base.policy, max_revisions=0))
+    plan = reserve_workers(base, previews=2)
+    accounts = WorkerAccounts(plan, seconds=30, api_timeout=5)
+    first = admit_slot(replace(a, pick=plan.selected[0]), (), plan, accounts.tasks[0])
+    second_book = Ledger("other", {"drc": 4}) if other_account else accounts.tasks[1]
+    second = admit_slot(replace(b, pick=plan.selected[1]), (first,), plan, second_book)
+    route = LocalRoute("local-fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    responses = tuple((t.slot.pick.seed.task_id, Answer(raw='{"stop":"done"}')) for t in (first, second))
+    return plan, (first, second), IsolatedRecords(request, ObjectStore(memory), responses, accounts, route)
+
+
+def test_local_worker_route_rejects_unapproved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+    from rsi_eda.actor.model_service import Approval
+    from rsi_eda.wide import workers as runtime
+
+    stub = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPConnection", stub)
+    plan, traces, actor = worker_pair(tmp_path / "blocked")
+    live = runtime.LocalActor(actor.request, actor.store, actor.accounts, actor.route, ())
+    with pytest.raises(ValueError, match="approval"):
+        runtime.run_local(plan, traces, live, 2)
+    assert not stub.called and actor.accounts.group.balance("api").charged == 0
+
+    pilot, prep, recording = worker_pair(tmp_path / "prep")
+    rows = runtime.run_isolated_records(pilot, prep, recording, 2)
+    signed = tuple((r.task_id, Approval("f" * 64, "f" * 64, "f" * 64,
+                    json.loads(r.path.read_bytes())["decision"]["request"]["digest"])) for r in rows)
+    reply = stub.return_value.getresponse.return_value
+    reply.status = 200
+    reply.read.return_value = json.dumps({"model": actor.route.model, "choices": [
+        {"message": {"content": '{"stop":"done"}'}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 41, "completion_tokens": 5, "total_tokens": 46}}).encode()
+    results = runtime.run_local(plan, traces, replace(live, approvals=signed), 2)
+    assert [r.status for r in results] == ["STOPPED", "STOPPED"]
+    assert stub.return_value.request.call_count == 2
+    for r in results:
+        doc = json.loads(r.path.read_bytes())
+        assert doc["online_calls"] == 1 and doc["route_kind"] == "local-model"
+        assert doc["provider_reply"] == '{"stop":"done"}' and doc["decision"]["usage"]["total_tokens"] == 46
+        assert doc["manifest"] == "f" * 64 and not doc["spent"]["program"]
+
+
+@pytest.fixture
+def isolated_worker() -> None:
+    from rsi_eda.actor.isolated_worker import worker_available
+    if not worker_available():
+        pytest.skip("external evidence requires the pinned local R08 worker")
+
+
+@pytest.mark.usefixtures("isolated_worker")
+def test_isolated_worker_no_commit(tmp_path: Path) -> None:
+    from hashlib import sha256
+    from rsi_eda.wide.workers import run_isolated_records
+
+    plan, traces, actor = worker_pair(tmp_path)
+    assert [[s.revision for s in t.steps] for t in traces] == [[0], [0, 1]]
+    actor = replace(actor, responses=(
+        recorded_edit(traces[0], "right", "translate_x", 5),
+        recorded_edit(traces[1], "i0001_pad", "move_right", 4),
+    ))
+    current = tmp_path / "memory/current.json"
+    frozen = {current: current.read_bytes()}
+    for trace in traces:
+        assert trace.ready
+        base = trace.ready.parent.report
+        for path in (base.gds, base.report):
+            frozen[path] = path.read_bytes()
+    results = run_isolated_records(plan, traces, actor, 2)
+    rows = [json.loads(r.path.read_bytes()) for r in results]
+    assert [r.status for r in results] == ["SIMULATED_PASS", "REJECTED"], [d.get("error") for d in rows]
+    assert all(path.read_bytes() == content for path, content in frozen.items())
+    assert rows[1]["verdict"]["reason"] == "new_location"
+    assert len({d["isolation"]["worker_id"] for d in rows}) == 2
+    for i, doc in enumerate(rows):
+        assert sha256(results[i].path.read_bytes()).hexdigest() == results[i].digest
+        assert doc["accepted"] is False and doc["submission"] == "SIMULATED"
+        assert doc["isolation"]["reaped"] and doc["isolation"]["uid"] == 65534
+        assert doc["lock"]["worker_id"] == doc["isolation"]["worker_id"]
+        assert doc["lock"]["draft"] == doc["preview"]["draft_digest"]
+        assert doc["lock"]["binding"]["snapshot"] == plan.previous.snapshot_digest
+        assert doc["lock"]["binding"]["revision"] == doc["steps"][-1]["revision"]
+        assert doc["matched_geometry"] and doc["verification"]["hard_status"] == "PASSED"
+        assert doc["spent"] == dict(api=1, program=1, preview=1, measure=1-i, drc=3+i, sanity=0)
+        assert [e["tool"] for e in doc["program"]["exchanges"]] == ["edit", "verify"]
+        assert doc["online_calls"] == 0 and doc["decision"]["usage"]["tokens"] == 19
+        assert all(e["request"]["task_id"] == doc["task_id"] for e in doc["events"])
+        assert all(sha256(Path(p).read_bytes()).hexdigest() == value for p, value in doc["artifacts"].items())
+    assert actor.accounts.group.balance("preview").completed == 2
+    assert actor.accounts.group.balance("drc").completed == 7
+
+
+@pytest.mark.usefixtures("isolated_worker")
+@pytest.mark.parametrize("dx", [-5, -8, -9])
+def test_isolated_cut_coverage_loss_stops_before_drc(tmp_path: Path, dx: int) -> None:
+    from rsi_eda.wide.workers import run_isolated_records
+
+    plan, traces, actor = worker_pair(tmp_path)
+    actor = replace(actor, responses=(
+        actor.responses[0], recorded_edit(traces[1], "i0001_pad", "move_right", dx),
+    ))
+    first, second = run_isolated_records(plan, traces, actor, 2)
+    bad = json.loads(second.path.read_bytes())
+    assert first.status == "STOPPED" and second.status == "UNVERIFIED"
+    assert "protected_overlap" in bad["error"] and "candidate" not in bad
+    assert bad["spent"] == dict(api=1, program=1, preview=1, measure=0, drc=3, sanity=0)
+    assert not bad["accepted"] and actor.accounts.group.balance("drc").charged == 5
+
+
+def test_isolated_accounts_are_not_inflated(tmp_path: Path) -> None:
+    from rsi_eda.wide.workers import WorkerFunds
+    plan, traces, actor = worker_pair(tmp_path / "caps")
+    assert isinstance(plan.reserved, WorkerFunds)
+    for changed in (replace(plan.reserved, preview=3), replace(plan.reserved, measure=22),
+                    replace(plan.reserved, program=0)):
+        with pytest.raises(ValueError, match="reservation"):
+            WorkerAccounts(replace(plan, reserved=changed), seconds=30, api_timeout=5)
+    assert actor.accounts.tasks[0].balance("preview").limit == 1
+    assert actor.accounts.group.balance("preview").limit == 2
+    assert not actor.accounts.group.balance("api").charged
+
+
+def test_failed_admission_keeps_real_ledger(tmp_path: Path) -> None:
+    from rsi_eda.wide.workers import run_isolated_records
+
+    plan, traces, actor = worker_pair(tmp_path / "rejected", no_revision=True)
+    assert not traces[1].ready and traces[1].result.status == "REJECTED"
+    first, second = run_isolated_records(plan, traces, actor, 2)
+    assert first.status == "STOPPED" and second.status == "NOT_ADMITTED"
+    doc = json.loads(second.path.read_bytes())
+    events = actor.accounts.tasks[1].events
+    assert [e["state"] for e in doc["events"]] == [e.state for e in events]
+    assert doc["spent"]["drc"] == 2 and len(events) == 8
+    assert doc["spent"]["api"] == 0 and not doc["decision"]
+    assert actor.accounts.group.balance("drc").charged == 4
+    wrong, bad, holder = worker_pair(tmp_path / "wrong", no_revision=True, other_account=True)
+    with pytest.raises(ValueError, match="ledger"):
+        run_isolated_records(wrong, bad, holder, 2)
+    assert holder.accounts.group.balance("api").charged == 0
+
+
+@pytest.mark.usefixtures("isolated_worker")
+def test_isolated_invalid_arguments_still_seal(tmp_path: Path) -> None:
+    from rsi_eda.wide.workers import run_isolated_records
+
+    plan, traces, actor = worker_pair(tmp_path)
+    task, response = recorded_edit(traces[0], "right", "translate_x", 5)
+    raw = json.loads(response.raw)
+    raw["program"] = "edit('right','translate_x',{1:2,'a':3,(1,):4})\nverify()"
+    actor = replace(actor, responses=((task, replace(response, raw=json.dumps(raw))), actor.responses[1]))
+    first, second = run_isolated_records(plan, traces, actor, 2)
+    assert first.status == "UNVERIFIED" and second.status == "STOPPED", first
+    doc = json.loads(first.path.read_bytes())
+    assert doc["program"]["outcome"] == "REFUSED" and doc["isolation"]["reaped"]
+    assert doc["spent"]["program"] == 1 and not doc["spent"]["preview"] and "candidate" not in doc
+    assert doc["program"]["exchanges"][0]["arguments"][2] == [
+        "dict", [[1, 2], ["a", 3], [["tuple", [1]], 4]],
+    ]
