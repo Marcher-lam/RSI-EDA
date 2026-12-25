@@ -1,7 +1,7 @@
 """R11: run one loop of diagnosis from no experience at all."""
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from itertools import count
 from hashlib import sha256
@@ -23,7 +23,6 @@ from rsi_eda.core.geometry import Rect
 from rsi_eda.repair.diagnose import Opening, RepairBudget, diagnose
 from rsi_eda.repair.initial import (
     Assignment,
-    InitialReport,
     InitialState,
     MarkerView,
     TaskTarget,
@@ -1222,15 +1221,21 @@ def test_a_relation_that_cannot_be_measured_is_left_to_the_formal_check() -> Non
 class _Readback(Layout):
     """A backend that read back whatever the test gives, instead of the candidate."""
 
-    def __init__(self, report: _Report | None, unmoved: bool = False) -> None:
+    def __init__(
+        self, report: _Report | None, unmoved: bool = False, elsewhere: bool = False
+    ) -> None:
         super().__init__()
         self.given = report
         self.unmoved = unmoved
+        self.elsewhere = elsewhere
 
     def read_back(self, candidate: Candidate, verification: Verification) -> Opening:
         opening = super().read_back(candidate, verification)
         if self.unmoved:
             return replace(opening, parent=Parent(_PARENT, self.first))
+        if self.elsewhere:
+            # A new digest over the old shapes: not this candidate.
+            return replace(opening, parent=Parent(opening.parent.digest, self.first))
         return replace(opening, report=cast(_Report, self.given))
 
 
@@ -1260,6 +1265,28 @@ def test_an_accepted_candidate_counts_only_when_read_back_as_one() -> None:
     assert (trace.outcome, trace.accepted) == ("UNVERIFIED", 0), trace
     assert trace.reason == "the read-back of the accepted candidate did not move the parent"
     assert trace.parent.objects == _layout()
+
+    # 摘要变了、图形却还是原图的：读回的不是这一稿，同样不算接受。
+    backend = _Readback(None, elsewhere=True)
+    trace = diagnose(_state(backend, "S.1"), Recorded(_move("B", 4)), backend, _budget())
+    said = "the read-back of the accepted candidate is not the candidate"
+    assert (trace.outcome, trace.accepted, trace.reason) == ("UNVERIFIED", 0, said), trace
+    assert (trace.parent.digest, trace.parent.objects) == (_PARENT, _layout())
+    assert backend.read == [trace.rounds[0].candidate]
+
+
+def test_a_turn_keeps_the_parent_the_actor_was_shown() -> None:
+    # 每一轮记下提问时所站的父图：下游按原样归档，回放拿它对接受的链。
+    actor = Recorded(_move("B", 4), _stop("enough"))
+    backend = Layout(tight=True)
+    state = _state(backend, "S.1", strategy="block_progress")
+
+    trace = diagnose(state, actor, backend, _budget())
+
+    assert (trace.outcome, trace.accepted) == ("PARTIAL", 1), trace
+    kept = trace.rounds[0].read
+    assert kept is not None, trace
+    assert [turn.parent for turn in trace.rounds] == [_PARENT, kept.parent.digest]
 
 
 def _judging(**given: object) -> Layout:

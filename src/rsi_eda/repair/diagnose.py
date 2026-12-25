@@ -110,10 +110,12 @@ class Round:
     formal check answered for it, kept as it came whether or not it became
     the ``verdict``. ``read`` is what the backend read back once the
     candidate was accepted: the parent from then on, with its report.
+    ``parent`` is the parent the Actor was shown under ``shown``.
     """
 
     number: int
     shown: str
+    parent: str
     decision: RecordedDecision
     program: ProgramResult | None = None
     candidate: Candidate | None = None
@@ -421,7 +423,9 @@ def diagnose(
             budget.ledger, replace(budget.charge, purpose="act", event_id=f"{tag}.act")
         )
         decision = actor(shown, asking)
-        rounds.append(Round(number=number, shown=shown, decision=decision))
+        rounds.append(
+            Round(number=number, shown=shown, parent=work.parent.digest, decision=decision)
+        )
         if decision.outcome != "ANSWERED":
             return progress(f"the model did not answer: {decision.reason}")
         request = decision.decision
@@ -599,6 +603,13 @@ def diagnose(
             work.reopen()
             return unverified(
                 "the read-back of the accepted candidate did not move the parent"
+            )
+        if dict(read.parent.objects) != dict(locked.draft.objects):
+            # Whatever stands under a new digest, it is not the candidate that
+            # was checked: nothing is accepted on the backend's word alone.
+            work.reopen()
+            return unverified(
+                "the read-back of the accepted candidate is not the candidate"
             )
         work.accept(read.parent, read.report)
         accepted += 1
