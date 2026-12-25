@@ -1,0 +1,762 @@
+"""R10: ask the model once per decision, in a session that can be replayed."""
+
+import json
+import re
+import socket
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from typing import Any, cast
+
+import pytest
+
+from rsi_eda.actor.session import (
+    PROMPT,
+    Answer,
+    ApiBudget,
+    Frozen,
+    Message,
+    Replay,
+    Request,
+    Session,
+    Take,
+    ask,
+)
+from rsi_eda.runtime.budget import Charge, Ledger, Resource
+
+_ROUTE = "frozen-model@v1"
+_PARAMETERS: dict[str, object] = {"temperature": 0, "max_tokens": 2048}
+_SHOWN = ("目标 R@10 的间距是 27", "上一段程序的结果：gap = 27")
+_FIRST = json.dumps(
+    {
+        "program": (
+            "gap = measure(kind='spacing', interval=[0, 18], targets=[['A', 'C'], ['B']])\n"
+        )
+    }
+)
+_SECOND = json.dumps(
+    {
+        "program": "edit(id='B', side='right', delta=4)\n",
+        "edit": {
+            "target": "R@10",
+            "checkpoint": "spacing at R@10 is 27",
+            "parameters": {"B.delta": "rule M1.S.1 minimum 27"},
+            "expected": "spacing at R@10 becomes 31",
+            "recheck": ["spacing to R at B's new right edge"],
+        },
+    }
+)
+
+
+class Scripted:
+    """A service that answers from a list, and notes what it was asked."""
+
+    def __init__(self, *answers: str) -> None:
+        self.answers = list(answers)
+        self.asked: list[Request] = []
+
+    def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+        self.asked.append(request)
+        raw = self.answers.pop(0)
+        return lambda: Answer(raw=raw, usage={"tokens": len(raw)})
+
+
+class _Slow:
+    """A service whose request starts and then does not answer in time."""
+
+    def __init__(self) -> None:
+        self.timeouts: list[float | None] = []
+
+    def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+        self.timeouts.append(timeout)
+
+        def waiting() -> Answer:
+            raise TimeoutError(f"no answer within {timeout} seconds")
+
+        return waiting
+
+
+class _Down:
+    """A service whose request cannot even be started."""
+
+    def __init__(self, wrong: BaseException) -> None:
+        self.wrong = wrong
+
+    def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+        raise self.wrong
+
+
+class _Leaking:
+    """A service whose request starts and whose waiting then breaks."""
+
+    def __init__(self, wrong: BaseException) -> None:
+        self.wrong = wrong
+
+    def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+        def waiting() -> Answer:
+            raise self.wrong
+
+        return waiting
+
+
+class _Raw:
+    """A service whose waiting returns whatever it was given, as the answer."""
+
+    def __init__(self, answer: object) -> None:
+        self.answer = answer
+
+    def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+        return cast(Callable[[], Answer], lambda: self.answer)
+
+
+class _Costly:
+    """A service that answers, reporting a cost of the test's choosing."""
+
+    def __init__(self, usage: Mapping[str, object]) -> None:
+        self.usage = usage
+
+    def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+        return lambda: Answer(
+            raw='{"stop": "done"}', usage=cast(Mapping[str, int], self.usage)
+        )
+
+
+class _Halt:
+    """A service whose waiting is interrupted by the host."""
+
+    def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+        def waiting() -> Answer:
+            raise KeyboardInterrupt()
+
+        return waiting
+
+
+class _Odd(Exception):
+    """An exception whose text cannot be read."""
+
+    def __str__(self) -> str:
+        raise ValueError("no text")
+
+
+class _Textless(Exception):
+    """An exception whose text cannot even be asked for."""
+
+    def __str__(self) -> str:
+        raise SystemExit(9)
+
+
+def _budget(
+    event: str, quotas: Mapping[Resource, int] | None = None
+) -> tuple[ApiBudget, Ledger]:
+    """An API budget booked in a fresh task ledger."""
+    ledger = Ledger("task", quotas if quotas is not None else {"api": 4})
+    charge = Charge(
+        resource="api",
+        run_id="run-1",
+        task_id="task-1",
+        revision=1,
+        attempt_id=1,
+        event_id=event,
+        purpose="act",
+    )
+    return ApiBudget(ledger, charge), ledger
+
+
+def _timed(ticks: list[float]) -> Ledger:
+    """A task ledger with one second in all, whose clock reads ``ticks`` in order."""
+    return Ledger("task", {"api": 3}, seconds=1.0, clock=iter(ticks).__next__)
+
+
+def _trail(ledger: Ledger) -> list[tuple[str, str]]:
+    return [(event.state, event.reason) for event in ledger.events]
+
+
+def _system(text: str) -> Message:
+    return Message(role="system", content=text)
+
+
+def _user(text: str) -> Message:
+    return Message(role="user", content=text)
+
+
+def _assistant(text: str) -> Message:
+    return Message(role="assistant", content=text)
+
+
+def _led(takes: tuple[Take, ...]) -> list[tuple[str, str]]:
+    """A recording as (request digest, response) pairs."""
+    return [(take.request, take.response) for take in takes]
+
+
+def _refuse_network(*args: object, **options: object) -> None:
+    raise AssertionError("the network was touched")
+
+
+def test_recorded_decision(monkeypatch: pytest.MonkeyPatch) -> None:
+    live = Scripted(_FIRST, _SECOND)
+    session = Session(live, _ROUTE, parameters=_PARAMETERS)
+    first = ask(session, _SHOWN[0], _budget("ask-1")[0])
+    second = ask(session, _SHOWN[1], _budget("ask-2")[0])
+
+    assert (first.outcome, second.outcome) == ("ANSWERED", "ANSWERED")
+    decisions = [record.decision for record in (first, second)]
+    kinds = [decision.kind if decision is not None else None for decision in decisions]
+    assert kinds == ["query", "edit"]
+    assert second.request.messages == (
+        _system(PROMPT),
+        _user(_SHOWN[0]),
+        _assistant(_FIRST),
+        _user(_SHOWN[1]),
+    )
+    # 录制：每次答复连同它答复的那份请求的摘要。
+    recorded = _led(session.recording)
+    assert recorded == [
+        (first.request.digest, _FIRST),
+        (second.request.digest, _SECOND),
+    ]
+
+    # 重放：同一份录制、同一份冻结配置，请求顺序与决策正文逐条一致，而且不碰网络。
+    replay = Session(Replay(session.recording), _ROUTE, parameters=_PARAMETERS)
+    assert replay.frozen == session.frozen
+    monkeypatch.setattr(socket, "socket", _refuse_network)
+    again = [
+        ask(replay, shown, _budget(f"replay-{number}")[0])
+        for number, shown in enumerate(_SHOWN)
+    ]
+    monkeypatch.undo()
+    assert [(record.request.digest, record.decision) for record in again] == [
+        (first.request.digest, first.decision),
+        (second.request.digest, second.decision),
+    ]
+    assert _led(replay.recording) == recorded
+
+    # 另一题：新的会话没有前一题的上下文。
+    other = Session(Scripted(_FIRST), _ROUTE, parameters=_PARAMETERS)
+    third = ask(other, _SHOWN[1], _budget("ask-3")[0])
+    assert third.request.messages == (_system(PROMPT), _user(_SHOWN[1]))
+    assert third.request.digest != second.request.digest
+
+
+def test_api_timeout() -> None:
+    slow = _Slow()
+    session = Session(slow, _ROUTE, parameters=_PARAMETERS)
+
+    # 单请求超时：这次调用已经发起，记成失败并点名，额度照扣。
+    ledger = Ledger("task", {"api": 3}, seconds=100.0, api_timeout=2.0)
+    timed = ask(session, "first", ApiBudget(ledger, _budget("ask-1")[0].charge))
+    assert (timed.outcome, timed.reason) == (
+        "TIMED_OUT",
+        "the request timed out: TimeoutError: no answer within 2.0 seconds",
+    )
+    assert slow.timeouts == [2.0]
+    assert _trail(ledger) == [
+        ("reserved", ""),
+        ("charged", ""),
+        ("started", ""),
+        ("failed", "request timeout"),
+    ]
+    assert (ledger.balance("api").started, ledger.balance("api").completed) == (1, 0)
+
+    # 整题的时间比单请求的短：到期算整题到期，不记到单请求头上。
+    ledger = _timed([0.0, 0.0, 0.0, 0.0, 5.0, 5.0])
+    shorter = ask(session, "again", ApiBudget(ledger, _budget("ask-1b")[0].charge))
+    assert (shorter.outcome, shorter.state) == ("EXPIRED", "failed")
+    assert _trail(ledger)[-1] == ("failed", "time exhausted")
+
+    # 整题时间在轮到它之前就用完：不预留、不发起。
+    ledger = Ledger("task", {"api": 3}, seconds=0.0)
+    over = ask(session, "second", ApiBudget(ledger, _budget("ask-2")[0].charge))
+    assert (over.outcome, over.reason) == (
+        "NOT_BOOKED",
+        "the task cannot pay for this call: time exhausted",
+    )
+    assert _trail(ledger) == [("denied", "time exhausted")]
+    assert ledger.balance("api").started == 0
+
+    # 整题时间在预留之后、发起之前用完：取消，额度退回，仍然没有发起。
+    ledger = _timed([0.0, 0.0, 5.0])
+    never = ask(session, "third", ApiBudget(ledger, _budget("ask-3")[0].charge))
+    assert never.outcome == "NOT_STARTED"
+    assert _trail(ledger) == [("reserved", ""), ("cancelled", "time exhausted")]
+    assert ledger.balance("api").remaining == 3
+
+    # 请求根本没能发起：与「发起后超时」在账上分得开。
+    broken = Session(
+        _Down(ConnectionError("connection refused")), _ROUTE, parameters=_PARAMETERS
+    )
+    ledger = Ledger("task", {"api": 3})
+    down = ask(broken, "fourth", ApiBudget(ledger, _budget("ask-4")[0].charge))
+    assert (down.outcome, down.reason) == (
+        "FAILED",
+        "the request could not be started: ConnectionError: connection refused",
+    )
+    assert _trail(ledger) == [
+        ("reserved", ""),
+        ("charged", ""),
+        ("not_started", "ConnectionError: connection refused"),
+    ]
+    assert (ledger.balance("api").not_started, ledger.balance("api").started) == (1, 0)
+
+    # 答回来了，可是整题的时间已经过了：发起过、也失败，账上说得出是整题到期。
+    late = Session(Scripted(_FIRST), _ROUTE, parameters=_PARAMETERS)
+    ledger = _timed([0.0, 0.0, 0.0, 0.0, 5.0])
+    expired = ask(late, "fifth", ApiBudget(ledger, _budget("ask-5")[0].charge))
+    assert (expired.outcome, expired.decision) == ("EXPIRED", None)
+    assert _trail(ledger)[-2:] == [("started", ""), ("failed", "time exhausted")]
+
+    # 记录里没有凭据：声明过的秘密在发出的内容、原始返回和出错原因里都被换掉。
+    secret = "sk-live-0123456789abcdef"
+    leaking = _Down(ConnectionError(f"401 for https://api.example/v1?key={secret}"))
+    careful = Session(
+        leaking,
+        _ROUTE,
+        parameters={"model": "m", "api_key": secret},
+        secrets=(secret,),
+    )
+    refused = ask(careful, f"token {secret} for the next call", _budget("ask-6")[0])
+    assert refused.request.messages[-1].content == "token [REDACTED] for the next call"
+    assert refused.reason == (
+        "the request could not be started: ConnectionError: "
+        "401 for https://api.example/v1?key=[REDACTED]"
+    )
+    echoing = Session(
+        Scripted(json.dumps({"stop": f"out of budget for {secret}"})),
+        _ROUTE,
+        secrets=(secret,),
+    )
+    sealed = json.dumps(
+        [
+            refused.sealed(),
+            ask(echoing, "sixth", _budget("ask-7")[0]).sealed(),
+            careful.frozen.sealed(),
+            echoing.frozen.sealed(),
+        ]
+    )
+    assert secret not in sealed
+    # 请求正文、出错原因、原始返回、决策理由、参数，各一处。
+    assert sealed.count("[REDACTED]") == 5
+
+    # 账本里也没有：服务出错时，账本留下的原因是脱敏之后的。
+    budget, ledger = _budget("ask-8")
+    ask(careful, "seventh", budget)
+    booked = json.dumps(_trail(ledger))
+    assert secret not in booked and "[REDACTED]" in booked, booked
+    mum = _Leaking(TimeoutError(f"no answer for https://api.example/v1?key={secret}"))
+    wordy = ask(Session(mum, _ROUTE, secrets=(secret,)), "eighth", _budget("ask-9")[0])
+    assert (wordy.outcome, secret in wordy.reason) == ("TIMED_OUT", False), wordy
+    assert "key=[REDACTED]" in wordy.reason, wordy.reason
+
+
+def test_the_prompt_states_what_the_model_must_know() -> None:
+    said = PROMPT.lower()
+    # 两种回答的样例（R07）
+    assert '{"stop": "<why you stop>"}' in said
+    assert (
+        '{"program": "<python source>", "edit": {...}, "references": ["<advice id>"],\n'
+        '   "submit": true}'
+    ) in said
+    basis = said[said.index("a program that calls edit"):said.index("a program that edits")]
+    for word in ("target", "checkpoint", "parameters", "expected", "recheck"):
+        assert f'"{word}"' in basis, word
+    # 不改图的程序没有「预期」
+    idle = said[said.index("a program that edits nothing"):said.index('"references" lists')]
+    assert 'no "edit"' in idle and 'states no "expected" change' in idle
+    # Python 子集（R08）
+    allowed = said[said.index("- allowed"):said.index("- not allowed")]
+    assert "augmented assignment" in allowed and "/ return" in allowed
+    outside = said[said.index("not allowed"):said.index("a tool is called")]
+    for word in (
+        "import",
+        "attribute access",
+        "try / except",
+        "with",
+        "raise",
+        "% formatting",
+        "(use f-strings)",
+    ):
+        assert word in outside, word
+    assert re.search(r"\blambda\b", said), "lambda"
+    assert "range(n) costs n" in said and "at most 64 deep" in said
+    # 九个工具、引用的两种写法、拒绝与失败的说法（R09）
+    for tool, call in (
+        ("inspect", "- inspect() returns"),
+        ("inspect", 'inspect(ref="rule@key" or ["rule", "key"]'),
+        ("rule", "- rule(rule_id) returns"),
+        ("measure", "- measure(kind, interval, targets)"),
+        ("edit", "- edit(id, side, delta)"),
+        ("undo", "- undo() and reset()"),
+        ("preview", "- preview() compares"),
+        ("run_experience", "- run_experience(id, targets) runs"),
+        ("verify", "- verify() ends"),
+        ("refusal", '"<tool> refused: <reason>"'),
+        ("failure", '"<tool> failed: <stage>: <exception>"'),
+    ):
+        assert call in said, tool
+
+
+def test_a_replay_says_where_it_diverges() -> None:
+    live = Session(Scripted(_FIRST, _SECOND, _FIRST), _ROUTE)
+    for number, shown in enumerate(_SHOWN + ("third",)):
+        ask(live, shown, _budget(f"a{number}")[0])
+
+    # 第二回合看到的内容与录制时不同：在那一回合报出来，不拿别的答复顶替；
+    # 录制停在原地，随后对的请求照样有答复。
+    stray = Session(Replay(live.recording), _ROUTE)
+    ask(stray, _SHOWN[0], _budget("c")[0])
+    off = ask(stray, "something else", _budget("d")[0])
+    assert off.outcome == "FAILED"
+    assert "turn 2" in off.reason, off.reason
+    assert "differs from the one recorded" in off.reason, off.reason
+    assert (off.response, stray.history) == (None, live.history[:1])
+    right = ask(stray, _SHOWN[1], _budget("e")[0])
+    assert (right.outcome, right.response) == ("ANSWERED", _SECOND)
+    later = ask(stray, "third again", _budget("f")[0])
+    assert "turn 3" in later.reason, later.reason
+    assert stray.history == live.history[:2]
+
+    # 冻结配置不同，第一回合就对不上。
+    other = Session(Replay(live.recording), "another-model@v1")
+    first = ask(other, _SHOWN[0], _budget("g")[0])
+    assert (first.outcome, "turn 1" in first.reason) == ("FAILED", True), first.reason
+    assert other.history == ()
+
+    # 录制用完之后再问：没有答复可放。
+    spent = Session(Replay(()), _ROUTE)
+    empty = ask(spent, _SHOWN[0], _budget("h")[0])
+    assert (empty.outcome, empty.reason) == (
+        "FAILED",
+        "the request could not be started: LookupError: the recording has no more answers",
+    )
+
+
+def test_a_session_serves_one_task() -> None:
+    shared = Session(Scripted(_FIRST, _FIRST), _ROUTE)
+    ask(shared, "题一的可见输入", _budget("1")[0])
+    budget, ledger = _budget("2")
+
+    # 同一个会话拿去问另一题：发起之前就拒绝，前一题的上下文到不了那一题。
+    with pytest.raises(ValueError):
+        ask(
+            shared,
+            "题二的可见输入",
+            ApiBudget(ledger, replace(budget.charge, task_id="task-2")),
+        )
+
+    assert ledger.events == ()
+    assert [turn.shown for turn in shared.history] == ["题一的可见输入"]
+    # 同一题的重试（换了尝试号）照常。
+    again = ApiBudget(ledger, replace(budget.charge, attempt_id=2, event_id="3"))
+    assert ask(shared, "题一的下半场", again).outcome == "ANSWERED"
+
+
+def test_what_did_not_answer_is_not_shown_later() -> None:
+    session = Session(_Slow(), _ROUTE)
+    for shown in ("one", "two"):
+        assert ask(session, shown, _budget(shown)[0]).outcome == "TIMED_OUT"
+    broke = Session(_Leaking(SystemExit(3)), _ROUTE)
+    assert ask(broke, "three", _budget("three")[0]).outcome == "FAILED"
+
+    # 没答复的回合不进可见历史；之后拼出的请求里没有它们。
+    assert (session.history, session.recording) == ((), ())
+    late = Session(Scripted(_FIRST), _ROUTE)
+    ledger = _timed([0.0, 0.0, 0.0, 0.0, 5.0])
+    expired = ask(late, "four", ApiBudget(ledger, _budget("four")[0].charge))
+    assert (expired.outcome, expired.response, late.history) == ("EXPIRED", _FIRST, ())
+
+
+def test_an_interrupt_is_raised_on_after_the_ledger_is_told() -> None:
+    budget, ledger = _budget("1")
+
+    with pytest.raises(KeyboardInterrupt):
+        ask(Session(_Halt(), _ROUTE), "shown", budget)
+
+    assert _trail(ledger)[-1] == ("failed", "interrupted: KeyboardInterrupt")
+    assert (ledger.balance("api").started, ledger.balance("api").reserved) == (1, 0)
+    # 连文字都问不出来的异常，也只算这次调用失败。
+    odd = ask(Session(_Leaking(_Textless()), _ROUTE), "shown", _budget("2")[0])
+    assert (odd.outcome, odd.reason) == ("FAILED", "the request failed: _Textless: ")
+
+
+def test_an_answer_that_is_not_one_fails_the_call() -> None:
+    for number, odd in enumerate((7, None, _Odd("built in the waiter"))):
+        budget, ledger = _budget(str(number))
+        record = ask(Session(_Raw(odd), _ROUTE), "shown", budget)
+        assert (record.outcome, record.state) == ("FAILED", "failed"), record
+        unanswerable = "the service answered something that is not an answer"
+        assert ledger.events[-1].reason == unanswerable
+
+    # 答复是文本，可它报的成本不是整数：同样算失败，并说出原因。
+    budget, ledger = _budget("cost")
+    costly = ask(Session(_Costly({"tokens": "seven"}), _ROUTE), "shown", budget)
+    assert (costly.outcome, costly.state) == ("FAILED", "failed")
+    because = "ValueError: a cost is named by text and counted in whole numbers"
+    assert costly.reason == f"the request failed: {because}"
+    assert ledger.events[-1].reason in costly.reason
+
+    # 文本太深、读不动：是一次答复，按 R07 的样子拒绝，不把异常甩出来。
+    too_deep = Session(_Raw(Answer(raw="[" * 200000)), _ROUTE)
+    deep = ask(too_deep, "shown", _budget("deep")[0])
+    assert (deep.outcome, deep.state) == ("ANSWERED", "completed")
+    assert deep.decision is not None and deep.decision.kind == "refused"
+
+
+def test_an_answer_that_is_not_a_request_is_refused_not_lost() -> None:
+    session = Session(Scripted("not json at all", "[1, 2]", '{"stop": "done"}'), _ROUTE)
+    first = ask(session, "one", _budget("1")[0])
+    second = ask(session, "two", _budget("2")[0])
+    third = ask(session, "three", _budget("3")[0])
+
+    refused = [record.decision for record in (first, second)]
+    assert [record.outcome for record in (first, second, third)] == ["ANSWERED"] * 3
+    assert [
+        (decision.kind, decision.part) if decision else None for decision in refused
+    ] == [("refused", "response")] * 2
+    why = first.decision.reason if first.decision is not None else ""
+    assert why.startswith("response is not JSON")
+    # 模型确实答过：原话留在历史里，下一回合它看得到。
+    assert [turn.response for turn in session.history] == [
+        "not json at all",
+        "[1, 2]",
+        '{"stop": "done"}',
+    ]
+    assert third.decision is not None and third.decision.kind == "stop"
+
+
+def test_the_phase_decides_what_an_answer_means() -> None:
+    deciding = Session(Scripted('{"submit": true}', '{"program": "verify()\\n"}'), _ROUTE)
+    yes = ask(
+        deciding, "candidate verified; apply to submit?", _budget("1")[0], phase="submit"
+    )
+    stray = ask(deciding, "again", _budget("2")[0], phase="submit")
+
+    assert yes.decision is not None and (yes.decision.kind, yes.decision.submit) == (
+        "submit",
+        True,
+    )
+    assert stray.decision is not None and stray.decision.kind == "refused"
+    sent = cast(dict[str, Any], yes.sealed()["request"])
+    assert sent["phase"] == "submit"
+    # 阶段进请求的身份：换一个阶段重放，第一回合就对不上。
+    replayed = Session(Replay(deciding.recording), _ROUTE)
+    other = ask(replayed, "candidate verified; apply to submit?", _budget("r")[0])
+    assert (other.outcome, "turn 1" in other.reason) == ("FAILED", True), other.reason
+    # 问法本身不对：发起之前就拒绝，不花额度。
+    budget, ledger = _budget("3")
+    before = deciding.history
+    with pytest.raises(ValueError):
+        ask(deciding, "again", budget, phase="decide")  # type: ignore[arg-type]
+    assert ledger.events == () and deciding.history == before
+
+
+def test_a_booking_names_its_event_and_its_request() -> None:
+    session = Session(Scripted(_FIRST), _ROUTE)
+    budget, ledger = _budget("ask-9")
+    told = replace(budget.charge, resource="drc", purpose="whatever", input_digest="stale")
+    answer = ask(session, "shown", ApiBudget(ledger, told))
+
+    booked = ledger.events[0].request
+    assert booked == replace(
+        told,
+        resource="api",
+        input_digest=answer.request.digest,
+        run_id="run-1",
+        task_id="task-1",
+        revision=1,
+        attempt_id=1,
+        event_id="ask-9",
+    )
+    spent = Session(Scripted(_FIRST), _ROUTE)
+    ledger = _timed([0.0, 0.0, 0.0, 0.0, 3.0])
+    slow = ask(spent, "shown", ApiBudget(ledger, _budget("ask-10")[0].charge))
+    assert slow.seconds == 3.0
+    assert ask(session, "again", _budget("ask-11", {"api": 0})[0]).outcome == "NOT_BOOKED"
+
+
+def test_the_timeout_handed_to_a_service_is_the_tighter_one() -> None:
+    slow = _Slow()
+    ledger = Ledger("task", {"api": 2}, seconds=1.0, api_timeout=5.0)
+    ask(Session(slow, _ROUTE), "shown", ApiBudget(ledger, _budget("1")[0].charge))
+    free = _Slow()
+    ask(Session(free, _ROUTE), "shown", _budget("2")[0])
+    assert slow.timeouts == [pytest.approx(1.0, abs=1e-3)]
+    assert free.timeouts == [None]
+
+
+def test_a_record_is_plain_data_and_holds_the_cost() -> None:
+    applying = json.dumps({**json.loads(_SECOND), "references": ["E7"], "submit": True})
+    session = Session(Scripted(_FIRST, applying), _ROUTE, parameters=_PARAMETERS)
+    answer = ask(session, "shown", _budget("ask-12")[0])
+    sealed: dict[str, Any] = answer.sealed()
+
+    assert sealed["usage"] == {"tokens": len(_FIRST)}
+    assert sealed["event_id"] == "ask-12"
+    assert sealed["state"] == "completed"
+    sent = cast(dict[str, Any], sealed["request"])
+    assert (sent["digest"], sent["phase"]) == (answer.request.digest, "act")
+    assert sealed["frozen"] == session.frozen.digest
+    program = cast(dict[str, Any], cast(dict[str, Any], sealed["decision"])["program"])
+    assert program["source"].strip() == (
+        "gap = measure(kind='spacing', interval=[0, 18], targets=[['A', 'C'], ['B']])"
+    )
+    assert sealed["outcome"] == "ANSWERED" and sealed["seconds"] >= 0
+    json.dumps(sealed)
+    # 封存的是副本：改它动不了记录。
+    sealed["usage"]["tokens"] = 0
+    assert answer.usage["tokens"] == len(_FIRST)
+    later: dict[str, Any] = ask(session, "next", _budget("ask-13")[0]).sealed()
+    assert later["decision"] == {
+        "kind": "edit",
+        "part": None,
+        "reason": "",
+        "submit": True,
+        "references": ["E7"],
+        "program": {
+            "source": "edit(id='B', side='right', delta=4)\n",
+            "basis": {
+                "target": "R@10",
+                "checkpoint": "spacing at R@10 is 27",
+                "parameters": {"B.delta": "rule M1.S.1 minimum 27"},
+                "expected": "spacing at R@10 becomes 31",
+                "recheck": ["spacing to R at B's new right edge"],
+            },
+        },
+    }
+    taken = session.recording[0]
+    assert (taken.request, taken.response, taken.usage) == (
+        answer.request.digest,
+        _FIRST,
+        {"tokens": len(_FIRST)},
+    )
+
+
+def test_what_is_frozen_and_what_stays_a_cost() -> None:
+    secret = "sk-live-0123456789abcdef"
+    plain = Session(Scripted(), _ROUTE, parameters=_PARAMETERS)
+    assert set(plain.frozen.sealed()) == {"route", "parameters", "prompt", "digest"}
+    for changed in (
+        Session(Scripted(), "other@v1", parameters=_PARAMETERS),
+        Session(Scripted(), _ROUTE, parameters={**_PARAMETERS, "temperature": 1}),
+        Session(Scripted(), _ROUTE, parameters=_PARAMETERS, prompt="Other instructions."),
+    ):
+        assert changed.frozen.digest != plain.frozen.digest
+    assert Session(Scripted(), _ROUTE, parameters=_PARAMETERS).frozen == plain.frozen
+
+    # 成本不是凭据；凭据在键名里，不在值的形状里。
+    careful = Session(
+        Scripted(json.dumps({"stop": "done"})),
+        _ROUTE,
+        parameters={
+            "max_tokens": 2048,
+            "tokens": 7,
+            "stop_token_ids": [1],
+            "api_key": secret,
+            "accessToken": secret,
+            "nested": {"Authorization": f"Bearer {secret}", "cookie": secret, "note": "x"},
+            "safety": [secret, {"note": "y"}],
+        },
+        secrets=(secret,),
+    )
+    frozen = careful.frozen.sealed()
+    assert frozen["parameters"] == {
+        "max_tokens": 2048,
+        "tokens": 7,
+        "stop_token_ids": [1],
+        "api_key": "[REDACTED]",
+        "accessToken": "[REDACTED]",
+        "nested": {
+            "Authorization": "[REDACTED]",
+            "cookie": "[REDACTED]",
+            "note": "x",
+        },
+        "safety": ["[REDACTED]", {"note": "y"}],
+    }
+    shouting = Session(
+        Scripted(),
+        "KEYS-IN-UPPERCASE@v1",
+        parameters={"API_KEY": secret},
+        secrets=(secret,),
+    )
+    assert shouting.frozen.sealed()["parameters"] == {"API_KEY": "[REDACTED]"}
+    keyed = Session(
+        Scripted(), _ROUTE, parameters={"note": "x", secret: "y"}, secrets=(secret,)
+    )
+    keyed_parameters = cast(dict[str, object], keyed.frozen.sealed()["parameters"])
+    assert list(keyed_parameters) == ["note", "[REDACTED]"]
+
+    # 路由与提示词同样不放过；一个秘密是另一个的开头时，长的先换。
+    placed = Session(
+        Scripted(),
+        f"service-{secret}@v1",
+        prompt=f"Use {secret} wisely.",
+        secrets=(secret,),
+    )
+    assert placed.frozen.route == "service-[REDACTED]@v1"
+    assert placed.frozen.prompt == "Use [REDACTED] wisely."
+    for secrets in (("sk-live", "sk-live-0123456789"), ("sk-live-0123456789", "sk-live")):
+        overlap = Session(
+            Scripted(), _ROUTE, prompt="use sk-live-0123456789 now", secrets=secrets
+        )
+        assert overlap.frozen.prompt == "use [REDACTED] now"
+
+    # 报上来的用量是一份副本：服务事后改它，动不了记录。
+    report: dict[str, object] = {"prompt_tokens": 5, "cached_tokens": 2}
+    careful_service = Session(_Costly(report), _ROUTE)
+    told = ask(careful_service, "shown", _budget("u")[0])
+    assert told.usage == {"prompt_tokens": 5, "cached_tokens": 2}
+    report["cached_tokens"] = 99
+    assert told.usage["cached_tokens"] == 2
+    with pytest.raises(TypeError):
+        told.usage["cached_tokens"] = 0  # type: ignore[index]
+
+    # 参数的书写顺序不改变身份；冻下来的参数是副本，之后改不动。
+    assert (
+        Session(Scripted(), _ROUTE, parameters={"a": 1, "b": 2}).frozen.digest
+        == Session(Scripted(), _ROUTE, parameters={"b": 2, "a": 1}).frozen.digest
+    )
+    nested: dict[str, object] = {"temperature": 0}
+    held = Frozen(route="r", parameters={"nested": nested}, prompt="p")
+    nested["temperature"] = 1
+    assert held.sealed()["parameters"] == {"nested": {"temperature": 0}}
+    with pytest.raises(TypeError):
+        plain.parameters["temperature"] = 1  # type: ignore[index]
+
+
+def test_sessions_refuse_what_they_cannot_freeze() -> None:
+    with pytest.raises(ValueError):
+        Session(Scripted(), "  ")
+    with pytest.raises(ValueError):
+        Session(Scripted(), _ROUTE, prompt="")
+    with pytest.raises(ValueError):
+        Session(Scripted(), _ROUTE, secrets=("",))
+    with pytest.raises(ValueError):
+        Session(Scripted(), _ROUTE, secrets=(7,))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        Session(Scripted(), _ROUTE, parameters={"sample": object()})
+    session = Session(Scripted(_FIRST), _ROUTE)
+    for shown in ("", "   ", 7):
+        with pytest.raises(ValueError):
+            ask(session, shown, _budget("x")[0])  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Answer(raw="fine", usage={"tokens": "seven"})  # type: ignore[dict-item]
+    with pytest.raises(ValueError):
+        Answer(raw=7)  # type: ignore[arg-type]
+
+
+def test_a_service_that_breaks_is_named_not_raised() -> None:
+    budget, ledger = _budget("1")
+    failed = ask(Session(_Leaking(_Odd()), _ROUTE), "shown", budget)
+    assert (failed.outcome, failed.reason) == ("FAILED", "the request failed: _Odd: ")
+    assert (ledger.events[-1].state, ledger.events[-1].reason) == ("failed", "_Odd: ")
+    leaving = Session(_Leaking(SystemExit(7)), _ROUTE)
+    left = ask(leaving, "shown", _budget("2")[0])
+    assert (left.outcome, left.reason) == ("FAILED", "the request failed: SystemExit: 7")
+    gone = ask(Session(_Down(SystemExit(3)), _ROUTE), "shown", _budget("3")[0])
+    assert (gone.outcome, gone.state) == ("FAILED", "not_started")
+    assert gone.reason == "the request could not be started: SystemExit: 3"
+
+
+def test_a_turn_keeps_what_was_shown() -> None:
+    session = Session(Scripted("y", "z"), _ROUTE)
+    ask(session, "x", _budget("1")[0])
+    ask(session, "w", _budget("2")[0])
+    turns = [(turn.shown, turn.response) for turn in session.history]
+    assert turns == [("x", "y"), ("w", "z")]

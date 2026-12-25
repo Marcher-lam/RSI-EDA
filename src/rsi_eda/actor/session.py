@@ -1,0 +1,674 @@
+"""R10: ask the model once per decision, in a session that can be replayed.
+
+A session is one task's: the service it talks to, the route, the parameters
+and the prompt a run froze before asking, and the visible history, which is
+what the model was shown and what it answered. It is bound to the task that
+first asks it, so a session never carries one task's history into another.
+Nothing else of the task reaches the model, and nothing of the service
+reaches a record or the ledger: a credential stays with the service, and
+what the session is told to keep secret is cut out of every word it sends,
+records or books.
+
+Every ask is booked in the task's ledger as one API call, so a request that
+timed out, a task whose time ran out, a request that never started and one
+that was answered are told apart afterwards. An answer is kept as it came,
+with the digest of the request it answered, so a recording can be replayed
+without the model: ``Replay`` answers from it, and says where it diverges.
+"""
+
+import json
+import re
+from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
+from types import MappingProxyType
+from typing import Literal, Protocol, cast
+
+from rsi_eda.actor.request import Phase, ProgramRequest, decode
+from rsi_eda.runtime.budget import (
+    BudgetExhausted,
+    Charge,
+    Ledger,
+    State,
+    reserve,
+)
+
+Role = Literal["system", "user", "assistant"]
+Outcome = Literal[
+    "ANSWERED",
+    "NOT_BOOKED",
+    "NOT_STARTED",
+    "TIMED_OUT",
+    "EXPIRED",
+    "FAILED",
+]
+_PHASES = ("act", "submit")
+
+# What the model is told before anything else: the response protocol of R07,
+# the Python subset of R08 and the tools of R09.
+PROMPT = """\
+You are the Actor in a layout-repair loop. Each turn you are shown what is
+known about one task. Answer with ONE JSON object and nothing else: no prose,
+no code fences.
+
+## What you answer
+
+In the act phase, one of:
+  {"stop": "<why you stop>"}
+  {"program": "<Python source>", "edit": {...}, "references": ["<advice id>"],
+   "submit": true}
+Only "program" is required in the second form.
+- A program that calls edit, undo, reset or run_experience must carry "edit",
+  the basis of the edit, with exactly five fields: "target" (the violation to
+  clear, as "rule@key"), "checkpoint" (the fact you measured that the
+  decision rests on), "parameters" (an object naming each object you change
+  and where its value comes from, as {"B.delta": "rule M1.S.1 minimum 27"}),
+  "expected" (the change to look for) and "recheck" (a list of the relations
+  to measure again afterwards).
+- A program that edits nothing carries no "edit": it has no basis, so it
+  states no "expected" change. The basis is stated before the program runs,
+  and every edit is checked against it: an edit of an object that
+  "parameters" does not name is refused.
+- "references" lists the ids of the advice you followed. "submit" is a
+  boolean beside a program: it applies for a submit once a candidate passes.
+  It is never called inside a program.
+In the submit phase, one of: {"submit": true}, {"submit": false},
+{"stop": "<reason>"}.
+Anything else is refused, and nothing runs.
+
+## The program
+
+A program is a small piece of Python in a restricted subset. An interpreter
+runs it with limits on steps, depth, calls, allocation and time.
+- Allowed: assignment and augmented assignment, if / for / while / break /
+  continue / pass / return, functions defined with plain positional
+  parameters and no decorators or defaults, numbers, strings, lists, tuples,
+  dictionaries, indexing and slicing, comparisons, and / or / not,
+  conditional expressions, list comprehensions, f-strings, and calls to the
+  tools and to these pure built-ins only: abs, all, any, bool, dict,
+  enumerate, float, int, len, list, max, min, range, round, sorted, str,
+  sum, tuple, zip.
+- Not allowed, and refused before a step runs: import, attribute access (so
+  no method calls such as x.append() or d.items()), lambda, classes,
+  try / except / finally, with, raise, del, global, nonlocal, async / await,
+  yield, set literals, *args / **kwargs, star-unpacking, and % formatting of
+  strings (use f-strings).
+- A tool is called by its written name only. It is not a value: it cannot be
+  assigned, passed or looked up.
+- Lists, tuples and dictionaries cannot be turned into text: str(x) and
+  f"{x}" fail for them. Pass them as they are.
+- range(n) costs n. Nesting is at most 64 deep.
+- Nothing a program computes comes back by itself. The Runtime sees the calls
+  a program made and what they answered, so pass what you want known as an
+  argument of a call.
+
+## The tools
+
+Arguments go by position or by name. Coordinates are [x0, y0, x1, y1] in DBU.
+- inspect() returns the index of the violations in the last formal report:
+  geometry_version, report_geometry_version, stale_report, rule_counts, and
+  index entries {location, multiplicity, bounds}.
+  inspect(ref="rule@key" or ["rule", "key"], offset=page) returns one
+  violation's neighbourhood: items [{shape: {object_id, layer, datatype,
+  bounds, editable, protected}, side}], total, cursor, truncated, gaps.
+  When cursor is not null, pass it back as offset to read the next page.
+  After an edit the report is an old report: stale_report is true.
+- rule(rule_id) returns {rule_id, entry: {text, unit} or null,
+  bundle_sha256, version}.
+- measure(kind, interval, targets) measures width, spacing or coverage of
+  shapes on the current draft over a y interval [lo, hi]. targets is a list
+  of groups of object ids: one shape for width, a left group and a right
+  group for spacing, a via and the covering metal for coverage. The reply
+  carries the measurement, its status (MEASURED, UNSUPPORTED, UNKNOWN,
+  NOT_APPLICABLE or UNCOVERED), and the revision and the parent it was
+  measured on.
+- edit(id, side, delta) moves a shape left or right by a whole number of DBU
+  and returns {revision, moved}. The object must be editable, not protected,
+  and named in the basis's parameters. Shapes that share its definition move
+  with it and are all listed in moved. There is no delete.
+- undo() and reset() walk back one draft, or all the way to the accepted
+  parent, and return {revision}, which is null at the parent.
+- preview() compares the draft with its parent without running a formal
+  check: {outcome: READY_TO_VERIFY, INSUFFICIENT or LOCAL_BLOCKER, changes,
+  relations, gaps, blockers}.
+- run_experience(id, targets) runs a skill, only when one is authorized for
+  this run. By default none is.
+- verify() ends this program's edit stage: the draft is locked as a candidate
+  and handed to the Runtime. The reply is a receipt {locked, revision,
+  parent_digest} and says nothing about whether the candidate passes.
+A call that was refused ends the program as REFUSED, with the reason
+"<tool> refused: <reason>", and a tool that failed ends it as FAILED, with
+"<tool> failed: <stage>: <exception>". The reason is text.
+
+## How to work
+
+Measure before you edit, and say in the basis exactly what you measured and
+what you expect. Recheck what you said you would. Verify a draft once you
+have looked at what the change touches. Stop with a reason when the target
+is gone, when nothing new can be learned, or when the task is out of budget.
+Never state a fact you did not read.
+"""
+
+# Words that, as the last word of a key, mean its value is a credential or
+# may hold one: ``api_key``, ``accessToken``, ``Authorization``. A key read
+# any other way would hide costs and settings, as ``tokens`` and
+# ``stop_token_ids``.
+_CREDENTIALS = (
+    "key",
+    "token",
+    "secret",
+    "authorization",
+    "credential",
+    "password",
+    "cookie",
+)
+_HIDDEN = "[REDACTED]"
+_UNANSWERED = "the service answered something that is not an answer"
+
+
+def _digest(content: object) -> str:
+    """Identity of ``content``, as canonical JSON sees it."""
+    body = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return sha256(body.encode()).hexdigest()
+
+
+def _text(value: object, what: str) -> str:
+    """``value`` if it is a nonblank string, else why the caller is wrong."""
+    if type(value) is not str or not value.strip():
+        raise ValueError(f"{what} is a nonblank string")
+    return value
+
+
+def _credential(name: str) -> bool:
+    """Whether a key names a credential: ``api_key``, ``accessToken``, ``Authorization``.
+
+    The word must be the key's last: ``stop_token_ids`` names a setting and
+    ``tokens`` a cost, and neither is a credential.
+    """
+    words = re.findall(r"[a-z0-9]+", name.lower())
+    return bool(words) and words[-1] in _CREDENTIALS
+
+
+def _hide(text: str, secrets: Sequence[str]) -> str:
+    """``text`` with every declared secret cut out. ``secrets`` is longest first.
+
+    A secret that begins like another must not be cut first, or what is
+    left of the longer one would show.
+    """
+    for secret in secrets:
+        text = text.replace(secret, _HIDDEN)
+    return text
+
+
+def _hidden(value: object, secrets: Sequence[str]) -> object:
+    """``value`` with every declared secret, and every credential, cut out."""
+    if isinstance(value, str):
+        return _hide(value, secrets)
+    if isinstance(value, Mapping):
+        return {
+            key if type(key) is not str else _hide(key, secrets): _HIDDEN
+            if type(key) is str and _credential(key)
+            else _hidden(item, secrets)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_hidden(item, secrets) for item in value]
+    return value
+
+
+def _usage(usage: Mapping[str, int]) -> Mapping[str, int]:
+    """A copy of what a service reported, that no one can change afterwards."""
+    return MappingProxyType(dict(usage))
+
+
+def _said(wrong: BaseException) -> str:
+    """A service's exception, named. A broken ``__str__`` must not hide it."""
+    try:
+        message = str(wrong)
+    except BaseException:
+        message = ""
+    return f"{type(wrong).__name__}: {message}"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Message:
+    """One message as sent: who speaks, and what it says."""
+
+    role: Role
+    content: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class Request:
+    """Exactly what is sent to the service: under what configuration, and the messages.
+
+    A recording is made under one configuration and in one phase. Another
+    model, other parameters or another phase is another request even with
+    the same messages.
+    """
+
+    frozen: str
+    phase: Phase
+    messages: tuple[Message, ...]
+
+    @property
+    def digest(self) -> str:
+        """Identity of this request's content."""
+        return _digest(
+            [
+                self.frozen,
+                self.phase,
+                [[message.role, message.content] for message in self.messages],
+            ]
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class Answer:
+    """What a service answered: its text, and what it cost as the service counts it.
+
+    The cost is counted in whole numbers, named by text, so a credential
+    cannot hide in it.
+    """
+
+    raw: str
+    usage: Mapping[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if type(self.raw) is not str:
+            raise ValueError("an answer is text")
+        if any(
+            type(key) is not str or type(count) is not int
+            for key, count in self.usage.items()
+        ):
+            raise ValueError("a cost is named by text and counted in whole numbers")
+        object.__setattr__(self, "usage", _usage(self.usage))
+
+
+class Service(Protocol):
+    """A model service.
+
+    ``start`` launches one request and returns how to wait for its answer,
+    which raises ``TimeoutError`` if none comes within ``timeout`` seconds of
+    the launch. It raises itself only if the request could not be started.
+    """
+
+    def start(
+        self, request: Request, timeout: float | None
+    ) -> Callable[[], Answer]: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class Frozen:
+    """What a run froze before it asked: the service route, parameters and prompt.
+
+    A route is a logical name, never an address with a credential in it.
+    What cannot be written down is refused here, and what is written down
+    is a copy: changing the caller's mapping afterwards changes nothing.
+    """
+
+    route: str
+    parameters: Mapping[str, object]
+    prompt: str
+    digest: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        held = MappingProxyType(deepcopy(dict(self.parameters)))
+        object.__setattr__(self, "parameters", held)
+        object.__setattr__(
+            self, "digest", _digest([self.route, dict(self.parameters), self.prompt])
+        )
+
+    def sealed(self) -> dict[str, object]:
+        """The configuration as plain data, for a manifest."""
+        return {
+            "route": self.route,
+            "parameters": dict(self.parameters),
+            "prompt": self.prompt,
+            "digest": self.digest,
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class Turn:
+    """One answered ask, as the model sees it again later."""
+
+    shown: str
+    response: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class Take:
+    """One recorded answer, with the digest of the request it answered."""
+
+    request: str
+    response: str
+    usage: Mapping[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "usage", _usage(self.usage))
+
+
+class Session:
+    """One task's model session. Make one per task: a session starts with no history.
+
+    ``route``, ``prompt`` and ``parameters`` are what the run froze, and do
+    not change. ``secrets`` names what must never be sent or recorded, as
+    the credential the service was given; it stays here. A session is bound
+    to the task that first asks it, and refuses to ask for another.
+    """
+
+    def __init__(
+        self,
+        service: Service,
+        route: str,
+        prompt: str = PROMPT,
+        *,
+        parameters: Mapping[str, object] | None = None,
+        secrets: Sequence[str] = (),
+    ) -> None:
+        self.service = service
+        kept = {_text(secret, "a secret") for secret in secrets}
+        self._secrets = tuple(sorted(kept, key=len, reverse=True))
+        self._frozen = Frozen(
+            route=_hide(_text(route, "the service route"), self._secrets),
+            parameters=cast(
+                Mapping[str, object], _hidden(parameters or {}, self._secrets)
+            ),
+            prompt=_hide(_text(prompt, "the prompt"), self._secrets),
+        )
+        self.parameters: Mapping[str, object] = self._frozen.parameters
+        self._turns: list[Turn] = []
+        self._takes: list[Take] = []
+        self._task: tuple[str, str] | None = None
+
+    @property
+    def frozen(self) -> Frozen:
+        """The frozen configuration, as a manifest may record it."""
+        return self._frozen
+
+    @property
+    def history(self) -> tuple[Turn, ...]:
+        """The asks that were answered, oldest first."""
+        return tuple(self._turns)
+
+    @property
+    def recording(self) -> tuple[Take, ...]:
+        """What a replay needs: each answer with its request's digest."""
+        return tuple(self._takes)
+
+    def _request(self, visible_input: str, phase: Phase) -> Request:
+        """What is sent this time: the prompt, past turns, and what is shown now."""
+        shown = _hide(_text(visible_input, "the visible input"), self._secrets)
+        messages = [Message(role="system", content=self._frozen.prompt)]
+        for turn in self._turns:
+            messages.append(Message(role="user", content=turn.shown))
+            messages.append(Message(role="assistant", content=turn.response))
+        messages.append(Message(role="user", content=shown))
+        return Request(
+            frozen=self._frozen.digest, phase=phase, messages=tuple(messages)
+        )
+
+
+class Replay:
+    """A service that answers from a recording, in order, and touches nothing else.
+
+    A request that differs from the recorded one is refused at its turn, and
+    the recording stays where it was: the right request for that turn is
+    still answered afterwards.
+    """
+
+    def __init__(self, takes: Sequence[Take]) -> None:
+        self._takes = list(takes)
+        self._turns = 0
+
+    def start(
+        self, request: Request, timeout: float | None
+    ) -> Callable[[], Answer]:
+        if not self._takes:
+            raise LookupError("the recording has no more answers")
+        take = self._takes[0]
+        if take.request != request.digest:
+            raise ValueError(
+                f"the request at turn {self._turns + 1} differs from the one recorded"
+            )
+        self._takes.pop(0)
+        self._turns += 1
+        return lambda: Answer(raw=take.response, usage=take.usage)
+
+
+@dataclass(frozen=True)
+class ApiBudget:
+    """What one ask may use: the task's ledger, and the event that asks.
+
+    Each ask has an event of its own, as each booked call has: one event id
+    used twice cannot be told apart in the ledger afterwards.
+    """
+
+    ledger: Ledger
+    charge: Charge
+
+
+@dataclass(frozen=True, kw_only=True)
+class RecordedDecision:
+    """One ask as it happened.
+
+    ``outcome`` is ``ANSWERED`` when the model's answer came in time; then
+    ``decision`` is what R07 made of it. ``NOT_BOOKED`` is a task that could
+    not pay for the call, ``NOT_STARTED`` one whose time ran out before the
+    call was launched, ``TIMED_OUT`` a call launched whose answer did not
+    come in time, ``EXPIRED`` an answer that did not come before the task's
+    time ran out, and ``FAILED`` a request that could not be started, broke,
+    or answered something that is not an answer. ``state`` is how the ledger
+    closed the call, and ``seconds`` how long it took, as the ledger timed it.
+    """
+
+    outcome: Outcome
+    reason: str
+    state: State
+    frozen: str
+    request: Request
+    response: str | None
+    decision: ProgramRequest | None
+    usage: Mapping[str, int]
+    seconds: float
+    event_id: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "usage", _usage(self.usage))
+
+    def sealed(self) -> dict[str, object]:
+        """This ask as plain data, to be archived."""
+        asked = self.decision
+        return {
+            "outcome": self.outcome,
+            "reason": self.reason,
+            "state": self.state,
+            "event_id": self.event_id,
+            "seconds": self.seconds,
+            "frozen": self.frozen,
+            "usage": dict(self.usage),
+            "request": {
+                "digest": self.request.digest,
+                "phase": self.request.phase,
+                "messages": [
+                    {"role": message.role, "content": message.content}
+                    for message in self.request.messages
+                ],
+            },
+            "response": self.response,
+            "decision": None if asked is None else _sealed(asked),
+        }
+
+
+def _sealed(asked: ProgramRequest) -> dict[str, object]:
+    """A request of R07 as plain data: what was asked, with its basis if it edits."""
+    program = asked.program
+    basis = None if program is None else program.basis
+    return {
+        "kind": asked.kind,
+        "part": asked.part,
+        "reason": asked.reason,
+        "submit": asked.submit,
+        "references": list(asked.references),
+        "program": None
+        if program is None
+        else {
+            "source": program.source,
+            "basis": None
+            if basis is None
+            else {
+                "target": basis.target,
+                "checkpoint": basis.checkpoint,
+                "parameters": dict(basis.parameters),
+                "expected": basis.expected,
+                "recheck": list(basis.recheck),
+            },
+        },
+    }
+
+
+class _Unstarted(Exception):
+    """Why a request could not be started, in words the ledger may keep."""
+
+
+def _launching(
+    session: Session, request: Request, timeout: float | None
+) -> Callable[[], Answer]:
+    """Start the request at the service.
+
+    The ledger keeps a service's own words when a launch fails, so what it
+    says of the failure is cut clear of secrets first.
+    """
+    try:
+        return session.service.start(request, timeout)
+    except (Exception, SystemExit) as wrong:
+        raise _Unstarted(_hide(_said(wrong), session._secrets)) from wrong
+
+
+def ask(
+    session: Session,
+    visible_input: str,
+    budget: ApiBudget,
+    *,
+    phase: Phase = "act",
+) -> RecordedDecision:
+    """Ask the model for one decision, and record what came of it.
+
+    The call is booked against the ``api`` quota of ``budget.ledger``, under
+    the event of ``budget.charge``. Nothing a service does makes this raise;
+    an interrupt of the host is raised on, after the ledger is told the call
+    ended. A wrong phase or visible input, or a budget of another task, is
+    the caller's error, and is refused before anything is booked.
+    """
+    if phase not in _PHASES:
+        raise ValueError(f"unknown phase: {phase}")
+    request = session._request(visible_input, phase)
+    charge = replace(budget.charge, resource="api", input_digest=request.digest)
+    secrets = session._secrets
+    task = (charge.run_id, charge.task_id)
+    if session._task is not None and session._task != task:
+        raise ValueError(
+            f"this session asks for task {'/'.join(session._task)}, "
+            f"not for task {'/'.join(task)}"
+        )
+    session._task = task
+
+    def done(
+        outcome: Outcome,
+        reason: str,
+        answer: Answer | None = None,
+        decision: ProgramRequest | None = None,
+    ) -> RecordedDecision:
+        seconds, state = _spent(budget.ledger, charge)
+        return RecordedDecision(
+            outcome=outcome,
+            reason=_hide(reason, secrets),
+            state=state,
+            frozen=session.frozen.digest,
+            request=request,
+            response=None if answer is None else answer.raw,
+            decision=decision,
+            usage={} if answer is None else answer.usage,
+            seconds=seconds,
+            event_id=charge.event_id,
+        )
+
+    try:
+        permit = reserve(budget.ledger, charge)
+    except BudgetExhausted as exc:
+        return done("NOT_BOOKED", f"the task cannot pay for this call: {exc}")
+    try:
+        waiting = permit.start(lambda timeout: _launching(session, request, timeout))
+    except BudgetExhausted as exc:
+        return done("NOT_STARTED", f"the task ran out of time before this call: {exc}")
+    except Exception as wrong:
+        return done("FAILED", f"the request could not be started: {wrong}")
+    try:
+        found = waiting()
+    except TimeoutError as wrong:
+        if budget.ledger.remaining_seconds <= 0:
+            # The task's time was the shorter limit: the ledger says so.
+            permit.fail("time exhausted")
+            return done(
+                "EXPIRED",
+                f"the task ran out of time before the answer came: {_said(wrong)}",
+            )
+        permit.fail("request timeout")
+        return done("TIMED_OUT", f"the request timed out: {_said(wrong)}")
+    except (Exception, SystemExit) as wrong:
+        said = _hide(_said(wrong), secrets)
+        permit.fail(said)
+        return done("FAILED", f"the request failed: {said}")
+    except BaseException as wrong:
+        # The host's interrupt is not swallowed, but the call it ended is booked.
+        permit.fail(f"interrupted: {type(wrong).__name__}")
+        raise
+    if not isinstance(found, Answer):
+        permit.fail(_UNANSWERED)
+        return done("FAILED", _UNANSWERED)
+    try:
+        answer = Answer(raw=_hide(found.raw, secrets), usage=found.usage)
+        decision = _decided(answer.raw, phase)
+    except Exception as wrong:
+        said = _hide(_said(wrong), secrets)
+        permit.fail(said)
+        return done("FAILED", f"the answer could not be read: {said}")
+    try:
+        permit.complete()
+    except BudgetExhausted as exc:
+        return done(
+            "EXPIRED",
+            f"the task ran out of time before the answer came: {exc}",
+            answer,
+        )
+    session._turns.append(Turn(shown=request.messages[-1].content, response=answer.raw))
+    session._takes.append(
+        Take(request=request.digest, response=answer.raw, usage=answer.usage)
+    )
+    return done("ANSWERED", "", answer, decision)
+
+
+def _spent(ledger: Ledger, charge: Charge) -> tuple[float, State]:
+    """How long this ask took and how the ledger closed it: its last transition."""
+    spent = [event for event in ledger.events if event.request == charge]
+    if not spent:
+        return 0.0, "denied"
+    return spent[-1].elapsed_seconds, spent[-1].state
+
+
+def _decided(raw: str, phase: Phase) -> ProgramRequest:
+    """What R07 makes of an answer; text that is not JSON is refused there too."""
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError) as wrong:
+        return ProgramRequest(
+            kind="refused",
+            part="response",
+            reason=f"response is not JSON: {wrong}",
+            program=None,
+            references=(),
+            submit=False,
+        )
+    return decode(body, phase)
