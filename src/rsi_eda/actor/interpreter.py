@@ -12,9 +12,8 @@ holds, and nothing it made can change the record afterwards.
 
 ``Limits`` cap steps, depth, tool calls, allocation and wall-clock time.
 They count what a program does; they are not a process's CPU and memory
-limits. That isolation—a low-privilege process under its own limits, with a
-scratch directory—is still to be demonstrated before a model's edits are
-let run (§5.2).
+limits. Use execute_isolated for model programs (§5.2). The plain
+in-process execute is for trusted local checks and the worker itself.
 """
 
 import ast
@@ -28,6 +27,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, Protocol, Sized, cast
+
+from .isolated_worker import execute_isolated as execute_isolated
 
 Outcome = Literal["COMPLETED", "DENIED", "EXHAUSTED", "REFUSED", "FAILED"]
 Answer = Literal["done", "refused", "failed"]

@@ -1274,3 +1274,136 @@ def test_unpacking_charges_the_list() -> None:
 
     assert result.outcome == "EXHAUSTED", result
     assert "values" in result.reason, result.reason
+
+
+@pytest.fixture(scope="module")
+def local_worker() -> None:
+    from rsi_eda.actor.isolated_worker import IMAGE, worker_available
+
+    if not worker_available():
+        pytest.skip(f"external isolation evidence requires local Docker and {IMAGE}")
+
+
+@pytest.mark.usefixtures("local_worker")
+def test_isolated_readonly() -> None:
+    from rsi_eda.actor import interpreter as runtime
+
+    channel = _Channel(answers=_ANSWERS)
+    reference = execute(_SOURCE, _LIMITS, _Channel(answers=_ANSWERS))
+    result = runtime.execute_isolated(_SOURCE, _LIMITS, channel)
+    print(result)
+    assert result.program.outcome == "COMPLETED"
+    assert replace(result.program, seconds=reference.seconds) == reference
+    assert channel.parent == _KEPT and len(channel.seen) == 3
+    proof = result.isolation
+    assert proof and proof.uid == 65534 and proof.capabilities == 0
+    assert proof.cpu_seconds == 2 and proof.memory_bytes == 96 * 1024**2
+    assert proof.scratch == "/scratch" and proof.readonly and proof.no_network
+    assert proof.reaped and proof.worker_id and proof.elapsed > 0
+
+
+@pytest.mark.usefixtures("local_worker")
+def test_isolated_denials_and_limits(tmp_path: Path) -> None:
+    from rsi_eda.actor.interpreter import execute_isolated
+
+    kept = tmp_path / "parent.gds"
+    kept.write_bytes(b"immutable")
+    channel = _Channel(answers={**_ANSWERS, "open": 1, "score": 7, "socket": 0})
+    for text in ("import os", f"open({str(kept)!r})", "socket()", "score()"):
+        denied = execute_isolated(text, _LIMITS, channel)
+        assert denied.program.outcome in ("DENIED", "REFUSED"), denied
+        assert denied.isolation and denied.isolation.reaped
+    assert channel.seen == []
+    busy = "while True: pass"
+    for source, seconds, reason in (
+        (busy, 10, "CPU"),
+        ("x = 'a' * 150000000", 10, "memory"),
+        (busy, 0.15, "wall"),
+    ):
+        limits = replace(_LIMITS, seconds=seconds, steps=10**9, values=200_000_000)
+        result = execute_isolated(source, limits, channel)
+        print(result)
+        assert result.program.outcome == "EXHAUSTED" and reason in result.program.reason
+        proof = result.isolation
+        assert proof and proof.reaped and proof.elapsed < seconds + 5
+        assert kept.read_bytes() == b"immutable" and channel.parent == _KEPT
+        assert channel.seen == []
+
+
+@pytest.mark.usefixtures("local_worker")
+def test_isolated_typed_channel_and_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rsi_eda.actor.interpreter import execute_isolated
+
+    channel = _Channel(answers={"inspect": {1: ("a", "b")}, "rule": "ok"})
+    code = "rule(rule_id=inspect()[1])"
+    result = execute_isolated(code, _LIMITS, channel)
+    assert result.program.outcome == "COMPLETED", result
+    assert channel.seen[-1] == ("rule", (), {"rule_id": ("a", "b")})
+    assert result.program.exchanges[0].reply.value == {1: ("a", "b")}
+    monkeypatch.setenv("PATH", "")
+    denied = execute_isolated("inspect()", _LIMITS, channel)
+    assert denied.program.outcome == "FAILED" and denied.isolation is None
+    assert len(channel.seen) == 2
+
+
+@pytest.mark.usefixtures("local_worker")
+def test_isolated_exchange_failure_and_copy() -> None:
+    from rsi_eda.actor.interpreter import execute_isolated
+
+    mutable = ["first"]
+    channel = _Channel(answers={"inspect": mutable}, breakdowns=frozenset({"rule"}))
+    result = execute_isolated("inspect()\nrule()", _LIMITS, channel)
+    mutable.append("changed")
+    assert result.isolation and result.isolation.reaped
+    assert result.program.outcome == "FAILED" and result.program.calls == 2
+    assert result.program.exchanges[0].reply.value == ["first"]
+    assert "RuntimeError" in result.program.exchanges[1].reply.reason
+
+    for n in (5_000, 300_000):
+        too_big = _Channel(answers={"inspect": ["x"] * n})
+        ran = execute_isolated("inspect()", replace(_LIMITS, values=100), too_big)
+        assert ran.program.calls == 1 and ran.program.exchanges[0].reply.outcome == "failed"
+        assert ran.program.exchanges[0].reply.value is None
+        if n == 5_000:
+            assert ran.program.outcome == "EXHAUSTED"
+    ok = execute_isolated("inspect()", _LIMITS, channel)
+    mutable.clear()
+    assert ok.program.exchanges[0].reply.value == ["first", "changed"]
+
+
+@pytest.mark.usefixtures("local_worker")
+def test_isolated_slow_channel_revoked() -> None:
+    from threading import Event
+    from rsi_eda.actor.interpreter import execute_isolated
+    from rsi_eda.actor.isolated_worker import active_worker
+
+    gate, done = Event(), Event()
+    grants: list[str | None] = []
+
+    class Slow:
+        def call(self, name: str, arguments: tuple[object, ...],
+                 keywords: Mapping[str, object]) -> Reply:
+            grants.append(active_worker(self, "inspect()"))
+            gate.wait(4)
+            grants.append(active_worker(self, "inspect()"))
+            done.set()
+            return _Reply()
+
+    result = execute_isolated("inspect()", replace(_LIMITS, seconds=0.25), Slow())
+    gate.set()
+    assert done.wait(1)
+    assert result.isolation and result.isolation.reaped and result.isolation.elapsed < 3
+    assert grants == [result.isolation.worker_id, None]
+    assert result.program.outcome == "EXHAUSTED" and result.program.calls == 1
+    assert result.program.exchanges[0].reply.outcome == "failed"
+
+
+@pytest.mark.usefixtures("local_worker")
+def test_isolated_oversized_request_keeps_completed_calls() -> None:
+    from rsi_eda.actor.interpreter import execute_isolated
+
+    channel = _Channel(answers={"inspect": "before"})
+    ran = execute_isolated("inspect()\nrule('x' * 300000)", replace(_LIMITS, values=400000), channel)
+    assert ran.program.outcome == "FAILED" and ran.program.calls == 1
+    assert channel.seen == [("inspect", (), {})]
+    assert ran.program.exchanges[0].reply == Answered(outcome="done", value="before")
