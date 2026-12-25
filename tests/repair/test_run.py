@@ -541,6 +541,19 @@ def test_failed_next(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert written == ["final.gds", "repair-record.json"]
 
 
+def test_a_record_nested_past_reading_is_said_not_raised(tmp_path: Path) -> None:
+    # 档案嵌套得读不动：回放说它读不成，不把解释器的递归错误抛给调用方。
+    deep = tmp_path / "deep"
+    deep.mkdir()
+    nested = "[" * 200_000 + "]" * 200_000
+    (deep / "repair-record.json").write_text(nested, encoding="utf-8")
+
+    found = replay(deep)
+
+    assert (found.ok, found.reason) == (False, "the record cannot be read as one")
+    assert found.difference == "repair-record.json: RecursionError"
+
+
 def test_a_record_that_is_not_there_is_not_replayed(tmp_path: Path) -> None:
     lost = replay(tmp_path / "nowhere")
 
@@ -957,6 +970,8 @@ def test_what_the_record_holds(tmp_path: Path) -> None:
     assert (cut.outcome, cut.cost.replays) == ("UNREPAIRED", 1), cut
     told = json.loads(cut.archive.read_text(encoding="utf-8"))["events"]
     assert told[1]["calls"][0]["arguments"] == ["S.1"]
+    # 只读的程序没有依据可写。
+    assert told[1]["basis"] is None
     unpaid = "the task cannot pay for this call: task exhausted api"
     second_ask = {name: told[2][name] for name in told[2] if name not in _VOLATILE}
     assert second_ask == {
@@ -1220,6 +1235,13 @@ def test_the_answers_and_the_evidence_are_written_down(tmp_path: Path) -> None:
     assert len(answer["frozen"]) == 64 and isinstance(answer["seconds"], float)
     assert isinstance(answer["usage"], dict)
     assert ran["source"] == source
+    assert ran["basis"] == {
+        "target": "S.1@B@117",
+        "checkpoint": "B is where the report puts it",
+        "parameters": {"B.delta": "the rule"},
+        "expected": "B moves 4",
+        "recheck": ["spacing to the neighbours"],
+    }
     applying = ("task-1:1.submit", '{"submit": true}')
     assert (submit["event_id"], submit["response"]) == applying
     check = events[3]

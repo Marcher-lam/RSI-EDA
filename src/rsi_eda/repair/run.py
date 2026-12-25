@@ -27,6 +27,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast
 
 from rsi_eda.actor.interpreter import Exchange
+from rsi_eda.actor.request import EditBasis
 from rsi_eda.core.geometry import Rect
 from rsi_eda.gates.g2 import Policy, Verdict, judge
 from rsi_eda.gates.locations import Location
@@ -359,6 +360,22 @@ def _of_policy(policy: Policy | None) -> dict[str, object] | None:
     }
 
 
+def _of_basis(basis: EditBasis | None) -> dict[str, object] | None:
+    """What the Actor said an edit was for, as plain data.
+
+    A program that only reads has no basis to state.
+    """
+    if basis is None:
+        return None
+    return {
+        "target": basis.target,
+        "checkpoint": basis.checkpoint,
+        "parameters": dict(basis.parameters),
+        "expected": basis.expected,
+        "recheck": list(basis.recheck),
+    }
+
+
 def _policy(told: dict[str, Any]) -> Policy:
     """The policy a task was bound by, read again from the record."""
     return Policy(
@@ -430,11 +447,12 @@ def _turn(turn: Round, policy: Policy | None) -> list[dict[str, object]]:
     """What one turn of the loop did, as events in order."""
     decided = turn.decision
     asked = decided.decision
+    program = None if asked is None else asked.program
     events: list[dict[str, object]] = [
         {
             "kind": "ask",
             "round": turn.number,
-            "parent": json.loads(turn.shown)["now"]["parent"],
+            "parent": turn.parent,
             "event_id": decided.event_id,
             "outcome": decided.outcome,
             "decision": None if asked is None else asked.kind,
@@ -451,9 +469,8 @@ def _turn(turn: Round, policy: Policy | None) -> list[dict[str, object]]:
             {
                 "kind": "program",
                 "round": turn.number,
-                "source": None
-                if asked is None or asked.program is None
-                else asked.program.source,
+                "source": None if program is None else program.source,
+                "basis": None if program is None else _of_basis(program.basis),
                 "outcome": turn.program.outcome,
                 "reason": turn.program.reason,
                 "calls": [_call(one) for one in turn.program.exchanges],
@@ -749,7 +766,14 @@ def replay(out: Path) -> RepairReplay:
     try:
         record = json.loads((out / _RECORD).read_text(encoding="utf-8"))
         return _replayed(cast(dict[str, Any], record))
-    except (OSError, ValueError, LookupError, TypeError, AttributeError) as wrong:
+    except (
+        OSError,
+        ValueError,
+        LookupError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+    ) as wrong:
         return RepairReplay(
             ok=False,
             reason="the record cannot be read as one",
