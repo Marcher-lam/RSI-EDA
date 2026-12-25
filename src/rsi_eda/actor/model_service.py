@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
 from rsi_eda.actor.session import (
-    WIDE_PROMPT, Answer, Frozen, LateAnswer, Message, RejectedAnswer, Request, Session, redact_reply,
+    WIDE_GBNF, WIDE_PROMPT, WIDE_ROUTE, Answer, Frozen, LateAnswer, Message, RejectedAnswer, Request, Session, redact_reply,
 )
 
 
@@ -34,14 +34,15 @@ class LocalRoute:
 
     @property
     def frozen(self) -> Frozen:
-        return Frozen(route="loopback-chat-v1", prompt=WIDE_PROMPT, parameters={
+        return Frozen(route=WIDE_ROUTE, prompt=WIDE_PROMPT, parameters={
+            "grammar_rules": WIDE_GBNF,
             **asdict(self), "temperature": 0, "stream": False, "retention": "local-only",
         })
 
     def request(self, visible: str) -> Request:
-        return Request(frozen=self.frozen.digest, phase="act", messages=(
+        return self.frozen.request((
             Message(role="system", content=WIDE_PROMPT), Message(role="user", content=visible),
-        ))
+        ), "act")
 
 
 @dataclass(frozen=True)
@@ -104,10 +105,11 @@ class LocalService:
         route, approval = self.route, self.approval
         shown = request.messages[-1].content
         if (not timeout or timeout <= 0 or not math.isfinite(timeout)
-                or request.digest != approval.request_digest or request != route.request(shown)
+                or not request.grammar or request.digest != approval.request_digest or request != route.request(shown)
                 or approval.manifest != approval.user or approval.manifest != approval.s0
                 or not re.fullmatch("[0-9a-f]{64}", approval.manifest)):
             raise ValueError("unapproved local request")
+        request.check_wide_secrets((self._secret,) if self._secret else ())
         visible = json.loads(shown)
         if (not self._task or visible.get("mode") != "wide" or visible.get("task_id") != self._task):
             raise ValueError("wrong local task")
@@ -116,6 +118,7 @@ class LocalService:
                 raise ValueError("already consumed")
             self._used = True
         body = json.dumps({
+            "grammar": request.grammar,
             "model": route.model, "messages": [asdict(m) for m in request.messages],
             "temperature": 0, "seed": route.seed, "max_tokens": route.max_tokens, "stream": False,
         }).encode()
@@ -247,6 +250,8 @@ class LocalService:
         if type(content) is not str:
             raise ValueError("missing message")
         self.received = redact_reply(content, (self._secret,) if self._secret else ())
+        if data.get("error") is not None:
+            raise ValueError("conflicting local service error")
         if data["model"] != self.route.model or len(choices) != 1 or choices[0]["finish_reason"] != "stop":
             raise ValueError("model or answer mismatch")
         if not self.usage or self.usage["completion_tokens"] > self.route.max_tokens:

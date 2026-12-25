@@ -6,6 +6,7 @@ import socket
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -1211,3 +1212,192 @@ def test_local_short_read_cannot_authorize_an_action(monkeypatch: pytest.MonkeyP
         assert bool(session.recording) == svc.receipt.usage_known == (not missing)
         assert (svc.received is None) == bool(missing)
         assert stub.return_value.request.call_count == book.balance("api").charged == 1
+
+
+def _wide_language(grammar: str) -> re.Pattern[str]:
+    """Read the wire grammar's acyclic GBNF subset independently, without a model."""
+    rules = dict(line.split(" ::= ", 1) for line in grammar.splitlines())
+    token = re.compile(r'"(?:\\.|[^"\\])*"|\[(?:\\.|[^\]\\])*\]|[a-z][a-z0-9-]*|[()|*+?]')
+
+    def expand(name: str) -> str:
+        pieces = []
+        source = rules[name]
+        assert not token.sub("", source).strip(), source
+        for part in token.findall(source):
+            if part.startswith('"'):
+                pieces.append(re.escape(json.loads(part)))
+            elif part[0].isalpha():
+                pieces.append(expand(part))
+            else:
+                pieces.append(part)
+        return "(?:" + "".join(pieces) + ")"
+
+    return re.compile(expand("root"))
+
+
+def _wide_example() -> tuple[str, str]:
+    target = 'G@[(4, 8), (6, 8)]'
+    shown = json.dumps(dict(mode="wide", task_id="task-1", targets=[target], objects=[
+        dict(role="island", actions=["move_edge"], protected=False),
+        dict(role="rail", actions=["translate_x"], protected=False),
+        dict(role="fixed", actions=["translate_x"], protected=True),
+    ]))
+    proposal = dict(program="edit('island', 'move_left', -2)\nverify()", edit=dict(
+        target=target, checkpoint="gap 7", parameters={"island.delta": "margin to limit"},
+        expected="increase gap", recheck=["local gap", "clearance"]), references=[], submit=True)
+    raw = json.dumps(proposal, separators=(",", ":"))
+    return shown, raw
+
+
+def test_wide_grammar_rejects_mixed_and_malformed_replies() -> None:
+    from rsi_eda.actor.model_service import LocalRoute
+
+    shown, raw = _wide_example()
+    grammar = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19).request(shown).grammar
+    assert grammar
+    language = _wide_language(grammar)
+    assert language.fullmatch(raw) and language.fullmatch('{"stop":"不能确定净距"}')
+    assert language.fullmatch(raw.replace("island", "rail").replace("move_left", "translate_x"))
+    for bad in (
+        raw[:-1], raw.replace("island", "ROLE"), raw.replace(json.loads(raw)["edit"]["target"], "rule@key"),
+        raw.replace("island.delta", "rail.delta"), raw.replace("island", "fixed"),
+        raw.replace("move_left", "translate_x"), raw.replace("move_left", "publish"),
+        raw.replace("-2", "0"), raw.replace("verify()", "reset()"),
+        raw.replace("edit('island', 'move_left', -2)\\nverify()", "diagnose"),
+        raw.replace('},"expected"', ',"expected"').replace('},"references"', '}},"references"'),
+        '{"stop":""}', '{"stop":"x","submit":true}', '{"stop":"x",' + raw[1:],
+    ):
+        assert not language.fullmatch(bad), bad
+
+
+def test_wide_grammar_quotes_and_isolates_identifiers() -> None:
+    from rsi_eda.actor.model_service import LocalRoute
+
+    shown, raw = _wide_example()
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    request = route.request(shown)
+    grammar = request.grammar
+    assert grammar
+    sibling = route.request(shown.replace("island", "sibling"))
+    assert sibling.grammar and "island" not in sibling.grammar and "sibling" not in grammar
+    assert sibling.digest != request.digest
+    # A punctuation-bearing identifier must stay one literal at both quoting layers.
+    odd = """node'"| [A-Z]"""
+    with_odd_key = route.request(shown.replace("island", json.dumps(odd)[1:-1]))
+    assert with_odd_key.grammar
+    other = json.loads(raw)
+    other["program"] = f"edit({odd!r}, 'move_left', -2)\nverify()"
+    other["edit"]["parameters"] = {odd + ".delta": "margin"}
+    assert _wide_language(with_odd_key.grammar).fullmatch(json.dumps(other, separators=(",", ":")))
+    assert not _wide_language(with_odd_key.grammar).fullmatch(raw)
+
+
+@pytest.fixture
+def chat_stub(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    import http.client
+
+    stub = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPConnection", stub)
+    monkeypatch.setattr(socket, "socket", _refuse_network)
+    return stub
+
+
+def test_wide_constrained_recording(chat_stub: MagicMock) -> None:
+    from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown, raw = _wide_example()
+    request = route.request(shown)
+    proof = Approval("f"*64, "f"*64, "f"*64, request.digest)
+    response = chat_stub.return_value.getresponse.return_value
+    response.status = 200
+    response.read.return_value = json.dumps({
+        "model": route.model, "choices": [{"message": {"content": raw}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 80, "completion_tokens": 70, "total_tokens": 150},
+    }).encode()
+    live = LocalService(route, proof).session("run-1", "task-1")
+    book = Ledger("task", {"api": 1}, seconds=10, api_timeout=3)
+    result = ask(live, shown, ApiBudget(book, _budget("grammar")[0].charge))
+    assert result.decision and result.decision.kind == "edit" and result.response == raw
+    sent = json.loads(chat_stub.return_value.request.call_args.args[2])
+    assert "grammar" in sent and not {"tools", "json_schema", "response_format"} & sent.keys()
+    grammar = sent["grammar"]
+    assert grammar == cast(dict[str, object], result.sealed()["request"])["grammar"] == request.grammar
+    assert request.frozen == live.frozen.digest
+    assert replace(request, grammar=grammar + "\n").digest != request.digest
+    frozen = live.frozen
+    replay = Session(Replay(live.recording), frozen.route, frozen.prompt, parameters=frozen.parameters)
+    again = ask(replay, shown, _budget("replay")[0])
+    assert again.request == request and again.decision == result.decision and again.usage == result.usage
+    assert chat_stub.call_count == 1
+
+
+@pytest.mark.parametrize("case", ["mismatch", "unsupported", "timeout", "conflicting"])
+def test_wide_no_unconstrained_retry(chat_stub: MagicMock, case: str) -> None:
+    from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown = '{"mode":"wide","task_id":"task-1","targets":[],"objects":[]}'
+    request = route.request(shown)
+    assert request.grammar and _wide_language(request.grammar).fullmatch('{"stop":"missing"}')
+    approved = replace(request, grammar=None) if case == "mismatch" else request
+    proof = Approval("d"*64, "d"*64, "d"*64, approved.digest)
+    secret = "fixture-no-disclosure"
+    service = LocalService(route, proof, secret=secret)
+    session = service.session("run-1", "task-1")
+    usage = dict(prompt_tokens=7, completion_tokens=2, total_tokens=9)
+    response = chat_stub.return_value.getresponse.return_value
+    response.status = 400 if case == "unsupported" else 200
+    response.read.return_value = json.dumps({
+        "error": {"message": "grammar not supported " + secret},
+        "model": route.model, "usage": usage,
+        "choices": [{"message": {"content": '{"stop":"no evidence"}'}, "finish_reason": "stop"}],
+    }).encode()
+    if case == "timeout":
+        chat_stub.return_value.getresponse.side_effect = TimeoutError(secret)
+    book = Ledger("task", {"api": 1}, seconds=10, api_timeout=2)
+    result = ask(session, shown, ApiBudget(book, _budget("no-fallback")[0].charge))
+    assert result.decision is None and not session.recording
+    assert secret not in str((result.sealed(), service.receipt, book.events))
+    if case == "mismatch":
+        assert not chat_stub.called and not service.started and result.state == "not_started"
+        balance = book.balance("api")
+        assert (balance.charged, balance.started, balance.not_started) == (1, 0, 1)
+        return
+    assert result.outcome == ("TIMED_OUT" if case == "timeout" else "FAILED")
+    assert result.state == "failed" and book.balance("api").charged == 1
+    assert result.usage == (usage if case == "conflicting" else {})
+    assert service.receipt and service.receipt.stage == {
+        "timeout": "receive", "unsupported": "http", "conflicting": "protocol",
+    }[case]
+    assert json.loads(chat_stub.return_value.request.call_args.args[2])["grammar"] == request.grammar
+    with pytest.raises(ValueError, match="consumed"):
+        service.start(request, 1)
+    assert chat_stub.call_count == chat_stub.return_value.request.call_count == 1
+
+
+@pytest.mark.parametrize("secret", ["secret-0123", "island.delta"])
+def test_wide_grammar_rejects_derived_secrets(secret: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    frozen = route.frozen
+    service = Scripted('{"stop":"unused"}')
+    session = Session(service, frozen.route, frozen.prompt, parameters=frozen.parameters, secrets=[secret])
+    shown = (r'{"mode":"wide","task_id":"task-1","targets":["G@\u0073ecret-0123"],'
+             r'"objects":[{"role":"island","actions":["translate_x"],"protected":false}]}')
+    budget, ledger = _budget("no-secret")
+    with pytest.raises(ValueError, match="sensitive Wide request") as exc:
+        ask(session, shown, budget)
+    assert not service.asked and not ledger.events and not session.recording
+    assert secret not in str(exc.value)
+
+    # The transport also accepts prepared requests directly.
+    monkeypatch.setattr(socket, "socket", _refuse_network)
+    prepared = route.request(shown)
+    proof = Approval("d"*64, "d"*64, "d"*64, prepared.digest)
+    local = LocalService(route, proof, secret=secret)
+    local.session("run-1", "task-1")
+    with pytest.raises(ValueError, match="sensitive Wide request"):
+        local.start(prepared, 1)
+    assert not local.started and local.receipt is None

@@ -150,6 +150,49 @@ is gone, when nothing new can be learned, or when the task is out of budget.
 Never state a fact you did not read.
 """
 
+WIDE_ROUTE = "loopback-chat-gbnf-v1"
+
+# A small, nonrecursive GBNF subset. The actor supplies every fact and chooses
+# both whether to act and the signed distance. R07/R09 still validate the reply.
+_STOP_RULES = r'''
+stop ::= "{\"stop\":" text "}"
+text ::= "\"" [^"\\\x00-\x20] [^"\\\x00-\x1f]* "\""
+'''.strip()
+WIDE_GBNF = _STOP_RULES + r'''
+texts ::= text ("," text)*
+delta ::= "-"? [1-9] [0-9]*
+basis ::= ")\\nverify()\",\"edit\":{\"target\":" target ",\"checkpoint\":" text ",\"parameters\":{"
+end ::= ":" text "},\"expected\":" text ",\"recheck\":[" texts "]},\"references\":[" texts? "],\"submit\":" ("true" | "false") "}"
+'''.rstrip()
+
+
+def _wide_grammar(shown: str) -> str:
+    """Bind only visible identifiers. Keep a role's action and parameter key together."""
+    def literal(payload: str) -> str:
+        return json.dumps(payload, ensure_ascii=False)
+
+    visible = json.loads(shown)
+    targets = visible.get("targets", [])
+    branches: list[str] = []
+    # Quote once for the program/JSON payload, then again as a GBNF literal.
+    for obj in visible.get("objects", []):
+        if obj.get("protected", True):
+            continue
+        role = obj["role"]
+        actions = set(obj["actions"])
+        if "move_edge" in actions:
+            actions.update(("move_left", "move_right"))
+        for side in sorted(actions & {"move_left", "move_right", "translate_x"}):
+            call = f"edit({role!r}, {side!r}, "
+            prefix = '{"program":' + literal(call)[:-1]
+            key = literal(role + ".delta")
+            branches.append(f"{literal(prefix)} delta basis {literal(key)} end")
+    if not targets or not branches:
+        return "root ::= stop\n" + _STOP_RULES
+    choices = " | ".join(literal(literal(t)) for t in targets)
+    return "\n".join(("root ::= stop | " + " | ".join(branches), WIDE_GBNF, "target ::= " + choices))
+
+
 WIDE_PROMPT = """You are the Actor for one Wide development task.
 You have one response and no follow-up call. Return one JSON object only.
 Diagnose the target from the visible geometry of the parent. Compare the relevant edges with the
@@ -157,12 +200,14 @@ rule in DBU and check the listed permissions, bounds, protected objects and affe
 Stored experience is optional. A miss means only that no stored suggestion is currently available.
 Assess the local evidence independently. Pending observations are unknown. Never guess hidden facts.
 
-If this task's evidence supports a permitted edit, you may propose a candidate in this form.
-{"program":"...","edit":{"target":"rule@key","checkpoint":"...",
-"parameters":{"ROLE.delta":"source of the signed integer DBU"},"expected":"...",
-"recheck":["..."]},"references":[],"submit":true}. Use the actual role in place of ROLE.
+If this task's evidence supports a permitted edit, you may propose a candidate.
+In program give the Python source. In edit give the exact target, the measured parent fact
+as checkpoint, the basis for the signed adjustment in parameters, the expected effect and
+the relations to recheck. Keep evidence concise. Cite only visible experience in references.
+Object points are already in top-level DBU. Compare adjacent vertices in either direction
+including the closing edge. Check every placement with the same source.
 For a proposal, choose one target exactly as listed. Use one edit(id, side, delta) and then verify().
-Python literals and bounded integer arithmetic only. Use a permitted role and signed nonzero integer
+Use literal arguments only. Choose a permitted role and a signed nonzero integer
 delta within max_delta. translate_x shifts the whole rectangle in x. move_left and move_right
 change just the named x edge by delta. For move_edge choose move_left or move_right. A shared
 source edge changes in every rotated or mirrored placement. Respect protected objects and bounds.
@@ -289,6 +334,16 @@ class Request:
     frozen: str
     phase: Phase
     messages: tuple[Message, ...]
+    grammar: str | None = None
+
+    def check_wide_secrets(self, secrets: Sequence[str]) -> None:
+        # JSON decoding and derived parameter names can both reveal a credential
+        # that never appeared verbatim in the input. Never rewrite an approved grammar.
+        if self.grammar is not None and secrets:
+            shown = self.messages[-1].content
+            if (redact_reply(shown, secrets) != shown or _hide(shown, secrets) != shown
+                    or _hide(self.grammar, secrets) != self.grammar):
+                raise ValueError("sensitive Wide request")
 
     @property
     def digest(self) -> str:
@@ -298,6 +353,7 @@ class Request:
                 self.frozen,
                 self.phase,
                 [[message.role, message.content] for message in self.messages],
+                *([self.grammar] if self.grammar is not None else []),
             ]
         )
 
@@ -371,6 +427,14 @@ class Frozen:
         object.__setattr__(
             self, "digest", _digest([self.route, dict(self.parameters), self.prompt])
         )
+
+    def request(self, messages: tuple[Message, ...], phase: Phase) -> Request:
+        grammar = None
+        if self.route == WIDE_ROUTE:
+            if self.parameters.get("grammar_rules") != WIDE_GBNF:
+                raise ValueError("unexpected Wide grammar version")
+            grammar = _wide_grammar(messages[-1].content)
+        return Request(frozen=self.digest, phase=phase, messages=messages, grammar=grammar)
 
     def sealed(self) -> dict[str, object]:
         """The configuration as plain data, for a manifest."""
@@ -459,9 +523,9 @@ class Session:
             messages.append(Message(role="user", content=turn.shown))
             messages.append(Message(role="assistant", content=turn.response))
         messages.append(Message(role="user", content=shown))
-        return Request(
-            frozen=self._frozen.digest, phase=phase, messages=tuple(messages)
-        )
+        request = self._frozen.request(tuple(messages), phase)
+        request.check_wide_secrets(self._secrets)
+        return request
 
 
 class Replay:
@@ -544,6 +608,7 @@ class RecordedDecision:
             "usage": dict(self.usage),
             "request": {
                 "digest": self.request.digest,
+                **({"grammar": self.request.grammar} if self.request.grammar is not None else {}),
                 "phase": self.request.phase,
                 "messages": [
                     {"role": message.role, "content": message.content}
