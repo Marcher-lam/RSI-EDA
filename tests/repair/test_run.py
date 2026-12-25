@@ -44,7 +44,7 @@ from rsi_eda.repair.run import (
     replay,
     run_repair,
 )
-from rsi_eda.runtime.budget import Charge, Ledger, Resource
+from rsi_eda.runtime.budget import Charge, Ledger, Resource, reserve
 from rsi_eda.runtime.binding import MarkerFact, Verification
 from rsi_eda.tools.expand import CONDITIONS, Candidate, Condition
 from rsi_eda.tools.inspect import ObjectView
@@ -278,7 +278,10 @@ def _budget(**changes: object) -> RepairBudget:
 
 
 def _view(kind: Literal["empty", "text"] = "empty", entries: int = 0) -> FrozenView:
-    """A frozen view L22 exports: an empty store, or a snapshot it excludes entries of."""
+    """A frozen view L22 exports: an empty store, or a snapshot it excludes entries of.
+
+    The snapshot is built here rather than stored, so L08 does not verify it.
+    """
     rows: list[SnapshotEntry] = []
     for number in range(1, entries + 1):
         name = f"exp-{number:06d}"
@@ -286,7 +289,7 @@ def _view(kind: Literal["empty", "text"] = "empty", entries: int = 0) -> FrozenV
             SnapshotEntry(
                 experience_id=name,
                 revision=1,
-                path=f"experiences/{name}.json",
+                path=identity_path(ObjectIdentity("experience", name, 1)),
                 sha256="e" * 64,
                 value=Revision(
                     format_version=1,
@@ -833,6 +836,39 @@ def test_the_run_refuses_what_it_cannot_stand_on(tmp_path: Path) -> None:
         run_repair(template, again, fresh, budget, tmp_path / "twice")
     assert (len(actor.shown), len(bench.read), again.shown) == (1, 1, [])
     assert (fresh.checked, fresh.delivered) == ([], [])
+
+
+def test_the_cost_counts_only_what_this_run_booked(tmp_path: Path) -> None:
+    # 调用方按 D12 的定案在同一本账上先记了初态检查（一笔 drc）：
+    # 这次运行的 cost 与 spend 不算它。
+    budget = _budget()
+    initial = Charge(
+        resource="drc",
+        run_id="caller",
+        task_id="task-1",
+        revision=1,
+        attempt_id=1,
+        event_id="initial",
+        purpose="initial",
+    )
+    permit = reserve(budget.ledger, initial)
+    permit.start(lambda timeout: None)
+    permit.complete()
+    result = run_repair(
+        _binding("S.1"),
+        Recorded(_move("B", 4, "S.1@B@117")),
+        Bench(),
+        budget,
+        tmp_path / "shared",
+    )
+
+    assert result.outcome == "COMPLETED", result
+    mine = {"api": 1, "program": 1, "preview": 1, "drc": 1}
+    assert (result.cost.charged, result.cost.completed) == (mine, mine)
+    spent = [one for one in record_events(result) if one["kind"] == "spend"]
+    assert "initial" not in {one["event_id"] for one in spent}
+    assert budget.ledger.balance("drc").charged == 2
+    assert replay(tmp_path / "shared").ok is True
 
 
 def test_the_run_is_booked_under_its_binding(tmp_path: Path) -> None:
@@ -1541,6 +1577,9 @@ def test_the_view_and_every_booking_are_the_run_s_own(tmp_path: Path) -> None:
     def other_excluded(said: dict[str, Any]) -> None:
         said["view"]["excluded"].append(["E7", 1, "excluded"])
 
+    def entries_not_a_list(said: dict[str, Any]) -> None:
+        said["view"]["entries"] = 0
+
     def other_run(said: dict[str, Any]) -> None:
         said["binding"]["run_id"] = "someone-else"
 
@@ -1550,7 +1589,7 @@ def test_the_view_and_every_booking_are_the_run_s_own(tmp_path: Path) -> None:
     def other_attempt(said: dict[str, Any]) -> None:
         next(one for one in said["events"] if one["kind"] == "spend")["attempt_id"] = 9
 
-    for change in (other_view, other_digest, other_excluded):
+    for change in (other_view, other_digest, other_excluded, entries_not_a_list):
         assert _finding(result, change).startswith("the experience the run read")
     assert _finding(result, other_run).startswith("the booking task-1:1.act: recorded")
     assert _finding(result, other_task).startswith("the booking task-1:1.act")

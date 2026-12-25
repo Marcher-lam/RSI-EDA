@@ -249,24 +249,25 @@ def _violations_left(policy: Policy | None, report: InitialReport) -> list[str]:
     ]
 
 
-def _counts(ledger: Ledger, spent: Spent) -> dict[Resource, int]:
-    """How often each resource the run booked ended in that state of account."""
-    used = {event.request.resource for event in ledger.events}
-    return {
-        resource: count
-        for resource in sorted(used)
-        if (count := getattr(ledger.balance(resource), spent))
-    }
+def _counts(ledger: Ledger, spent: Spent, since: int = 0) -> dict[Resource, int]:
+    """How often each resource booked from ``since`` on ended in that state of account."""
+    found: dict[Resource, int] = {}
+    for event in ledger.events[since:]:
+        if event.state == spent:
+            resource = event.request.resource
+            found[resource] = found.get(resource, 0) + 1
+    return {resource: found[resource] for resource in sorted(found)}
 
 
-def _cost(ledger: Ledger, decisions: Decisions) -> Cost:
-    """What the run used. An api charge is a replay or a model call, by origin."""
-    calls = ledger.balance("api").charged
+def _cost(ledger: Ledger, decisions: Decisions, since: int = 0) -> Cost:
+    """What the run used, from ``since`` on. An api charge is a replay or a model call."""
+    charged = _counts(ledger, "charged", since)
+    calls = charged.get("api", 0)
     return Cost(
-        charged=_counts(ledger, "charged"),
-        completed=_counts(ledger, "completed"),
-        failed=_counts(ledger, "failed"),
-        not_started=_counts(ledger, "not_started"),
+        charged=charged,
+        completed=_counts(ledger, "completed", since),
+        failed=_counts(ledger, "failed", since),
+        not_started=_counts(ledger, "not_started", since),
         model_calls=calls if decisions == "live" else 0,
         replays=calls if decisions == "recorded" else 0,
     )
@@ -316,7 +317,7 @@ def _sealed_view(view: FrozenView) -> dict[str, object]:
 
 def _recorded_view(told: dict[str, Any]) -> FrozenView:
     """The view a record tells of, rebuilt from its parts to be verified again."""
-    if told["entries"]:
+    if told["entries"] != []:
         raise ValueError("a recorded view shows entries")
     excluded = tuple(
         ExcludedEntry(str(one[0]), int(one[1]), str(one[2])) for one in told["excluded"]
@@ -651,6 +652,10 @@ def run_repair(
     there, once. A caller's error raises before anything is booked: a view
     that is not the verified empty one L22 exported, a binding that is
     malformed, a record already in ``out``.
+    ``budget.ledger`` may already hold the caller's earlier bookings, such
+    as the initial check D12 ``begin_block`` charged; the run's ``cost``
+    and its spend events count only what this run booked from the moment
+    it was called.
     So does a backend that cannot open the layout: nothing has then been
     booked or written. A backend that cannot deliver, or delivers other
     bytes than what stands, makes the run ``INVALID``: nothing older is
@@ -667,6 +672,7 @@ def run_repair(
         attempt_id=binding.attempt_id,
     )
     budget = replace(budget, charge=charge)
+    opened = len(budget.ledger.events)
     opening = backend.opening()
     original = opening.parent.digest
     state = classify_task(
@@ -688,7 +694,7 @@ def run_repair(
     if why is not None:
         _withdrawn(out)
     policy = state.policy
-    cost = _cost(budget.ledger, binding.decisions)
+    cost = _cost(budget.ledger, binding.decisions, opened)
     left = _violations_left(policy, trace.report)
     events: list[dict[str, object]] = []
     for turn in trace.rounds:
@@ -708,7 +714,7 @@ def run_repair(
             "seconds": event.elapsed_seconds,
             "at": event.timestamp.isoformat(),
         }
-        for event in budget.ledger.events
+        for event in budget.ledger.events[opened:]
     )
     for number, event in enumerate(events, 1):
         event["seq"] = number
