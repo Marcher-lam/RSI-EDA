@@ -1,5 +1,6 @@
 """R07: decode what the Actor returned into a request the Runtime can check."""
 
+import ast
 import warnings
 from collections.abc import Mapping
 from dataclasses import fields, replace
@@ -690,3 +691,26 @@ def test_basis_refuses_what_it_cannot_hold(part: str, blank: object) -> None:
     # 依据的五项有名无实，直接构造也不成立。
     with pytest.raises(Refused, match=part):
         _basis_with(part, blank)
+
+
+def test_a_program_the_parser_cannot_afford_to_read_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 解析时内存告急：和读不了的语法一样，回一个拒绝的请求，不往外抛（R08 已这么接）。
+    program = "x = 1\n"
+    real = ast.parse
+
+    def starving(source: str, *args: object, **options: object) -> ast.AST:
+        if source == program:
+            raise MemoryError("no room for the syntax tree")
+        return cast(ast.AST, cast(Any, real)(source, *args, **options))
+
+    monkeypatch.setattr("rsi_eda.actor.request.ast.parse", starving)
+    try:
+        asked = decode({"program": program}, "act")
+    except MemoryError as wrong:
+        pytest.fail(f"decode let the parser's error out: {wrong!r}")
+
+    assert asked.kind == "refused" and asked.program is None, asked
+    said = "the program is not Python the Runtime can read"
+    assert (asked.reason, asked.submit) == (said, False), asked

@@ -59,10 +59,11 @@ _NOTHING = {
     "act": "a response in the act phase stops or runs a program",
     "submit": "a response in the submit phase decides a submit or stops",
 }
-# What reading a hostile program can raise: syntax it cannot use; a lone
-# surrogate, and on 3.10 a null byte too, as ValueError (later ones say
-# SyntaxError); and from 3.11 on, an expression too deep for the parser.
-_UNREADABLE = (SyntaxError, ValueError, RecursionError)
+# What reading a hostile program can raise, as in the interpreter's audit:
+# syntax it cannot use; a lone surrogate, and on 3.10 a null byte too, as
+# ValueError (later ones say SyntaxError); and from 3.11 on, an expression
+# too deep for the parser's stack, which may also say MemoryError.
+_UNREADABLE = (MemoryError, RecursionError, SyntaxError, ValueError)
 
 
 class Refused(ValueError):
