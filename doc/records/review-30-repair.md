@@ -77,3 +77,19 @@
 3. `doc/contracts.md` 登记本组的接口：`Tools`、`Backend`、`run_repair`、档案 schema、R07 的响应协议、隔离闸门。
 4. 测试替身（`_shape` 七份等）要不要收成共用的测试模块。
 5. 各卡记录「交接」节里请 S0 确认的裁定：R07 四处、R08 的白名单、R09、R10、R11 的 1–7、R99 的 1–5。
+
+## 集成补记（第二批合入 main；R99 未合入）
+
+本记录先在 `feature/g03` 上写成，随第二批合入 main 时补记如下。上文涉及 R99 的提交号与用例数只在 `feature/g03` 上成立。
+
+- **合入 main 的是**：R08–R11 与 5 个终审修正提交。R08–R11 经合并提交 `--no-ff` 合入（父提交为 main `367bdae` 与 `feature/g03` 的 `08528ba`），原提交号不变：R08 `711b870`、R09 `18b421a`、R10 `15b2eb8`、R11 `191be01`、`9f66ef6`、`08528ba`。
+- **挑拣来的提交，哈希变了**：R01 `590d071`→`906c0f0`；R04/R06 `733c303`→`22e16ec`；R07 `151ab22`→`7d5152f`；R09 `ae697eb`→`2f4081c`；R11 `5c11efe`→`4d4dd0b`；本记录 `13709a4`→`724c863`、`20a840a`→`7d696a9`。另补一条文档修正 `1ea5b26`（R11 交接写上「读回的对象须与候选草稿逐个相等」）。
+- **没有合入**：R99 的 `1d88c39`、`69cc31b`（`src/rsi_eda/repair/run.py`、`tests/repair/test_run.py`、`doc/records/R99.md`）。R99 的 AC1 点名真实 KLayout 与开发块，现有证据只是受控后端与录制决策；按 `doc/workflow.md`「没有真实记录时，只能报告逻辑用例通过」「已验收要求……该卡要求的真实证据齐备」，它停在「待外部验证」。
+- **集成树上的复验**（main `367bdae` 起到 `1ea5b26`，其后的本补记只改本文件）：受影响测试 `tests/actor tests/repair tests/tools` 279 passed；全量回归 1007 passed，无失败/跳过；严格 mypy 155 files 无诊断。证据在 `~/Developer/RSI-EDA-workspace/evidence/RSI-EDA-g03-s0-int.cHgi0UEa/`（`affected.log`、`suite.log`、`strict.log`、`acceptance.md`）。
+- **阶段出口的整体终审**（两个新上下文，分别看集成与修正质量、Spec 与就绪度）：无阻断，结论都是可以推进 main。should-fix 四条：
+  1. R11 交接没同步「读回须等于候选」——已补（`1ea5b26`）。
+  2. `doc/contracts.md` 没登记本组接口与隔离闸门——不在卡片写入范围，须 S0 来做；在任何人打开 `edits` 之前，把「未实证前不得启用模型编辑」写进契约。
+  3. R99 自建 `ExperienceView`，与 G05 的 L22（`memory/view.py` 的 `FrozenView`）是两回事——R99 合入前应改为消费 `FrozenView`。
+  4. R99 不记初态检查的账——归属须 S0 定。
+- **R99 合入前还欠**：真实后端上的 AC1（独占输出目录里跑一次 `run_repair`，再对同一目录跑 `replay`，保留凭据）；R09–R11 与 R99 的跨解释器核实。
+- **下游因此卡住**：W00、W07、W99、E13 的直接依赖里有 R99；G06 的开门条件是 R99 与 L99 都已验收并合入。
