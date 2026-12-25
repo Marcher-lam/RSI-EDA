@@ -409,6 +409,9 @@ def test_wide_single_response_budget_distinguishes_stop_from_timeout() -> None:
     said = " ".join(late.request.messages[0].content.lower().split())
     assert "one response" in said and "no follow-up call" in said
     assert "name the specific missing evidence or unresolved risk" in said
+    assert '{"stop":' not in said.replace(" ", "")
+    assert "stop field" in said and "why it prevents a proposal" in said
+    assert "a stop never requests an edit" in said
 
 
 def test_the_prompt_states_what_the_model_must_know() -> None:
@@ -1247,6 +1250,36 @@ def _wide_example() -> tuple[str, str]:
         expected="increase gap", recheck=["local gap", "clearance"]), references=[], submit=True)
     raw = json.dumps(proposal, separators=(",", ":"))
     return shown, raw
+
+
+def test_wide_edit_uses_object_role_when_a_net_is_shared(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rsi_eda.actor.model_service import LocalRoute
+
+    monkeypatch.setattr(socket, "socket", _refuse_network)
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    example, raw = _wide_example()
+    view = json.loads(example)
+    for obj in view["objects"]:
+        obj["net"] = "shared_wire"
+    shown = json.dumps(view)
+    frozen = route.frozen
+    session = Session(Scripted(raw), frozen.route, frozen.prompt, parameters=frozen.parameters)
+    result = ask(session, shown, _budget("role")[0])
+    assert result.request == route.request(shown)
+    assert result.decision and result.decision.kind == "edit" and result.response == raw
+    grammar = result.request.grammar
+    assert grammar
+    language = _wide_language(grammar)
+    assert language.fullmatch(raw)
+    assert not language.fullmatch(raw.replace("edit('island',", "edit('shared_wire',"))
+    assert not language.fullmatch(raw.replace("island", "shared_wire"))
+    instructions = " ".join(result.request.messages[0].content.lower().split())
+    assert "use the object's role as the edit id" in instructions
+    assert "net names the electrical connection" in instructions
+    assert "which target edge" in instructions and "edge_index" in instructions
+    replay = Session(Replay(session.recording), frozen.route, frozen.prompt, parameters=frozen.parameters)
+    again = ask(replay, shown, _budget("role-replay")[0])
+    assert (again.request, again.decision, again.usage) == (result.request, result.decision, result.usage)
 
 
 def test_wide_grammar_rejects_mixed_and_malformed_replies() -> None:

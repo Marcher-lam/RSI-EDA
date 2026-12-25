@@ -200,12 +200,16 @@ rule in DBU and check the listed permissions, bounds, protected objects and affe
 Stored experience is optional. A miss means only that no stored suggestion is currently available.
 Assess the local evidence independently. Pending observations are unknown. Never guess hidden facts.
 
-If this task's evidence supports a permitted edit, you may propose a candidate.
-In program give the Python source. In edit give the exact target, the measured parent fact
-as checkpoint, the basis for the signed adjustment in parameters, the expected effect and
-the relations to recheck. Keep evidence concise. Cite only visible experience in references.
-Object points are already in top-level DBU. Compare adjacent vertices in either direction
-including the closing edge. Check every placement with the same source.
+Object points are in top-level DBU. The edge_index groups whole edges by layer/datatype.
+Compare adjacent vertices in either direction, including the closing edge. Check all matching
+roles against the contours and every placement with the same source. Never guess an owner.
+
+If the evidence supports a permitted edit, you may propose a candidate. Use the object's role
+as the edit id. Net names the electrical connection and may be shared by several objects.
+In program give the Python source. In edit give the exact target. In checkpoint identify which
+target edge the edit affects and the measured relation to the rule. In parameters justify the
+signed adjustment for that role. State the expected effect and the relations to recheck,
+including shared placements. Keep evidence concise. Cite only visible experience in references.
 For a proposal, choose one target exactly as listed. Use one edit(id, side, delta) and then verify().
 Use literal arguments only. Choose a permitted role and a signed nonzero integer
 delta within max_delta. translate_x shifts the whole rectangle in x. move_left and move_right
@@ -214,8 +218,9 @@ source edge changes in every rotated or mirrored placement. Respect protected ob
 verify() locks this draft and consumes one preview. No further edits, imports or other calls.
 submit is a top-level request for a simulated judgment only.
 
-If the evidence is insufficient or you cannot justify a permitted edit, return {"stop":"reason"}.
-Name the specific missing evidence or unresolved risk in this task.
+If you cannot justify a permitted edit, return only the stop field. Name the specific missing
+evidence or unresolved risk for this target and explain why it prevents a proposal.
+A stop never requests an edit. Put any proposed action in a program.
 """
 
 
