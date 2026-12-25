@@ -298,7 +298,7 @@ def test_api_timeout() -> None:
 
     # 答回来了，可是整题的时间已经过了：发起过、也失败，账上说得出是整题到期。
     late = Session(Scripted(_FIRST), _ROUTE, parameters=_PARAMETERS)
-    ledger = _timed([0.0, 0.0, 0.0, 0.0, 5.0])
+    ledger = _timed([0.0, 0.0, 0.0, 0.0, 5.0, 5.0])
     expired = ask(late, "fifth", ApiBudget(ledger, _budget("ask-5")[0].charge))
     assert (expired.outcome, expired.decision) == ("EXPIRED", None)
     assert _trail(ledger)[-2:] == [("started", ""), ("failed", "time exhausted")]
@@ -458,7 +458,7 @@ def test_what_did_not_answer_is_not_shown_later() -> None:
     # 没答复的回合不进可见历史；之后拼出的请求里没有它们。
     assert (session.history, session.recording) == ((), ())
     late = Session(Scripted(_FIRST), _ROUTE)
-    ledger = _timed([0.0, 0.0, 0.0, 0.0, 5.0])
+    ledger = _timed([0.0, 0.0, 0.0, 0.0, 5.0, 5.0])
     expired = ask(late, "four", ApiBudget(ledger, _budget("four")[0].charge))
     assert (expired.outcome, expired.response, late.history) == ("EXPIRED", _FIRST, ())
 
@@ -565,7 +565,7 @@ def test_a_booking_names_its_event_and_its_request() -> None:
         event_id="ask-9",
     )
     spent = Session(Scripted(_FIRST), _ROUTE)
-    ledger = _timed([0.0, 0.0, 0.0, 0.0, 3.0])
+    ledger = _timed([0.0, 0.0, 0.0, 0.0, 3.0, 3.0])
     slow = ask(spent, "shown", ApiBudget(ledger, _budget("ask-10")[0].charge))
     assert slow.seconds == 3.0
     assert ask(session, "again", _budget("ask-11", {"api": 0})[0]).outcome == "NOT_BOOKED"
@@ -760,3 +760,211 @@ def test_a_turn_keeps_what_was_shown() -> None:
     ask(session, "w", _budget("2")[0])
     turns = [(turn.shown, turn.response) for turn in session.history]
     assert turns == [("x", "y"), ("w", "z")]
+
+
+def test_local_route_recording(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+
+    from rsi_eda.actor import session as api
+
+    assert "move_right" in api.WIDE_PROMPT and "translate_x" in api.WIDE_PROMPT
+    from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+
+    route = LocalRoute("fixture-v1", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown = json.dumps({"mode": "wide", "task_id": "task-1", "object": "B"})
+    approval = Approval("f" * 64, "f" * 64, "f" * 64, route.request(shown).digest)
+    stub = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPConnection", stub)
+    raw = '{"stop":"done"}'
+    reply = stub.return_value.getresponse.return_value
+    reply.status = 200
+    reply.read.return_value = json.dumps({
+        "model": "fixture-v1", "choices": [{"message": {"content": raw}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 42, "completion_tokens": 8, "total_tokens": 50},
+    }).encode()
+    transport = LocalService(route, approval)
+    session = transport.session("run-1", "task-1")
+    budget = ApiBudget(Ledger("task", {"api": 1}, seconds=10, api_timeout=3), _budget("local")[0].charge)
+    seen = ask(session, shown, budget)
+    assert seen.outcome == "ANSWERED" and seen.response == raw, seen
+    assert seen.request.digest == route.request(shown).digest == approval.request_digest
+    assert seen.usage == {"prompt_tokens": 42, "completion_tokens": 8, "total_tokens": 50}
+    assert session.frozen.parameters["weights_sha256"] == "a" * 64
+    assert stub.call_args.args == ("127.0.0.1", 18082)
+    method, path, body = stub.return_value.request.call_args.args
+    assert method == "POST" and path == "/v1/chat/completions"
+    sent = json.loads(body)
+    assert sent["temperature"] == 0 and sent["max_tokens"] == 512 and sent["seed"] == 19
+    assert [m["content"] for m in sent["messages"]] == [api.WIDE_PROMPT, shown]
+    replay = Session(Replay(session.recording), session.frozen.route, api.WIDE_PROMPT,
+                     parameters=session.frozen.parameters)
+    again = ask(replay, shown, _budget("replay")[0])
+    assert again.response == seen.response and again.usage == seen.usage
+    assert again.decision == seen.decision and stub.call_count == 1
+
+
+def test_local_approval_expiry_and_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+    from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+
+    route = LocalRoute("fixture-v1", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown = json.dumps({"mode": "wide", "task_id": "task-1"})
+    proof = Approval("f" * 64, "f" * 64, "f" * 64, route.request(shown).digest)
+    stub = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPConnection", stub)
+    secret = "forbidden-fixture-secret"
+    for fault in ("timeout", "connection", "late", "wrong-model", "negative", "capped",
+                  "other-task", "s0", "user", "no-time", "wire", "unapproved"):
+        stub.reset_mock(return_value=True, side_effect=True)
+        allowed = proof
+        if fault in ("s0", "user"):
+            allowed = replace(proof, **{fault: "a" * 64})
+        if fault == "unapproved":
+            allowed = replace(proof, request_digest="0" * 64)
+        task = "other" if fault == "other-task" else "task-1"
+        service = LocalService(route, allowed, secret=secret)
+        session = service.session("run-1", task)
+        charge = replace(_budget("local")[0].charge, task_id=task)
+        ticks = [0.0]
+        ledger = Ledger("task", {"api": 1}, seconds=0 if fault == "no-time" else 5,
+                        api_timeout=2, clock=lambda: ticks[0])
+        conn = stub.return_value
+        if fault == "connection":
+            conn.connect.side_effect = OSError(secret)
+        if fault == "wire":
+            conn.request.side_effect = OSError(secret)
+        if fault == "timeout":
+            conn.getresponse.side_effect = TimeoutError(secret)
+        answer = conn.getresponse.return_value
+        answer.status = 200
+        tokens = -1 if fault == "negative" else 513 if fault == "capped" else 8
+
+        def payload(size: int) -> bytes:
+            if fault == "late":
+                ticks[0] += 6
+            return json.dumps({"model": "wrong" if fault == "wrong-model" else route.model,
+                "choices": [{"message": {"content": json.dumps({"stop": secret})}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 42, "completion_tokens": tokens, "total_tokens": 42 + tokens},
+            }).encode()
+        answer.read.side_effect = payload
+        seen = ask(session, shown, ApiBudget(ledger, charge))
+        assert secret not in (str(seen.sealed()) + str(ledger.events) + repr(service))
+        if fault in ("other-task", "s0", "user", "unapproved", "no-time", "connection"):
+            assert not conn.request.called and not ledger.balance("api").started
+            assert seen.state == ("denied" if fault == "no-time" else "not_started")
+        else:
+            assert ledger.balance("api").started == 1 and conn.request.call_count == 1
+            assert seen.outcome == {"timeout": "TIMED_OUT", "late": "EXPIRED"}.get(fault, "FAILED")
+            assert conn.close.called
+            if fault in ("wrong-model", "capped", "late"):
+                assert service.received and "[REDACTED]" in service.received
+                assert seen.usage["total_tokens"] == 42 + tokens
+            if fault == "late":
+                assert seen.usage["total_tokens"] == 50 and seen.response and "[REDACTED]" in seen.response
+        assert not session.recording
+
+
+def test_local_single_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+    from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+
+    route = LocalRoute("fixture-v1", "a" * 64, "b" * 64, 18082, 512, 19)
+    request = route.request(json.dumps({"mode": "wide", "task_id": "task-1"}))
+    service = LocalService(route, Approval("c" * 64, "c" * 64, "c" * 64, request.digest))
+    service.session("run-1", "task-1")
+    stub = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPConnection", stub)
+    stub.return_value.request.side_effect = TimeoutError()
+    wait = service.start(request, 1)
+    with pytest.raises(TimeoutError):
+        wait()
+    with pytest.raises(ValueError, match="consumed"):
+        wait()
+    with pytest.raises(ValueError, match="consumed"):
+        service.start(request, 1)
+    assert stub.return_value.request.call_count == 1
+
+
+def test_local_start_is_send_and_late_cost_survives(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+    from rsi_eda.actor import model_service as local
+
+    route = local.LocalRoute("fixture-v1", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown = json.dumps({"mode": "wide", "task_id": "task-1"})
+    req = route.request(shown)
+    approval = local.Approval("c" * 64, "c" * 64, "c" * 64, req.digest)
+    stub = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPConnection", stub)
+    ticks = [0.0]
+    monkeypatch.setattr(local, "time", type("Ticks", (), {"monotonic": lambda: ticks[0]}))
+    first = local.LocalService(route, approval)
+    first.session("run-1", "task-1")
+    conn = stub.return_value
+    wait = first.start(req, 1)
+    assert conn.request.call_count == 1 and first.started
+    conn.getresponse.side_effect = TimeoutError()
+    with pytest.raises(TimeoutError):
+        wait()
+    conn.reset_mock(side_effect=True)
+    conn.connect.side_effect = lambda: ticks.__setitem__(0, 2.0)
+    expired = local.LocalService(route, approval)
+    expired.session("run-1", "task-1")
+    with pytest.raises(ConnectionError):
+        expired.start(req, 1)
+    assert not expired.started and not conn.request.called
+
+
+def test_verified_usage_retained_without_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+    from rsi_eda.actor import model_service as local
+
+    route = local.LocalRoute("fixture-v1", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown = json.dumps({"mode": "wide", "task_id": "task-1"})
+    approval = local.Approval("c" * 64, "c" * 64, "c" * 64, route.request(shown).digest)
+    stub = MagicMock()
+    ticks = [0.0]
+    monkeypatch.setattr(local, "time", type("Ticks", (), {"monotonic": lambda: ticks[0]}))
+    monkeypatch.setattr(http.client, "HTTPConnection", stub)
+    usage = {"prompt_tokens": 42, "completion_tokens": 8, "total_tokens": 50}
+    for fault in ("late", "length"):
+        def payload(n: int) -> bytes:
+            if fault == "late":
+                ticks[0] += 3
+            return json.dumps({"model": route.model, "usage": usage, "choices": [
+                {"message": {"content": '{"stop":"hold"}'},
+                 "finish_reason": "stop" if fault == "late" else "length"}]}).encode()
+        response = stub.return_value.getresponse.return_value
+        response.status = 200
+        response.read.side_effect = payload
+        session = local.LocalService(route, approval).session("run-1", "task-1")
+        budget = ApiBudget(Ledger("task", {"api": 1}, seconds=10, api_timeout=2), _budget("a")[0].charge)
+        decision = ask(session, shown, budget)
+        assert decision.outcome == ("TIMED_OUT" if fault == "late" else "FAILED")
+        assert decision.sealed()["usage"] == usage and not session.recording
+        assert not decision.decision and not decision.response
+
+
+def test_escaped_secret_stays_redacted() -> None:
+    secret = "secret-0123"
+    raw = r'{"stop":"secr\u0065t-0123"}'
+    session = Session(Scripted(raw), "fixture", secrets=[secret])
+    seen = ask(session, "visible", _budget("escape")[0])
+    assert secret not in str(seen.sealed())
+    assert session.recording[0].response == '{"stop": "[REDACTED]"}'
+    assert seen.decision and seen.decision.reason == "[REDACTED]"
+
+
+def test_answer_after_api_deadline_is_not_task_expiry() -> None:
+    ticks = iter((0.0, 0.0, 0.0, 0.0, 3.0))
+    ledger = Ledger("task", {"api": 1}, seconds=5.0, api_timeout=2.0,
+                    clock=lambda: next(ticks, 3.0))
+    session = Session(Scripted(_FIRST), _ROUTE)
+    result = ask(session, "visible", ApiBudget(ledger, _budget("a")[0].charge))
+    assert result.outcome == "TIMED_OUT" and result.response == _FIRST
+    assert result.usage == {"tokens": len(_FIRST)} and result.decision is None
+    assert not session.recording and not session.history

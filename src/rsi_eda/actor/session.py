@@ -150,6 +150,21 @@ is gone, when nothing new can be learned, or when the task is out of budget.
 Never state a fact you did not read.
 """
 
+WIDE_PROMPT = """You are the Actor for one Wide development task. Return one JSON object only.
+Use the visible parent, target, rule, objects, guidance and listed permissions. Never guess hidden facts.
+Return {"stop":"reason"} or {"program":"...","edit":{"target":"rule@key","checkpoint":"...",
+"parameters":{"ROLE.delta":"source of the signed integer DBU"},"expected":"...",
+"recheck":["..."]},"references":[],"submit":true}. Use the actual role in place of ROLE.
+Choose one target exactly as listed. Use precisely one edit(id, side, delta) and then verify().
+Python literals and bounded integer arithmetic only. Use a permitted role and signed nonzero integer
+delta within max_delta. translate_x shifts the whole rectangle in x. move_left and move_right
+change just the named x edge by delta. For move_edge choose move_left or move_right. A shared
+source edge changes in every rotated or mirrored placement. Respect protected objects and bounds.
+verify() locks this draft and consumes one preview. No further edits, imports or other calls.
+submit is a top-level request for a simulated judgment only. Stop if there is insufficient evidence.
+"""
+
+
 # Words that, as the last word of a key, mean its value is a credential or
 # may hold one: ``api_key``, ``accessToken``, ``Authorization``. A key read
 # any other way would hide costs and settings, as ``tokens`` and
@@ -215,6 +230,20 @@ def _hidden(value: object, secrets: Sequence[str]) -> object:
     if isinstance(value, (list, tuple)):
         return [_hidden(item, secrets) for item in value]
     return value
+
+
+def redact_reply(text: str, secrets: Sequence[str]) -> str:
+    """A JSON escape can hide part of a credential until after decoding."""
+    if not secrets:
+        return text
+    try:
+        decoded = json.loads(text)
+        safe = _hidden(decoded, secrets)
+        if safe != decoded:
+            return json.dumps(safe, ensure_ascii=False)
+    except (ValueError, RecursionError):
+        pass
+    return _hide(text, secrets)
 
 
 def _usage(usage: Mapping[str, int]) -> Mapping[str, int]:
@@ -284,6 +313,20 @@ class Answer:
         ):
             raise ValueError("a cost is named by text and counted in whole numbers")
         object.__setattr__(self, "usage", _usage(self.usage))
+
+
+class RejectedAnswer(ValueError):
+    """A failed answer for which the provider did report measured usage."""
+
+    def __init__(self, message: str, usage: Mapping[str, int]) -> None:
+        super().__init__(message)
+        self.usage = _usage(usage)
+
+
+class LateAnswer(TimeoutError):
+    def __init__(self, usage: Mapping[str, int]) -> None:
+        super().__init__("local request deadline")
+        self.usage = _usage(usage)
 
 
 class Service(Protocol):
@@ -367,6 +410,7 @@ class Session:
         *,
         parameters: Mapping[str, object] | None = None,
         secrets: Sequence[str] = (),
+        task: tuple[str, str] | None = None,
     ) -> None:
         self.service = service
         kept = {_text(secret, "a secret") for secret in secrets}
@@ -381,7 +425,7 @@ class Session:
         self.parameters: Mapping[str, object] = self._frozen.parameters
         self._turns: list[Turn] = []
         self._takes: list[Take] = []
-        self._task: tuple[str, str] | None = None
+        self._task = task
 
     @property
     def frozen(self) -> Frozen:
@@ -574,6 +618,7 @@ def ask(
             f"not for task {'/'.join(task)}"
         )
     session._task = task
+    failed_usage: Mapping[str, int] = {}
 
     def done(
         outcome: Outcome,
@@ -590,7 +635,7 @@ def ask(
             request=request,
             response=None if answer is None else answer.raw,
             decision=decision,
-            usage={} if answer is None else answer.usage,
+            usage=failed_usage if answer is None else answer.usage,
             seconds=seconds,
             event_id=charge.event_id,
         )
@@ -608,6 +653,8 @@ def ask(
     try:
         found = waiting()
     except TimeoutError as wrong:
+        if isinstance(wrong, LateAnswer):
+            failed_usage = wrong.usage
         if budget.ledger.remaining_seconds <= 0:
             # The task's time was the shorter limit: the ledger says so.
             permit.fail("time exhausted")
@@ -618,6 +665,8 @@ def ask(
         permit.fail("request timeout")
         return done("TIMED_OUT", f"the request timed out: {_said(wrong)}")
     except (Exception, SystemExit) as wrong:
+        if isinstance(wrong, RejectedAnswer):
+            failed_usage = wrong.usage
         said = _hide(_said(wrong), secrets)
         permit.fail(said)
         return done("FAILED", f"the request failed: {said}")
@@ -629,7 +678,7 @@ def ask(
         permit.fail(_UNANSWERED)
         return done("FAILED", _UNANSWERED)
     try:
-        answer = Answer(raw=_hide(found.raw, secrets), usage=found.usage)
+        answer = Answer(raw=redact_reply(found.raw, secrets), usage=found.usage)
         decision = _decided(answer.raw, phase)
     except Exception as wrong:
         said = _hide(_said(wrong), secrets)
@@ -638,6 +687,8 @@ def ask(
     try:
         permit.complete()
     except BudgetExhausted as exc:
+        if budget.ledger.remaining_seconds > 0:
+            return done("TIMED_OUT", f"the request ran out of time: {exc}", answer)
         return done(
             "EXPIRED",
             f"the task ran out of time before the answer came: {exc}",
