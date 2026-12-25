@@ -106,7 +106,9 @@ class Round:
     """One turn of the loop: what was asked, what ran, and what came of it.
 
     ``lineage`` is the edit history a locked candidate was sent with: the
-    drafts that lead from the parent to it.
+    drafts that lead from the parent to it. ``read`` is what the backend
+    read back once the candidate was accepted: the parent from then on, with
+    its report.
     """
 
     number: int
@@ -119,6 +121,7 @@ class Round:
     verdict: Verdict | None = None
     submit: RecordedDecision | None = None
     accepted: bool = False
+    read: Opening | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -597,7 +600,7 @@ def diagnose(
         work.accept(read.parent, read.report)
         accepted += 1
         noted = 0
-        rounds[-1] = replace(rounds[-1], accepted=True)
+        rounds[-1] = replace(rounds[-1], accepted=True, read=read)
         if _done(policy, targets, work.report):
             return end("COMPLETED", "every target is gone from the accepted report", ())
 

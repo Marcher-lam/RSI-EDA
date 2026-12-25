@@ -733,6 +733,7 @@ def test_targets_are_located_again_after_an_acceptance() -> None:
     )
     assert (trace.outcome, trace.accepted, len(trace.rounds)) == ("PARTIAL", 1, 2), trace
     assert [turn.accepted for turn in trace.rounds] == [True, False]
+    assert [turn.read is not None for turn in trace.rounds] == [True, False]
     assert '"targets": ["S.1@B@117"]' in trace.rounds[1].shown
     check = json.loads(trace.rounds[1].shown)["last"]["check"]
     assert (check["removed"], check["added"], check["retained"]) == (1, 0, 0)
@@ -1380,6 +1381,10 @@ def test_the_edit_history_travels_with_the_candidate() -> None:
     assert trace.attempts[0].objects["B"].bounds == Rect(121, 0, 211, 18)
     assert trace.attempts[1].objects["B"].bounds == Rect(123, 0, 213, 18)
     assert trace.parent.objects["B"].bounds == Rect(123, 0, 213, 18)
+    # 接受之后，后端读回的那一份（新父图与它的报告）留在这一轮里。
+    read = sent.read
+    assert read is not None and read.parent.digest != _PARENT, trace
+    assert (read.parent.objects, read.report) == (trace.parent.objects, trace.report)
 
 
 def test_a_check_that_answers_nothing_says_so() -> None:
