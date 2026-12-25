@@ -94,7 +94,9 @@ class Assignment:
 
     def __post_init__(self) -> None:
         if self.experience != "empty":
-            raise ValueError("experience views other than the empty store are not supported")
+            raise ValueError(
+                "experience views other than the empty store are not supported"
+            )
         if self.strategy == "target_strict" and not self.targets:
             raise ValueError("target_strict requires declared targets")
 

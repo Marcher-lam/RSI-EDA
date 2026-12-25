@@ -193,7 +193,8 @@ def test_ambiguous_site() -> None:
     _assert_unclear(still)
 
     # 补证足以区分时才定位到一处。
-    narrowed = classify_task(original, report, declared(TaskTarget("t1", "R", window=_LEFT)))
+    target = TaskTarget("t1", "R", window=_LEFT)
+    narrowed = classify_task(original, report, declared(target))
     assert narrowed.status == "READY"
     assert narrowed.targets == (LocatedTarget("t1", "R", (Location("R", "R@10"),), 1),)
 
@@ -245,7 +246,11 @@ def test_ambiguous_site() -> None:
         ),
         (
             _Report(
-                "v-init-1", "b" * 64, "UNVERIFIED", "scope insufficient", (_marker("R", 10),)
+                "v-init-1",
+                "b" * 64,
+                "UNVERIFIED",
+                "scope insufficient",
+                (_marker("R", 10),),
             ),
             "unverified report: scope insufficient",
         ),
