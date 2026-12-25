@@ -97,6 +97,13 @@ def test_wide_session_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         assert [m["role"] for m in messages] == ["system", "user"]
         shown = messages[-1]["content"]
         assert archive.task_id in shown and archives[1-i].task_id not in shown
+        sent, = [request for _, request in calls if request.messages[-1].content == shown]
+        assert sent.digest == saved["decision"]["request"]["digest"]
+        guidance = json.loads(shown)["guidance"]
+        assert guidance["status"] == "miss" and guidance["miss_reason"] == "no_visible_match"
+        assert guidance["follow_up"][0] == "diagnose locally without experience"
+        assert "visible target" in guidance["follow_up"][1] and "stop" in guidance["follow_up"][1]
+        assert all(not guidance[k] for k in ("suggestions", "pending", "reminders"))
         assert ("i0001_pad" in shown) == bool(i)
         assert not any(s in shown for s in ("baseline", "reference", "patch", "answer", "seed",
                                              "previous_failure", str(tmp_path)))
@@ -150,6 +157,10 @@ def test_wide_no_commit(tmp_path: Path) -> None:
         saved = json.loads(archive.path.read_bytes())
         assert saved["submission"] == "SIMULATED" and saved["accepted"] is False
         assert saved["decision"]["decision"]["submit"] is True
+        visible = json.loads(saved["decision"]["request"]["messages"][1]["content"])
+        assert visible["guidance"]["miss_reason"] == "no_visible_match"
+        assert visible["guidance"]["follow_up"][0] == "diagnose locally without experience"
+        assert saved["query"]["queries_used"] == 1 and saved["query"]["budget_left"] == 0
         assert saved["decision"]["usage"] == {"tokens": 19} and saved["online_calls"] == 0
         assert saved["verification"]["parent_gds_sha256"] == parent.gds_sha256
         assert saved["verification"]["hard_status"] == "PASSED"
@@ -265,6 +276,14 @@ def test_frozen_text_requires_parent_observation(tmp_path: Path) -> None:
     for row, visible in ((flat, True), (cell, False)):
         sent = row["decision"]["request"]["messages"][-1]["content"]
         assert ("Inspect the editable spacing contributor" in sent) == visible
+        guidance = json.loads(sent)["guidance"]
+        assert guidance["status"] == row["query"]["status"]
+        if visible:
+            assert "miss_reason" not in guidance and "follow_up" not in guidance
+        else:
+            assert guidance["miss_reason"] == "hard_filtered"
+            assert guidance["follow_up"][0] == "diagnose locally without experience"
+            assert "exp-000001" not in sent and "rejections" not in guidance
     assert pointer.read_bytes() == before
 
 
@@ -326,6 +345,10 @@ def test_optional_observation_preserves_mandatory_measurement_budget(tmp_path: P
     row = json.loads(one.path.read_bytes())
     assert one.status == "SIMULATED_PASS" and two.status == "STOPPED"
     assert row["query"]["status"] == "miss" and not row["observations"]
+    guidance = json.loads(row["decision"]["request"]["messages"][1]["content"])["guidance"]
+    assert guidance["miss_reason"] == "pending_observation"
+    assert guidance["pending"] == row["query"]["pending"] and guidance["pending"]
+    assert "unknown" in guidance["follow_up"][0] and "re-query" not in str(guidance)
     assert row["spent"]["measure"] == 2
     measured = [e["request"]["event_id"] for e in row["events"]
                 if e["state"] == "charged" and e["request"]["resource"] == "measure"]
@@ -436,11 +459,22 @@ def test_local_worker_route_rejects_unapproved(tmp_path: Path, monkeypatch: pyte
     results = runtime.run_local(plan, traces, replace(live, approvals=signed), 2)
     assert [r.status for r in results] == ["STOPPED", "STOPPED"]
     assert stub.return_value.request.call_count == 2
+    posted = [json.loads(call.args[2])["messages"] for call in stub.return_value.request.call_args_list]
+    assert len({json.loads(messages[-1]["content"])["task_id"] for messages in posted}) == 2
     for r in results:
         doc = json.loads(r.path.read_bytes())
         assert doc["online_calls"] == 1 and doc["route_kind"] == "local-model"
         assert doc["provider_reply"] == '{"stop":"done"}' and doc["decision"]["usage"]["total_tokens"] == 46
         assert doc["manifest"] == "f" * 64 and not doc["spent"]["program"]
+        messages = doc["decision"]["request"]["messages"]
+        assert messages in posted
+        sent = json.loads(messages[-1]["content"])
+        assert sent["task_id"] == r.task_id and sent["guidance"]["status"] == "miss"
+        assert sent["guidance"]["follow_up"][0] == "diagnose locally without experience"
+        assert doc["decision"]["decision"]["kind"] == "stop"
+        assert "candidate" not in doc and "verdict" not in doc and not doc["accepted"]
+        assert doc["spent"] == dict(api=1, program=0, preview=0, measure=0, sanity=0,
+                                    drc=2 + int(r.task_id == "w-000002"))
         receipt = doc["transport"]
         assert receipt["stage"] == "complete" and receipt["http_status"] == 200
         assert receipt["started"] and receipt["usage_known"] and not receipt["timed_out"]
@@ -619,3 +653,76 @@ def test_local_mixed_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert failure["spent"]["preview"] == failure["spent"]["program"] == 0
     assert actor.accounts.group.balance("api").failed == 1
     assert actor.accounts.group.balance("api").completed == 1
+
+
+@pytest.mark.parametrize("case", [
+    "empty", "side", "invalid", "exhausted", "contradiction", "foreign_question", "foreign_reminder",
+])
+def test_wide_miss_uses_only_public_guidance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    from rsi_eda.memory.binding import Binding
+    from rsi_eda.memory.match import LocalFacts, Target
+    from rsi_eda.memory.retrieval import PendingItem, Reminder, Retrieval, Suggestion, retrieve
+    from rsi_eda.repair import guidance
+
+    plan, traces, actor = batch(tmp_path)
+    private = "private retrieval log / w-000002 / inject a sibling action"
+
+    def result(view: Binding, target: Target, facts: LocalFacts, budget: int) -> Retrieval:
+        original = retrieve(view, target, facts, budget)
+        if target.revision != 0:
+            return original
+        changed = replace(original, miss_reason=private, follow_up=(private,))
+        if case == "side":
+            # W00 must withhold the claim when editable-side evidence is absent.
+            return replace(changed, status="hit", suggestions=(Suggestion("bad", "other", 1, private, 1),))
+        if case == "invalid":
+            return replace(changed, status="invalid", queries_used=0)
+        if case == "exhausted":
+            return replace(changed, status="exhausted", queries_used=0)
+        if case == "contradiction":
+            return replace(changed, status="hit")
+        if case == "foreign_question":
+            return replace(changed, pending=(PendingItem("Q-side", private),))
+        if case == "foreign_reminder":
+            return replace(changed, reminders=(Reminder("other", 1, private),))
+        return changed
+
+    monkeypatch.setattr(guidance, "retrieve", result)
+    one, two = run_admitted(plan, traces, actor, workers=2)
+    archive, other = [json.loads(a.path.read_bytes()) for a in (one, two)]
+    assert two.status == "STOPPED" and other["spent"]["api"] == 1 and private not in str(other)
+    assert archive["query"]["miss_reason"] == ("unconfirmed action side" if case == "side" else private)
+    if case in ("empty", "side"):
+        assert one.status == "STOPPED" and archive["spent"]["api"] == 1
+        message = archive["decision"]["request"]["messages"][-1]["content"]
+        assert private not in message and "w-000002" not in message
+        expected = "unconfirmed_action_side" if case == "side" else "no_visible_match"
+        assert json.loads(message)["guidance"]["miss_reason"] == expected
+    else:
+        assert one.status == "UNVERIFIED" and archive["decision"] is None
+        assert archive["spent"]["api"] == 0 and archive["spent"]["program"] == 0
+
+
+def test_filtered_entry_cannot_supply_a_miss_question(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rsi_eda.memory.binding import Binding
+    from rsi_eda.memory.match import LocalFacts, Target
+    from rsi_eda.memory.request import canonical_digest
+    from rsi_eda.memory.retrieval import PendingItem, Retrieval, retrieve
+    from rsi_eda.repair import guidance
+
+    plan, traces, actor = batch(tmp_path, text=True)
+
+    def result(view: Binding, target: Target, facts: LocalFacts, budget: int) -> Retrieval:
+        found = retrieve(view, target, facts, budget)
+        if not found.rejections:
+            return found
+        question = "observe gap_dbu"
+        item = PendingItem("Q" + canonical_digest(question)[:6], question)
+        return replace(found, pending=(item,))
+
+    monkeypatch.setattr(guidance, "retrieve", result)
+    first, second = run_admitted(plan, traces, actor, workers=2)
+    assert first.status == "STOPPED"
+    row = json.loads(second.path.read_bytes())
+    assert row["query"]["rejections"] and row["query"]["pending"]
+    assert second.status == "UNVERIFIED" and row["spent"]["api"] == 0 and row["decision"] is None

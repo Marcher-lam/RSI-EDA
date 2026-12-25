@@ -20,7 +20,8 @@ from rsi_eda.gates.g2 import judge
 from rsi_eda.memory.binding import Binding, BindingRequest, bind
 from rsi_eda.memory.objects import ObjectStore
 from rsi_eda.memory.match import Contributor, LocalFacts, Target
-from rsi_eda.memory.retrieval import SUPPORTED_STRATEGIES, Retrieval
+from rsi_eda.memory.request import canonical_digest
+from rsi_eda.memory.retrieval import SUPPORTED_STRATEGIES, PendingItem, Reminder, Retrieval
 from rsi_eda.repair.diagnose import Opening
 from rsi_eda.repair.guidance import Focus, FocusResult, Observation, query_focus
 from rsi_eda.tools.expand import Candidate
@@ -234,7 +235,54 @@ def _query(initial: Initial, locked: Binding) -> FocusResult:
     return query_focus(locked, opening, targets, focus, 1, calls)
 
 
-def _visible(initial: Initial, found: Retrieval) -> str:
+def _check_miss_text(found: Retrieval, locked: Binding) -> None:
+    """Only questions about registered facts and reminders from this view may cross."""
+    if not found.pending and not found.reminders:
+        return
+    rejected = {(r.experience_id, r.revision) for r in found.rejections}
+    eligible = [entry for entry in locked.entries if (entry.experience_id, entry.revision) not in rejected]
+    if found.pending:
+        questions = {f"observe {condition.fact}" for entry in eligible
+                     for condition in entry.match.required_observations}
+        allowed = {PendingItem("Q" + canonical_digest(q)[:6], q) for q in questions}
+        allowed.add(PendingItem("Q-side", "observe proposed_edit_side_is_editable"))
+        if not allowed.issuperset(found.pending):
+            raise ValueError("unbound pending observation")
+    if found.reminders:
+        reminders = {Reminder(entry.experience_id, entry.revision, entry.guidance.claim)
+                     for entry in eligible if entry.status == "pending"}
+        if not reminders.issuperset(found.reminders):
+            raise ValueError("unbound diagnostic reminder")
+
+
+def _guidance(found: Retrieval, locked: Binding) -> dict[str, object]:
+    if found.status not in ("hit", "miss") or (found.status == "hit") != bool(found.suggestions):
+        raise ValueError("invalid Wide retrieval result")
+    visible: dict[str, object] = {
+        "status": found.status,
+        "suggestions": [asdict(x) for x in found.suggestions],
+        "pending": [asdict(q) for q in found.pending],
+        "reminders": [asdict(r) for r in found.reminders],
+    }
+    if found.status == "miss":
+        _check_miss_text(found, locked)
+        # The retrieval log can include private rejection details and advice to re-query.
+        # Wide has already spent its single query. Derive the hint from structured facts.
+        reason = "hard_filtered" if found.rejections else "no_visible_match"
+        hint = "diagnose locally without experience"
+        if found.pending:
+            side = any(item.short_id == "Q-side" for item in found.pending)
+            reason = "unconfirmed_action_side" if side else "pending_observation"
+            hint = "Treat pending observations as unknown. Use only evidence visible on this parent."
+        visible.update(miss_reason=reason, follow_up=[
+            hint,
+            "Compare the visible target edges with the rule in DBU. Check permissions, bounds, "
+            "protected objects and all affected placements. If evidence is insufficient, stop.",
+        ])
+    return visible
+
+
+def _visible(initial: Initial, found: Retrieval, locked: Binding) -> str:
     parent, env = initial.parent, initial.env
     return json.dumps({
         "mode": "wide", "task_id": env.charge.task_id, "parent": parent.report.gds_sha256,
@@ -242,9 +290,7 @@ def _visible(initial: Initial, found: Retrieval) -> str:
         "rule": asdict(env.rule), "dbu_pm": parent.scene.dbu_pm,
         "objects": [asdict(f) for f in parent.scene.features],
         "max_delta": env.max_delta, "bounds": asdict(env.bounds),
-        "guidance": {"suggestions": [asdict(x) for x in found.suggestions],
-                     "pending": [asdict(q) for q in found.pending],
-                     "reminders": [asdict(r) for r in found.reminders]},
+        "guidance": _guidance(found, locked),
     }, sort_keys=True)
 
 
@@ -480,7 +526,7 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
             data["session"] = session.frozen.sealed()
             charge = replace(env.charge, resource="api", purpose="wide-act",
                              event_id=env.charge.event_id + "/wide-act")
-            decision = ask(session, _visible(ready, found), ApiBudget(env.ledger, charge))
+            decision = ask(session, _visible(ready, found, locked), ApiBudget(env.ledger, charge))
             data["decision"] = decision.sealed()
             if local:
                 data.update(online_calls=int(local.started), provider_reply=local.received,
