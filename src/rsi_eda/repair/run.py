@@ -125,7 +125,11 @@ class Backend(Protocol):
     digest, or the status is ``INVALID``; the original image is delivered as
     ``ORIGINAL``. ``opening`` is asked for more than once in a run—the task
     is classified on it, then the loop opens it again—and must answer the
-    same each time.
+    same each time. ``opening`` only reads the initial state the caller
+    already established: D12's ``begin_block`` books the initial check on
+    the caller's ledger as one ``drc`` charge before a repair starts, so
+    ``opening`` runs no DRC of its own and books nothing; a run's ``cost``
+    counts only the bookings this run makes.
     """
 
     def opening(self) -> Opening: ...
