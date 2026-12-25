@@ -1096,7 +1096,8 @@ def test_a_draft_too_large_to_name_is_reported_not_raised() -> None:
     reply = dispatch(context, Call(tool="inspect"))
 
     assert (reply.outcome, reply.value) == ("failed", None), reply
-    too_big = "ValueError: Exceeds the limit (4300 digits)"
+    # 3.11 起的话是「Exceeds the limit (4300 digits)」，3.10 的是「(4300) for integer …」。
+    too_big = "ValueError: Exceeds the limit (4300"
     assert reply.reason.startswith(too_big), reply.reason
     booked = dispatch(context, Call(tool="preview"))
     assert (booked.outcome, booked.reason) == ("failed", reply.reason), booked
@@ -1111,7 +1112,7 @@ def test_a_draft_too_large_to_name_is_reported_not_raised() -> None:
         ToolChannel(context),
     )
     assert (result.outcome, result.reason.startswith(
-        "inspect failed: ValueError: Exceeds the limit (4300 digits)"
+        "inspect failed: ValueError: Exceeds the limit (4300"
     )) == ("FAILED", True), result
 
 
