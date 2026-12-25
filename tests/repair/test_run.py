@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import Any, Literal, TextIO, cast
 
 import pytest
 
@@ -23,6 +23,11 @@ from rsi_eda.actor.session import (
     ask,
 )
 from rsi_eda.core.geometry import Rect
+from rsi_eda.memory.evidence import EvidenceReview
+from rsi_eda.memory.objects import ObjectIdentity, identity_path
+from rsi_eda.memory.revision import Guidance, Match, Revision
+from rsi_eda.memory.snapshot import Snapshot, SnapshotEntry
+from rsi_eda.memory.view import FrozenView, ViewPolicy, export_view
 from rsi_eda.repair.diagnose import Opening, RepairBudget
 from rsi_eda.repair.initial import (
     Assignment,
@@ -31,10 +36,8 @@ from rsi_eda.repair.initial import (
     TaskTarget,
 )
 from rsi_eda.repair.run import (
-    EMPTY_VIEW,
     Delivery,
     Delivered,
-    ExperienceView,
     RepairBinding,
     RepairReplay,
     RepairResult,
@@ -274,6 +277,54 @@ def _budget(**changes: object) -> RepairBudget:
     return RepairBudget(**cast(Any, options))
 
 
+def _view(kind: Literal["empty", "text"] = "empty", entries: int = 0) -> FrozenView:
+    """A frozen view L22 exports: an empty store, or a snapshot it excludes entries of."""
+    rows: list[SnapshotEntry] = []
+    for number in range(1, entries + 1):
+        name = f"exp-{number:06d}"
+        rows.append(
+            SnapshotEntry(
+                experience_id=name,
+                revision=1,
+                path=f"experiences/{name}.json",
+                sha256="e" * 64,
+                value=Revision(
+                    format_version=1,
+                    experience_id=name,
+                    revision=1,
+                    previous_revision=None,
+                    status="recommended",
+                    match=Match(
+                        rule_bundle="asap7-config-a",
+                        physical_relation="spacing",
+                        topology="same_net_overlapping_metal",
+                        required_observations=(),
+                    ),
+                    guidance=Guidance(
+                        claim="claim", procedure=("step",), recheck=("recheck",)
+                    ),
+                    skill_refs=(),
+                    evidence_refs=(),
+                    change_reason="first entry",
+                ),
+            )
+        )
+    snapshot = Snapshot(
+        format_version=1,
+        snapshot_id="snap-view",
+        parent_snapshot_id=None,
+        entries=tuple(rows),
+        skills=(),
+        path=identity_path(ObjectIdentity("snapshot", "snap-view")),
+        sha256="a" * 64,
+    )
+    return export_view(
+        snapshot,
+        ViewPolicy(kind=kind),
+        EvidenceReview(facts=(), problems=(), publishable=True),
+    )
+
+
 def _binding(
     *rules: str, strategy: str = "target_strict", **changes: object
 ) -> RepairBinding:
@@ -288,6 +339,7 @@ def _binding(
             experience="empty", strategy=cast(Any, strategy), targets=targets
         ),
         decisions="recorded",
+        view=_view(),
     )
     options.update(changes)
     return RepairBinding(**cast(Any, options))
@@ -360,7 +412,7 @@ def test_real_no_memory(tmp_path: Path) -> None:
         "recorded",
         False,
     )
-    assert record["view"]["entries"] == []
+    assert (record["view"]["kind"], record["view"]["entries"]) == ("empty", [])
 
     # 部分改善：整块模式下修好一处、另一处还在，交付的仍是接受过的那一稿。
     bench = Bench(tight=True)
@@ -747,7 +799,7 @@ def test_a_delivery_under_the_wrong_word_is_not_an_acceptance(tmp_path: Path) ->
 
 def test_the_run_refuses_what_it_cannot_stand_on(tmp_path: Path) -> None:
     template = _binding("S.1")
-    full = ExperienceView(view_id="text", digest="f" * 64, entries=("E7",))
+    empty = _view()
     for changes in (
         {"run_id": " "},
         {"task_id": ""},
@@ -755,15 +807,15 @@ def test_the_run_refuses_what_it_cannot_stand_on(tmp_path: Path) -> None:
         {"attempt_id": -1},
         {"decisions": "maybe"},
         {"backflow": True},
-        {"view": full},
+        {"view": _view("text", entries=1)},
+        {"view": _view("text")},
+        {"view": replace(empty, view_id="f" * 64)},
+        {"view": replace(empty, visible_sha256="f" * 64)},
     ):
         with pytest.raises(ValueError):
             replace(template, **cast(Any, changes))
-    with pytest.raises(ValueError):
-        ExperienceView(view_id="", digest="d" * 64)
-    with pytest.raises(ValueError):
-        ExperienceView(view_id="v", digest=" ")
-    assert (EMPTY_VIEW.view_id, EMPTY_VIEW.entries, len(EMPTY_VIEW.digest)) == (
+    assert (empty.view_id, empty.kind, empty.entries, len(empty.view_id)) == (
+        empty.view_id,
         "empty",
         (),
         64,
@@ -815,6 +867,35 @@ def test_the_run_is_booked_under_its_binding(tmp_path: Path) -> None:
     assert identity == ("run-7", "task-7", 2, 5), held
 
 
+def test_the_view_is_the_empty_one_l22_exported(tmp_path: Path) -> None:
+    # 视图是 L22 导出的空库视图：快照里的条目全部排除留审计，身份与内容摘要重核通过才收。
+    view = _view("empty", entries=1)
+    assert [(one.experience_id, one.revision) for one in view.excluded] == [
+        ("exp-000001", 1)
+    ]
+    result = run_repair(
+        _binding("S.1", view=view),
+        Recorded(_move("B", 4, "S.1@B@117")),
+        Bench(),
+        _budget(),
+        tmp_path / "exported",
+    )
+
+    assert result.outcome == "COMPLETED", result
+    held = _record_of(result)["view"]
+    assert (held["view_id"], held["kind"], held["source_snapshot_id"]) == (
+        view.view_id,
+        "empty",
+        "snap-view",
+    )
+    assert held["excluded"] == [
+        ["exp-000001", 1, "empty view policy excludes all experiences"]
+    ]
+    assert held["permitted_revisions"] == [] and held["entries"] == []
+    assert held["visible_sha256"] == view.visible_sha256
+    assert replay(tmp_path / "exported").ok is True
+
+
 def test_what_the_record_holds(tmp_path: Path) -> None:
     asked = _move("B", 4, "S.1@B@117", apply=False)
     actor = Recorded(asked, json.dumps({"submit": True}))
@@ -837,10 +918,18 @@ def test_what_the_record_holds(tmp_path: Path) -> None:
         "markers": [["S.1", "B@117", 1, [90, 0, 118, 18], 71, 3]],
         "left": ["S.1@B@117"],
     }
+    view = _view()
     assert record["view"] == {
-        "view_id": "empty",
-        "digest": EMPTY_VIEW.digest,
+        "view_id": view.view_id,
+        "kind": "empty",
+        "source_snapshot_id": "snap-view",
+        "source_snapshot_sha256": "a" * 64,
+        "policy_version": "1",
+        "permitted_revisions": [],
         "entries": [],
+        "visible_sha256": view.visible_sha256,
+        "skill_whitelist": [],
+        "excluded": [],
     }
     events = record["events"]
     kinds = [one["kind"] for one in events]
@@ -1447,7 +1536,10 @@ def test_the_view_and_every_booking_are_the_run_s_own(tmp_path: Path) -> None:
         said["view"]["view_id"] = "someone-else-s-full-store"
 
     def other_digest(said: dict[str, Any]) -> None:
-        said["view"]["digest"] = "f" * 64
+        said["view"]["visible_sha256"] = "f" * 64
+
+    def other_excluded(said: dict[str, Any]) -> None:
+        said["view"]["excluded"].append(["E7", 1, "excluded"])
 
     def other_run(said: dict[str, Any]) -> None:
         said["binding"]["run_id"] = "someone-else"
@@ -1458,7 +1550,7 @@ def test_the_view_and_every_booking_are_the_run_s_own(tmp_path: Path) -> None:
     def other_attempt(said: dict[str, Any]) -> None:
         next(one for one in said["events"] if one["kind"] == "spend")["attempt_id"] = 9
 
-    for change in (other_view, other_digest):
+    for change in (other_view, other_digest, other_excluded):
         assert _finding(result, change).startswith("the experience the run read")
     assert _finding(result, other_run).startswith("the booking task-1:1.act: recorded")
     assert _finding(result, other_task).startswith("the booking task-1:1.act")

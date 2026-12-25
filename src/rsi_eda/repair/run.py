@@ -21,7 +21,6 @@ place the record fails to agree with itself.
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast
@@ -31,6 +30,7 @@ from rsi_eda.actor.request import EditBasis
 from rsi_eda.core.geometry import Rect
 from rsi_eda.gates.g2 import Policy, Verdict, judge
 from rsi_eda.gates.locations import Location
+from rsi_eda.memory.view import ExcludedEntry, FrozenView, ViewError, verify_frozen_view
 from rsi_eda.repair.diagnose import (
     Actor,
     Opening,
@@ -66,37 +66,15 @@ _SPENT = ("charged", "completed", "failed", "not_started")
 
 
 @dataclass(frozen=True, kw_only=True)
-class ExperienceView:
-    """A locked read-only view of the experience store.
-
-    Only the empty view is connected: the loop runs from no experience, and
-    a view with entries is refused until text advice can be read.
-    """
-
-    view_id: str
-    digest: str
-    entries: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        for name in ("view_id", "digest"):
-            value = getattr(self, name)
-            if type(value) is not str or not value.strip():
-                raise ValueError(f"the view's {name} is a nonblank string")
-
-
-EMPTY_VIEW = ExperienceView(
-    view_id="empty", digest=sha256(b"rsi-eda-experience-empty-v1").hexdigest()
-)
-
-
-@dataclass(frozen=True, kw_only=True)
 class RepairBinding:
     """What one repair run is bound to.
 
     The task's identity, which every booking is made under; what the task
     fixes (R01's ``assignment``, from the empty store); where the Actor's
-    decisions come from; the locked view of experience. ``backflow`` can
-    only be off: there is nowhere yet to hand a development trajectory to.
+    decisions come from; the locked view of experience L22 exported. Only
+    its empty kind is read: the view must verify and exclude everything,
+    and text advice is refused until it can be read. ``backflow`` can only
+    be off: there is nowhere yet to hand a development trajectory to.
     """
 
     run_id: str
@@ -105,7 +83,7 @@ class RepairBinding:
     attempt_id: int
     assignment: Assignment
     decisions: Decisions
-    view: ExperienceView = EMPTY_VIEW
+    view: FrozenView
     backflow: bool = False
 
     def __post_init__(self) -> None:
@@ -123,10 +101,9 @@ class RepairBinding:
             raise ValueError(
                 "development backflow is off: there is nowhere to hand a trajectory to"
             )
-        if self.view.entries:
-            raise ValueError(
-                "text experience is not connected: the view must be the empty one"
-            )
+        problem = _view_problem(self.view)
+        if problem:
+            raise ValueError(problem)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -298,9 +275,69 @@ def _sealed_cost(cost: Cost) -> dict[str, object]:
     return said
 
 
-def _sealed_view(view: ExperienceView) -> dict[str, object]:
-    """The view a run read, as plain data."""
-    return {"view_id": view.view_id, "digest": view.digest, "entries": list(view.entries)}
+def _view_problem(view: FrozenView) -> str:
+    """Why a repair cannot read this view, or "" when it is the empty one L22 exported."""
+    try:
+        verify_frozen_view(view)
+    except ViewError as wrong:
+        return f"the view does not verify: {wrong}"
+    if view.kind != "empty" or (
+        view.entries or view.permitted_revisions or view.skill_whitelist
+    ):
+        return "text experience is not connected: the view must be the empty one"
+    return ""
+
+
+def _sealed_view(view: FrozenView) -> dict[str, object]:
+    """The view a run read, as plain data: the parts of L22's frozen view.
+
+    Only the empty view is read, whose visible entries are none; the audit
+    of what it excluded goes in the record, the view identity covering it.
+    """
+    return {
+        "view_id": view.view_id,
+        "kind": view.kind,
+        "source_snapshot_id": view.source_snapshot_id,
+        "source_snapshot_sha256": view.source_snapshot_sha256,
+        "policy_version": view.policy_version,
+        "permitted_revisions": [[one[0], one[1]] for one in view.permitted_revisions],
+        "entries": [],
+        "visible_sha256": view.visible_sha256,
+        "skill_whitelist": list(view.skill_whitelist),
+        "excluded": [
+            [one.experience_id, one.revision, one.reason] for one in view.excluded
+        ],
+    }
+
+
+def _recorded_view(told: dict[str, Any]) -> FrozenView:
+    """The view a record tells of, rebuilt from its parts to be verified again."""
+    if told["entries"]:
+        raise ValueError("a recorded view shows entries")
+    excluded = tuple(
+        ExcludedEntry(str(one[0]), int(one[1]), str(one[2])) for one in told["excluded"]
+    )
+    permitted = tuple((str(one[0]), int(one[1])) for one in told["permitted_revisions"])
+    return FrozenView(
+        view_id=told["view_id"],
+        kind=told["kind"],
+        source_snapshot_id=told["source_snapshot_id"],
+        source_snapshot_sha256=told["source_snapshot_sha256"],
+        policy_version=told["policy_version"],
+        permitted_revisions=permitted,
+        entries=(),
+        visible_sha256=told["visible_sha256"],
+        skill_whitelist=tuple(str(one) for one in told["skill_whitelist"]),
+        excluded=excluded,
+    )
+
+
+def _view_in(told: dict[str, Any]) -> str:
+    """Why the recorded view cannot be read by a repair, or "" when it can."""
+    try:
+        return _view_problem(_recorded_view(told))
+    except (KeyError, TypeError, ValueError, IndexError) as wrong:
+        return f"{type(wrong).__name__}: {wrong}"
 
 
 def _call(exchange: Exchange) -> dict[str, object]:
@@ -608,7 +645,8 @@ def run_repair(
     and is opened only on a controlled backend. ``out`` is the run's own
     workspace: the backend delivers into it and the record is written
     there, once. A caller's error raises before anything is booked: a view
-    with entries, a binding that is malformed, a record already in ``out``.
+    that is not the verified empty one L22 exported, a binding that is
+    malformed, a record already in ``out``.
     So does a backend that cannot open the layout: nothing has then been
     booked or written. A backend that cannot deliver, or delivers other
     bytes than what stands, makes the run ``INVALID``: nothing older is
@@ -804,7 +842,7 @@ def _replayed(record: dict[str, Any]) -> RepairReplay:
     delivery, cost = record["delivery"], record["cost"]
     outcome = result["outcome"]
     same("backflow", record["backflow"], False)
-    same("the experience the run read", record["view"], _sealed_view(EMPTY_VIEW))
+    same("the experience the run read", _view_in(record["view"]), "")
     same("where the decisions came from", record["decisions"] in ("recorded", "live"), True)
 
     # The task, classified again on the report the run started from.
