@@ -44,6 +44,7 @@ SettlementStatus = Literal[
     "CONFLICT",
     "STALE",
     "BUSY",
+    "DEFERRED",
     "DENIED",
     "NEEDS_RECOVERY",
 ]
