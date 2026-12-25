@@ -441,6 +441,10 @@ def test_local_worker_route_rejects_unapproved(tmp_path: Path, monkeypatch: pyte
         assert doc["online_calls"] == 1 and doc["route_kind"] == "local-model"
         assert doc["provider_reply"] == '{"stop":"done"}' and doc["decision"]["usage"]["total_tokens"] == 46
         assert doc["manifest"] == "f" * 64 and not doc["spent"]["program"]
+        receipt = doc["transport"]
+        assert receipt["stage"] == "complete" and receipt["http_status"] == 200
+        assert receipt["started"] and receipt["usage_known"] and not receipt["timed_out"]
+        assert 0 <= receipt["elapsed_seconds"] <= doc["decision"]["seconds"]
 
 
 @pytest.fixture
@@ -558,3 +562,60 @@ def test_isolated_invalid_arguments_still_seal(tmp_path: Path) -> None:
     assert doc["program"]["exchanges"][0]["arguments"][2] == [
         "dict", [[1, 2], ["a", 3], [["tuple", [1]], 4]],
     ]
+
+
+@pytest.mark.usefixtures("isolated_worker")
+def test_local_mixed_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two in-memory HTTP doubles. Only the first produces an isolated candidate."""
+    import http.client
+    from unittest.mock import MagicMock
+    from rsi_eda.actor.model_service import Approval
+    from rsi_eda.wide import workers as runtime
+
+    pilot, prep, recording = worker_pair(tmp_path / "inputs")
+    frozen = runtime.run_isolated_records(pilot, prep, recording, 2)
+    signed = tuple((r.task_id, Approval("e" * 64, "e" * 64, "e" * 64,
+                    json.loads(r.path.read_bytes())["decision"]["request"]["digest"])) for r in frozen)
+    plan, traces, actor = worker_pair(tmp_path / "mixed")
+    token = "fixture-no-leak"
+    live = runtime.LocalActor(actor.request, actor.store, actor.accounts, actor.route, signed, token)
+    _, answer = recorded_edit(traces[0], "right", "translate_x", 5)
+    barrier = Barrier(2, timeout=3)
+
+    def connection(host: str, port: int, *, timeout: float) -> MagicMock:
+        conn = MagicMock()
+
+        def respond() -> MagicMock:
+            barrier.wait()
+            body = json.loads(conn.request.call_args.args[2])
+            visible = json.loads(body["messages"][-1]["content"])
+            response = MagicMock()
+            if visible["task_id"] == "w-000001":
+                response.status = 200
+                response.read.return_value = json.dumps({"model": actor.route.model, "choices": [
+                    {"message": {"content": answer.raw}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 80, "total_tokens": 180}}).encode()
+            else:
+                response.status = 503
+                response.read.return_value = json.dumps({"error": token}).encode()
+            return response
+
+        conn.getresponse.side_effect = respond
+        return conn
+
+    monkeypatch.setattr(http.client, "HTTPConnection", connection)
+    results = runtime.run_local(plan, traces, live, 2)
+    assert [r.status for r in results] == ["SIMULATED_PASS", "UNVERIFIED"]
+    success, failure = [json.loads(r.path.read_bytes()) for r in results]
+    assert success["transport"]["stage"] == "complete" and success["provider_usage"]["total_tokens"] == 180
+    assert success["isolation"]["reaped"] and not success["accepted"]
+    assert failure["transport"]["stage"] == "http" and failure["transport"]["http_status"] == 503
+    assert not failure["transport"]["usage_known"] and failure["provider_reply"] is None
+    assert not failure["provider_usage"] and not failure["accepted"] and "candidate" not in failure
+    assert token not in str((success, failure, actor.accounts.group.events))
+    for row in success, failure:
+        assert row["spent"]["api"] == row["online_calls"] == 1 and row["spent"]["drc"] == 3
+    assert success["spent"]["preview"] == success["spent"]["program"] == 1
+    assert failure["spent"]["preview"] == failure["spent"]["program"] == 0
+    assert actor.accounts.group.balance("api").failed == 1
+    assert actor.accounts.group.balance("api").completed == 1

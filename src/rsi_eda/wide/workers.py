@@ -484,7 +484,8 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
             data["decision"] = decision.sealed()
             if local:
                 data.update(online_calls=int(local.started), provider_reply=local.received,
-                            provider_usage=local.usage)
+                            provider_usage=local.usage,
+                            transport=asdict(local.receipt) if local.receipt else None)
             request = decision.decision
             visible = {key for item in found.suggestions for key in (item.short_id, item.experience_id)}
             visible.update(item.experience_id for item in found.reminders)
