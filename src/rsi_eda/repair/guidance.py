@@ -1,7 +1,7 @@
 """W00: read-only, parent-scoped text retrieval for R99."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
@@ -94,7 +94,7 @@ def _permitted(opening: Opening, name: str) -> bool:
 
 
 def _observed(
-    opening: Opening, focus: Focus, calls: list[dict[str, Any]]
+    opening: Opening, focus: Focus, calls: Sequence[dict[str, Any]]
 ) -> dict[str, int | bool]:
     observations: dict[str, int | bool] = {}
     for call in calls:
@@ -121,6 +121,50 @@ def _observed(
     return observations
 
 
+@dataclass(frozen=True)
+class FocusResult:
+    result: Retrieval
+    observations: dict[str, int | bool]
+
+
+def query_focus(
+    locked: Binding, opening: Opening, targets: tuple[str, ...], focus: Focus, budget: int,
+    calls: Sequence[dict[str, Any]] = (),
+) -> FocusResult:
+    """Use only Runtime-issued observations for this accepted parent and focus."""
+    if locked.status != "LOADED" or locked.retrieval_strategy not in SUPPORTED_STRATEGIES:
+        raise ValueError("INVALID guidance binding or strategy")
+    if type(budget) is not int or budget < 0:
+        raise ValueError("invalid query budget")
+    target, facts = focus.target, focus.facts
+    if (opening.report.status != "VERIFIED" or not opening.report.report_sha256
+            or not any(m.rule == target.rule_id and m.key == focus.marker_key
+                       for m in opening.report.markers or ())
+            or (facts.parent_digest, facts.report_digest, facts.revision, facts.rule_id)
+            != (target.parent_digest, target.report_digest, target.revision, target.rule_id)
+            or target.parent_digest != opening.parent.digest
+            or target.report_digest != opening.report.report_sha256
+            or target.rule_id not in opening.rules.entries
+            or facts.rule_bundle != opening.rules.version
+            or f"{target.rule_id}@{focus.marker_key}" not in targets
+            or target.interval[0] >= target.interval[1]):
+        raise ValueError("guidance target is not on the current formal report")
+    observations = _observed(opening, focus, calls)
+    allowed = all(_permitted(opening, item.action_object) for item in focus.observations)
+    combined = replace(
+        facts, values={**facts.values, **observations},
+        placements_modifiable=facts.placements_modifiable and allowed,
+    )
+    result = retrieve(locked, target, combined, budget)
+    if result.suggestions and observations.get("proposed_edit_side_is_editable") is not True:
+        pending = PendingItem("Q-side", "observe proposed_edit_side_is_editable")
+        result = replace(
+            result, status="miss", suggestions=(), pending=(pending, *result.pending[:1]),
+            miss_reason="unconfirmed action side", follow_up=(pending.question,),
+        )
+    return FocusResult(result, observations)
+
+
 class _Guide:
     def __init__(
         self, plan: GuidanceBinding, locked: Binding, tools: _Tracking, actor: Actor,
@@ -129,6 +173,7 @@ class _Guide:
         self.left = plan.query_limit
         self.turns: list[dict[str, Any]] = []
         self.active: Focus | None = None
+        self.calls: list[dict[str, Any]] = []
         self.observations: dict[str, int | bool] = {}
         self.visible: set[str] = set()
 
@@ -137,36 +182,19 @@ class _Guide:
         targets = tuple(data["task"]["targets"])
         focus = self.plan.locate(opening, targets)
         if focus != self.active:
+            self.calls.clear()
             self.observations.clear()
             self.visible.clear()
             self.active = focus
         if (focus is None or data["now"]["revision"] is not None
                 or self.locked.status == "DEGRADED"):
             return None
-        target, facts = focus.target, focus.facts
-        if (target.parent_digest != opening.parent.digest
-                or target.report_digest != opening.report.report_sha256
-                or target.rule_id not in opening.rules.entries
-                or facts.rule_bundle != opening.rules.version
-                or f"{target.rule_id}@{focus.marker_key}" not in targets
-                or target.interval[0] >= target.interval[1]):
-            raise ValueError("guidance target is not on the current formal report")
         calls = data.get("last", {}).get("program", {}).get("calls", [])
-        self.observations.update(_observed(opening, focus, calls))
-        allowed = all(_permitted(opening, item.action_object) for item in focus.observations)
-        combined = replace(
-            facts, values={**facts.values, **self.observations},
-            placements_modifiable=facts.placements_modifiable and allowed,
-        )
-        result = retrieve(self.locked, target, combined, self.left)
-        self.left = result.budget_left
-        if result.suggestions and self.observations.get("proposed_edit_side_is_editable") is not True:
-            pending = PendingItem("Q-side", "observe proposed_edit_side_is_editable")
-            return replace(
-                result, status="miss", suggestions=(), pending=(pending, *result.pending[:1]),
-                miss_reason="unconfirmed action side", follow_up=(pending.question,),
-            )
-        return result
+        self.calls.extend(c for c in calls if c["tool"] == "measure" and c["reply"]["outcome"] == "done")
+        found = query_focus(self.locked, opening, targets, focus, self.left, self.calls)
+        self.observations = found.observations
+        self.left = found.result.budget_left
+        return found.result
 
     def __call__(
         self, visible_input: str, budget: ApiBudget, *, phase: Phase = "act",

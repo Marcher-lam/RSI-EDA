@@ -189,3 +189,59 @@ def test_editable_but_unobserved_side_cannot_unlock_a_claim(tmp_path: Path) -> N
         )
         assert "第一条经验" not in actor.shown[1]
         assert json.loads(actor.shown[1])["guidance"]["pending"]
+
+
+def test_focus(tmp_path: Path) -> None:
+    from rsi_eda.memory.binding import bind
+    from rsi_eda.repair.guidance import query_focus
+
+    binding = plan(tmp_path)
+    locked = bind(binding.request, binding.store, None)
+    bench = TwoRules()
+    initial = bench.opening()
+    targets = ("S.1@B@117",)
+    focus = locate(initial, targets)
+    before = query_focus(locked, initial, targets, focus, 2)
+    assert before.result.pending and before.result.budget_left == 1
+    assert not before.observations
+    calls = [{"tool": "measure", "arguments": ["spacing", [0, 18], [["A", "C"], ["B"]]],
+              "keywords": {}, "reply": {"outcome": "done", "value": {
+                  "parent_digest": initial.parent.digest, "revision": None, "status": "MEASURED",
+                  "uncovered": [], "value": 27, "contributors": [{"object_id": "B"}],
+              }}}]
+    hit = query_focus(locked, initial, targets, focus, 1, calls)
+    assert hit.result.suggestions[0].claim == "第一条经验"
+    assert hit.observations["gap_dbu"] == 27 and hit.result.budget_left == 0
+    assert query_focus(locked, initial, targets, focus, 0, calls).result.status == "exhausted"
+    assert not bench.checked and not bench.delivered and not bench.read
+
+
+def test_invalid_focus(tmp_path: Path) -> None:
+    import pytest
+    from rsi_eda.memory.binding import bind
+    from rsi_eda.repair.guidance import query_focus
+
+    binding = plan(tmp_path)
+    request = binding.request
+    assert request.snapshot_ref
+    initial = TwoRules().opening()
+    targets = ("S.1@B@117",)
+    focus = locate(initial, targets)
+    locked = bind(request, binding.store, None)
+    for wrong in (
+        replace(locked, retrieval_strategy="unregistered"),
+        replace(locked, status="DEGRADED"),
+        bind(replace(request, expected_commit="d" * 64), binding.store, None),
+        bind(replace(request, snapshot_ref=replace(request.snapshot_ref, sha256="a" * 64)),
+             binding.store, None),
+    ):
+        with pytest.raises(ValueError, match="INVALID"):
+            query_focus(wrong, initial, targets, focus, 1)
+    for stale in (
+        replace(focus, target=replace(focus.target, parent_digest="a" * 64)),
+        replace(focus, target=replace(focus.target, report_digest="a" * 64)),
+        replace(focus, facts=replace(focus.facts, rule_bundle="unknown")),
+        replace(focus, marker_key="unreported"),
+    ):
+        with pytest.raises(ValueError, match="target"):
+            query_focus(locked, initial, (*targets, "S.1@unreported"), stale, 1)
