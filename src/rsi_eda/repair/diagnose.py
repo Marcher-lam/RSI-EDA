@@ -106,9 +106,10 @@ class Round:
     """One turn of the loop: what was asked, what ran, and what came of it.
 
     ``lineage`` is the edit history a locked candidate was sent with: the
-    drafts that lead from the parent to it. ``read`` is what the backend
-    read back once the candidate was accepted: the parent from then on, with
-    its report.
+    drafts that lead from the parent to it. ``verification`` is what the
+    formal check answered for it, kept as it came whether or not it became
+    the ``verdict``. ``read`` is what the backend read back once the
+    candidate was accepted: the parent from then on, with its report.
     """
 
     number: int
@@ -118,6 +119,7 @@ class Round:
     candidate: Candidate | None = None
     lineage: tuple[Draft, ...] = ()
     expansion: Observation | None = None
+    verification: Verification | None = None
     verdict: Verdict | None = None
     submit: RecordedDecision | None = None
     accepted: bool = False
@@ -525,6 +527,7 @@ def diagnose(
             work.reopen()
             came = why or "it answered nothing that is a verification"
             return unverified(f"the formal check came to nothing: {came}")
+        rounds[-1] = replace(rounds[-1], verification=verification)
         checked.add(identity)
         checks += 1
         if verification.status == "VERIFIED" and (

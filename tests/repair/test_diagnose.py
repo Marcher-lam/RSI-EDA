@@ -1290,6 +1290,13 @@ def test_a_verification_must_name_the_candidate_it_checked() -> None:
         assert (trace.accepted, backend.read) == (0, []), trace
         assert trace.parent.objects == _layout()
         assert trace.rounds[0].verdict is None
+        # 答复本身留在这一轮里：没成为裁决，也原样交给下游归档。
+        answer = trace.rounds[0].verification
+        assert answer is not None, (given, trace)
+        assert (answer.parent_digest, answer.revision) == (
+            given.get("parent_digest", _PARENT),
+            given.get("revision", "1"),
+        ), (given, answer)
 
 
 def test_a_verdict_that_decides_nothing_ends_the_loop() -> None:
@@ -1385,6 +1392,11 @@ def test_the_edit_history_travels_with_the_candidate() -> None:
     read = sent.read
     assert read is not None and read.parent.digest != _PARENT, trace
     assert (read.parent.objects, read.report) == (trace.parent.objects, trace.report)
+    # 正式检查的答复也留在这一轮里：下游按原样归档，离线回放才重算得了裁决。
+    said = sent.verification
+    assert said is not None, trace
+    assert (said.parent_digest, said.revision) == (_PARENT, "2"), said
+    assert [(fact.rule, fact.key) for fact in said.candidate_facts or ()] == []
 
 
 def test_a_check_that_answers_nothing_says_so() -> None:
