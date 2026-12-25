@@ -7,7 +7,8 @@ import socket
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from typing import Literal
 
 from rsi_eda.actor.session import (
     WIDE_PROMPT, Answer, Frozen, LateAnswer, Message, RejectedAnswer, Request, Session, redact_reply,
@@ -52,6 +53,28 @@ class Approval:
     request_digest: str
 
 
+Stage = Literal["prepare", "connect", "send", "receive", "http", "protocol", "usage", "complete"]
+
+
+@dataclass(frozen=True)
+class TransportReceipt:
+    """Client observation only. Missing usage never implies a zero-token reply."""
+    stage: Stage
+    http_status: int | None
+    started: bool
+    timed_out: bool
+    elapsed_seconds: float
+    usage_known: bool
+    cleanup_failed: bool
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("ambiguous local reply")
+    return data
+
+
 class LocalService:
     """One operator-approved request. The driver verifies assets and consumes the run slot."""
 
@@ -65,6 +88,7 @@ class LocalService:
         self.started = False
         self.usage: dict[str, int] = {}
         self.received: str | None = None
+        self.receipt: TransportReceipt | None = None
 
     def session(self, run: str, task: str) -> Session:
         with self._guard:
@@ -95,7 +119,25 @@ class LocalService:
             "model": route.model, "messages": [asdict(m) for m in request.messages],
             "temperature": 0, "seed": route.seed, "max_tokens": route.max_tokens, "stream": False,
         }).encode()
+
+        cleanup_failed = False
+
+        def close(release: Callable[[], None]) -> None:
+            # Cleanup must never rewrite a launch, deadline, response or charge.
+            nonlocal cleanup_failed
+            try:
+                release()
+            except Exception:
+                cleanup_failed = True
+                if self.receipt:
+                    self.receipt = replace(self.receipt, cleanup_failed=True)
+
+        def record(stage: Stage, status: int | None = None, *, expired: bool = False) -> None:
+            self.receipt = TransportReceipt(stage, status, self.started, expired,
+                                            time.monotonic() - started_at, bool(self.usage), cleanup_failed)
+
         if len(body) > 262144:
+            record("prepare")
             raise ValueError("request too large")
         headers = {"Content-Type": "application/json"}
         if self._secret:
@@ -103,15 +145,19 @@ class LocalService:
         deadline = started_at + timeout
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            record("prepare", expired=True)
             raise TimeoutError("preparation deadline")
-        conn = http.client.HTTPConnection("127.0.0.1", route.port, timeout=remaining)
+        conn = None
         try:
+            conn = http.client.HTTPConnection("127.0.0.1", route.port, timeout=remaining)
             conn.connect()
             if not conn.sock or time.monotonic() >= deadline:
                 raise TimeoutError("connection deadline")
-        except Exception:
-            conn.close()
-            raise ConnectionError("local launch failed") from None
+        except Exception as exc:
+            if conn:
+                close(conn.close)
+            record("connect", expired=isinstance(exc, TimeoutError) or time.monotonic() >= deadline)
+            raise ConnectionError("local connect failure") from None
         stream = conn.sock
 
         def expire() -> None:
@@ -125,7 +171,8 @@ class LocalService:
         timer.start()
         if time.monotonic() >= deadline:
             timer.cancel()
-            conn.close()
+            close(conn.close)
+            record("connect", expired=True)
             raise ConnectionError("expired before launch")
         self.started = True
         send_error: Exception | None = None
@@ -135,7 +182,7 @@ class LocalService:
             # A write may have reached the server. Never issue it a second time.
             send_error = exc
             timer.cancel()
-            conn.close()
+            close(conn.close)
         consumed = False
 
         def wait() -> Answer:
@@ -144,6 +191,8 @@ class LocalService:
                 if consumed:
                     raise ValueError("response handle consumed")
                 consumed = True
+            stage: Stage = "send" if send_error else "receive"
+            status: int | None = None
             try:
                 if time.monotonic() >= deadline:
                     raise TimeoutError
@@ -151,39 +200,55 @@ class LocalService:
                     raise send_error
                 response = conn.getresponse()
                 try:
-                    if response.status != 200:
+                    status = response.status
+                    if status != 200:
+                        stage = "http"
                         raise ValueError("local service rejected request")
+                    expected = response.length
                     raw = response.read(262145)
+                    # Bounded HTTPResponse.read may silently return a short prefix at EOF.
+                    if isinstance(expected, int) and len(raw) < min(expected, 262145):
+                        raise ConnectionError("incomplete local response")
+                    stage = "protocol"
                     if len(raw) > 262144:
                         raise ValueError("oversized response")
                     result = self._parse(raw)
+                    if result is None:
+                        stage = "usage"
+                        raise ValueError("missing or inconsistent usage")
                     if time.monotonic() >= deadline:
                         raise TimeoutError
+                    record("complete", status)
                     return result
                 finally:
-                    response.close()
+                    close(response.close)
             except Exception as exc:
-                if isinstance(exc, TimeoutError) or time.monotonic() >= deadline:
+                now = time.monotonic()
+                expired = isinstance(exc, TimeoutError) or now >= deadline
+                record(stage, status, expired=expired)
+                if expired:
                     raise LateAnswer(self.usage) from None
-                raise RejectedAnswer("invalid local reply or transport failure", self.usage) from None
+                raise RejectedAnswer(f"local {stage} failure (HTTP {status})", self.usage) from None
             finally:
                 timer.cancel()
-                conn.close()
+                if send_error is None:
+                    close(conn.close)
         return wait
 
-    def _parse(self, raw: bytes) -> Answer:
-        data = json.loads(raw)
-        usage = {k: data["usage"][k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
-        if (any(type(v) is not int or v < 0 for v in usage.values())
-                or usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]):
-            raise ValueError("bad usage")
-        self.usage = usage
-        content = data["choices"][0]["message"]["content"]
+    def _parse(self, raw: bytes) -> Answer | None:
+        data = json.loads(raw, object_pairs_hook=_unique_fields)
+        counts = data.get("usage")
+        fields = ("prompt_tokens", "completion_tokens", "total_tokens")
+        if isinstance(counts, dict) and all(type(counts.get(k)) is int and counts[k] >= 0 for k in fields):
+            if counts["total_tokens"] == counts["prompt_tokens"] + counts["completion_tokens"]:
+                self.usage = {k: counts[k] for k in fields}
+        choices = data["choices"]
+        content = choices[0]["message"]["content"]
         if type(content) is not str:
             raise ValueError("missing message")
         self.received = redact_reply(content, (self._secret,) if self._secret else ())
-        if (data["model"] != self.route.model or len(data["choices"]) != 1
-                or data["choices"][0]["finish_reason"] != "stop"
-                or usage["completion_tokens"] > self.route.max_tokens):
-            raise ValueError("model, budget or answer mismatch")
-        return Answer(raw=self.received, usage=usage)
+        if data["model"] != self.route.model or len(choices) != 1 or choices[0]["finish_reason"] != "stop":
+            raise ValueError("model or answer mismatch")
+        if not self.usage or self.usage["completion_tokens"] > self.route.max_tokens:
+            return None
+        return Answer(raw=self.received, usage=self.usage)

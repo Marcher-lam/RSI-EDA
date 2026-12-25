@@ -968,3 +968,182 @@ def test_answer_after_api_deadline_is_not_task_expiry() -> None:
     assert result.outcome == "TIMED_OUT" and result.response == _FIRST
     assert result.usage == {"tokens": len(_FIRST)} and result.decision is None
     assert not session.recording and not session.history
+
+
+def test_local_response_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+    from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+
+    route = LocalRoute("fixture-v3", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown = json.dumps({"mode": "wide", "task_id": "task-1"})
+    approval = Approval("f" * 64, "f" * 64, "f" * 64, route.request(shown).digest)
+    secret = "private-fixture-value"
+    content = json.dumps({"stop": secret})
+    usage = dict(prompt_tokens=4, completion_tokens=2, total_tokens=6)
+    body = {"model": route.model, "choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+    valid = dict(body, usage=usage)
+    for status, payload, stage, known, has_content in (
+        (503, {"error": secret}, "http", False, False),
+        (401, valid, "http", False, False),
+        (200, b"malformed", "protocol", False, False),
+        (200, b'{"usage": {}, ' + json.dumps(valid).encode()[1:], "protocol", False, False),
+        (200, {"usage": usage}, "protocol", True, False),
+        (200, dict(valid, model="other"), "protocol", True, True),
+        (200, body, "usage", False, True),
+        (200, dict(body, usage=dict(usage, total_tokens=7)), "usage", False, True),
+        (200, valid, "complete", True, True),
+    ):
+        stub = MagicMock()
+        monkeypatch.setattr(http.client, "HTTPConnection", stub)
+        resp = stub.return_value.getresponse.return_value
+        resp.status = status
+        resp.read.return_value = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        service = LocalService(route, approval, secret=secret)
+        session = service.session("run-1", "task-1")
+        book = Ledger("task", {"api": 1}, seconds=5, api_timeout=2)
+        result = ask(session, shown, ApiBudget(book, _budget("receipt")[0].charge))
+        receipt = service.receipt
+        assert receipt and receipt.stage == stage and receipt.http_status == status
+        assert receipt.started and not receipt.timed_out and 0 <= receipt.elapsed_seconds <= result.seconds
+        assert receipt.usage_known is known and result.usage == (usage if known else {})
+        assert bool(service.received) is has_content
+        if has_content:
+            assert service.received == '{"stop": "[REDACTED]"}'
+        assert secret not in str((receipt, service.received, result.sealed(), book.events))
+        assert result.state == ("completed" if stage == "complete" else "failed")
+        assert bool(session.recording) == (stage == "complete")
+        assert stub.return_value.request.call_count == 1
+        if status != 200:
+            assert not resp.read.called and str(status) in result.reason
+
+
+def test_local_transport_failure_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+    from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+
+    route = LocalRoute("fixture-v3", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown = json.dumps({"mode": "wide", "task_id": "task-1"})
+    request = route.request(shown)
+    approval = Approval("f" * 64, "f" * 64, "f" * 64, request.digest)
+    secret = "private-transport-secret"
+    for point, stage, status in (("constructor", "connect", None), ("connect", "connect", None),
+                                 ("request", "send", None), ("getresponse", "receive", None),
+                                 ("read", "receive", 200)):
+        for error in (TimeoutError(secret), OSError(secret)):
+            stub = MagicMock()
+            monkeypatch.setattr(http.client, "HTTPConnection", stub)
+            conn = stub.return_value
+            resp = conn.getresponse.return_value
+            resp.status = 200
+            if point == "constructor":
+                stub.side_effect = error
+            else:
+                getattr(resp if point == "read" else conn, point).side_effect = error
+            service = LocalService(route, approval, secret=secret)
+            session = service.session("run-1", "task-1")
+            book = Ledger("task", {"api": 1}, seconds=5, api_timeout=2)
+            result = ask(session, shown, ApiBudget(book, _budget("transport")[0].charge))
+            rec = service.receipt
+            assert rec and rec.stage == stage and rec.http_status == status, point
+            assert rec.timed_out == isinstance(error, TimeoutError) and not rec.usage_known
+            assert rec.started == service.started == (stage != "connect")
+            assert result.state == ("failed" if rec.started else "not_started")
+            assert result.outcome == ("TIMED_OUT" if rec.started and rec.timed_out else "FAILED")
+            assert book.balance("api").charged == 1 and not session.recording
+            assert secret not in str((result.sealed(), rec, book.events)) and result.usage == {}
+            with pytest.raises(ValueError, match="consumed"):
+                service.start(request, 1)
+            assert stub.call_count == 1 and conn.request.call_count == int(rec.started)
+            assert point == "constructor" or conn.close.called
+
+
+def test_local_preparation_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+    from rsi_eda.actor import model_service as local
+
+    route = local.LocalRoute("fixture-v3", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown = json.dumps({"mode": "wide", "task_id": "task-1"})
+    proof = local.Approval("f" * 64, "f" * 64, "f" * 64, route.request(shown).digest)
+    service = local.LocalService(route, proof)
+    stub = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPConnection", stub)
+    clock = MagicMock()
+    clock.monotonic.side_effect = [0.0, 3.0, 3.0]
+    monkeypatch.setattr(local, "time", clock)
+    session = service.session("run-1", "task-1")
+    budget = ApiBudget(Ledger("task", {"api": 1}, seconds=5, api_timeout=2), _budget("prepare")[0].charge)
+    result = ask(session, shown, budget)
+    assert result.state == "not_started" and not stub.called
+    assert service.receipt and service.receipt.stage == "prepare" and service.receipt.timed_out
+    assert not service.receipt.started and service.receipt.elapsed_seconds == 3
+
+
+@pytest.mark.parametrize("point", ["connect", "send", "http", "receive", "complete"])
+def test_cleanup_cannot_mask_transport(monkeypatch: pytest.MonkeyPatch, point: str) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+    from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+
+    route = LocalRoute("fixture-v3", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown = json.dumps({"mode": "wide", "task_id": "task-1"})
+    approval = Approval("f" * 64, "f" * 64, "f" * 64, route.request(shown).digest)
+    secret = "private-wire-credential"
+    stub = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPConnection", stub)
+    conn = stub.return_value
+    resp = conn.getresponse.return_value
+    conn.close.side_effect = OSError(secret)
+    resp.close.side_effect = OSError(secret)
+    resp.status = 503 if point == "http" else 200
+    counts = dict(prompt_tokens=4, completion_tokens=2, total_tokens=6)
+    resp.read.return_value = json.dumps({"model": route.model, "usage": counts,
+        "choices": [{"message": {"content": '{"stop":"done"}'}, "finish_reason": "stop"}]}).encode()
+    if point == "connect":
+        conn.connect.side_effect = OSError(secret)
+    if point == "send":
+        conn.request.side_effect = OSError(secret)
+    if point == "receive":
+        resp.read.side_effect = OSError(secret)
+    service = LocalService(route, approval, secret=secret)
+    book = Ledger("task", {"api": 1}, seconds=5, api_timeout=2)
+    result = ask(service.session("run-1", "task-1"), shown, ApiBudget(book, _budget("close")[0].charge))
+    assert result.state == {"connect": "not_started", "complete": "completed"}.get(point, "failed")
+    assert service.receipt and service.receipt.stage == point and service.receipt.cleanup_failed
+    assert result.usage == (counts if point == "complete" else {})
+    assert secret not in str((result.sealed(), service.receipt, book.events))
+    assert conn.request.call_count == int(point != "connect") == book.balance("api").started
+
+
+def test_local_short_read_cannot_authorize_an_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from io import BytesIO
+    from unittest.mock import MagicMock
+    from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+
+    route = LocalRoute("fixture-v3", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown = json.dumps({"mode": "wide", "task_id": "task-1"})
+    proof = Approval("f" * 64, "f" * 64, "f" * 64, route.request(shown).digest)
+    raw = json.dumps({"model": route.model, "usage": dict(prompt_tokens=4, completion_tokens=2, total_tokens=6),
+                      "choices": [{"message": {"content": '{"stop":"done"}'}, "finish_reason": "stop"}]}).encode()
+    for missing in (1, 0):
+        stub = MagicMock()
+        monkeypatch.setattr(http.client, "HTTPConnection", stub)
+        socket_stub = MagicMock()
+        header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(raw)+missing}\r\n\r\n"
+        socket_stub.makefile.return_value = BytesIO(header.encode() + raw)
+        resp = http.client.HTTPResponse(socket_stub)
+        resp.begin()
+        stub.return_value.getresponse.return_value = resp
+        svc = LocalService(route, proof)
+        session = svc.session("run-1", "task-1")
+        book = Ledger("task", {"api": 1}, seconds=5, api_timeout=2)
+        result = ask(session, shown, ApiBudget(book, _budget("short")[0].charge))
+        assert result.state == ("failed" if missing else "completed")
+        assert svc.receipt and svc.receipt.http_status == 200
+        assert svc.receipt.stage == ("receive" if missing else "complete")
+        assert bool(session.recording) == svc.receipt.usage_known == (not missing)
+        assert (svc.received is None) == bool(missing)
+        assert stub.return_value.request.call_count == book.balance("api").charged == 1
