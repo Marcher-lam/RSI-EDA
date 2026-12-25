@@ -1,7 +1,7 @@
 """R09: route each call of a program to a tool, checked call by call."""
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
