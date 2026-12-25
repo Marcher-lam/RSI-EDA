@@ -3,7 +3,7 @@ import ast
 import json
 import math
 from tempfile import mkdtemp
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from dataclasses import asdict, dataclass, field, replace
@@ -17,6 +17,7 @@ from rsi_eda.actor.request import Program
 from rsi_eda.actor.session import Answer, ApiBudget, Request, Session, ask
 from rsi_eda.block.permissions import BLOCK_METAL_LAYERS, BLOCK_VIA_LAYERS
 from rsi_eda.gates.g2 import judge
+from rsi_eda.gates.locations import Location
 from rsi_eda.memory.binding import Binding, BindingRequest, bind
 from rsi_eda.memory.objects import ObjectStore
 from rsi_eda.memory.match import Contributor, LocalFacts, Target
@@ -461,6 +462,14 @@ def _isolated_edit(initial: Initial, program: Program, out: Path, data: dict[str
     return _verify_action(initial, action, out, data, locked.draft)
 
 
+def archive_locations(counts: Mapping[Location, int]) -> list[dict[str, object]]:
+    """Order G2 evidence by its stable identity, retaining each marker count."""
+    return [
+        {"rule": loc.rule, "key": loc.key, "count": counts[loc]}
+        for loc in sorted(counts, key=lambda item: (item.rule, item.key))
+    ]
+
+
 def _verify_action(initial: Initial, action: Action, out: Path, data: dict[str, object],
                    draft: Draft | None) -> str:
     env = replace(initial.env, out=out)
@@ -481,10 +490,7 @@ def _verify_action(initial: Initial, action: Action, out: Path, data: dict[str, 
     verdict = judge(candidate.verification, parent.policy)
     outcome = asdict(replace(verdict, delta=None))
     if verdict.delta is not None:
-        outcome["delta"] = {
-            name: [{**asdict(loc), "count": n} for loc, n in sorted(items.items(), key=lambda p: p[0])]
-            for name, items in vars(verdict.delta).items()
-        }
+        outcome["delta"] = {name: archive_locations(items) for name, items in vars(verdict.delta).items()}
     data.update(candidate=asdict(candidate.report), verification=asdict(candidate.verification),
                 verdict=outcome)
     return "SIMULATED_PASS" if verdict.advance else verdict.decision

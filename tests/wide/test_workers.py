@@ -119,13 +119,18 @@ def test_wide_session_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert refused["decision"] is None and refused["spent"]["api"] == 0
 
 
-def recorded_edit(trace: AdmissionTrace, role: str, kind: str, delta: int) -> tuple[str, Answer]:
+def recorded_edit(
+    trace: AdmissionTrace, role: str, kind: str, delta: int, *,
+    checkpoint: str = "gap on the parent marker",
+    adjustment: str = "LOCAL.S.1 spacing adjustment in DBU",
+    expected: str = "increase local separation",
+) -> tuple[str, Answer]:
     assert trace.ready
     target = trace.ready.parent.policy.targets[0]
     edit = {
-        "target": f"{target.rule}@{target.key}", "checkpoint": "gap on the parent marker",
-        "parameters": {role + ".delta": "LOCAL.S.1 spacing adjustment in DBU"},
-        "expected": "increase local separation", "recheck": ["spacing", "remote placements"],
+        "target": f"{target.rule}@{target.key}", "checkpoint": checkpoint,
+        "parameters": {role + ".delta": adjustment},
+        "expected": expected, "recheck": ["spacing", "remote placements"],
     }
     source = f"edit({role!r}, {kind!r}, {delta})\nverify()"
     return trace.slot.pick.seed.task_id, Answer(raw=json.dumps({
@@ -498,7 +503,13 @@ def test_isolated_worker_no_commit(tmp_path: Path) -> None:
     assert traces[1].steps[0].result.reason.endswith("missing_marker")
     assert all(step.attempt_id == 0 for trace in traces for step in trace.steps)
     actor = replace(actor, responses=(
-        recorded_edit(traces[0], "right", "translate_x", 5),
+        recorded_edit(
+            traces[0], "right", "translate_x", 5,
+            checkpoint="left edge of right at x=17 faces right edge of left at x=12, "
+                       "gap 5 DBU < LOCAL.S.1 minimum 8 DBU",
+            adjustment="+5 DBU shifts the whole rectangle away, covering the 3 DBU deficit plus 2 DBU",
+            expected="Gap grows to 10 DBU",
+        ),
         recorded_edit(traces[1], "i0001_pad", "move_right", 4),
     ))
     current = tmp_path / "memory/current.json"
@@ -513,6 +524,17 @@ def test_isolated_worker_no_commit(tmp_path: Path) -> None:
     assert [r.status for r in results] == ["SIMULATED_PASS", "REJECTED"], [d.get("error") for d in rows]
     assert all(path.read_bytes() == content for path, content in frozen.items())
     assert rows[1]["verdict"]["reason"] == "new_location"
+    basis = rows[0]["decision"]["decision"]["program"]["basis"]
+    assert "left edge of right at x=17" in basis["checkpoint"] and "right edge of left at x=12" in basis["checkpoint"]
+    assert "5 DBU < LOCAL.S.1 minimum 8 DBU" in basis["checkpoint"]
+    assert "+5 DBU" in basis["parameters"]["right.delta"] and "10 DBU" in basis["expected"]
+    remote = rows[1]["verdict"]["delta"]
+    assert remote["retained"] == [dict(rows[1]["policy"]["targets"][0], count=1)]
+    assert remote["added"] == [
+        {"rule": "LOCAL.S.1", "key": "[((90, 44), (102, 44)), ((90, 50), (100, 50))]", "count": 1},
+    ]
+    changes = {c["object_id"]: c["new"] for c in rows[1]["preview"]["changes"]}
+    assert changes["i0001_pad"]["x0"] == 17 and changes["i0002_pad"]["y1"] == 44
     assert len({d["isolation"]["worker_id"] for d in rows}) == 2
     for i, doc in enumerate(rows):
         assert sha256(results[i].path.read_bytes()).hexdigest() == results[i].digest
@@ -851,3 +873,113 @@ def test_second_task_settles_first(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         ledger = actor.accounts.tasks[i]
         assert ledger.events == tuple(e for e in actor.accounts.group.events if e.request.task_id == row.task_id)
     print("worker order", [r.task_id for r in finished], "API order", order, "settled", [row.task_id for row in rows])
+
+
+def test_task_specific_stops_keep_their_own_evidence(tmp_path: Path) -> None:
+    from rsi_eda.wide.workers import run_isolated_records
+
+    plan, traces, actor = worker_pair(tmp_path)
+    reasons = (
+        "I cannot verify whether translating right preserves connectivity on its net.",
+        "I cannot verify clearance from the shared i0002_pad to i0003_block after an edge change.",
+    )
+    actor = replace(actor, responses=tuple(
+        (task, Answer(raw=json.dumps({"stop": reason}, separators=(",", ":"))))
+        for (task, _), reason in zip(actor.responses, reasons, strict=True)
+    ))
+    rows = run_isolated_records(plan, traces, actor, workers=2)
+    assert [r.status for r in rows] == ["STOPPED", "STOPPED"]
+    for i, (row, role) in enumerate(zip(rows, ("right", "i0002_pad"), strict=True)):
+        doc = json.loads(row.path.read_bytes())
+        saved = doc["decision"]
+        shown = json.loads(saved["request"]["messages"][1]["content"])
+        assert role in {o["role"] for o in shown["objects"]}
+        reason = saved["decision"]["reason"]
+        assert role in reason and "cannot verify" in reason
+        assert ("i0002_pad" in reason) == bool(i)
+        assert saved["response"] == actor.responses[i][1].raw
+        assert json.loads(saved["response"]) == {"stop": reason}
+        assert saved["decision"]["program"] is None and doc["submission"] == "NOT_REQUESTED"
+        assert doc["snapshot"] == plan.previous.snapshot_digest and not doc["accepted"]
+        assert doc["online_calls"] == 0 and doc["spent"] == dict(
+            api=1, program=0, preview=0, drc=2+i, measure=0, sanity=0)
+        assert "candidate" not in doc and "verdict" not in doc
+
+
+@pytest.mark.usefixtures("isolated_worker")
+@pytest.mark.parametrize("delta", [-4, -3, -2])
+def test_multiple_new_locations_keep_the_physical_verdict(tmp_path: Path, delta: int) -> None:
+    from hashlib import sha256
+    from rsi_eda.wide.workers import run_isolated_records
+
+    plan, traces, actor = worker_pair(tmp_path)
+    actor = replace(actor, responses=(
+        actor.responses[0], recorded_edit(traces[1], "i0001_pad", "move_left", delta),
+    ))
+    first, second = run_isolated_records(plan, traces, actor, workers=2)
+    doc = json.loads(second.path.read_bytes())
+    assert first.status == "STOPPED" and second.status == "REJECTED", doc.get("error")
+    assert doc["isolation"]["reaped"] and not doc["accepted"]
+    assert doc["verification"]["hard_status"] == "PASSED"
+    assert doc["spent"] == dict(api=1, program=1, preview=1, drc=4, measure=0, sanity=0)
+    assert actor.accounts.group.balance("drc").charged == 6
+    assert actor.accounts.tasks[1].events == tuple(
+        e for e in actor.accounts.group.events if e.request.task_id == second.task_id)
+    for report in (doc["parent"], doc["candidate"]):
+        for key in ("gds", "report"):
+            assert sha256(Path(report[key]).read_bytes()).hexdigest() == report[key + "_sha256"]
+    verdict = doc["verdict"]
+    assert verdict["reason"] == "new_location" and verdict["added"] == 2
+    x = 17 + delta
+    assert verdict["delta"]["added"] == [
+        {"rule": "LOCAL.S.1", "key": f"[((12, 0), (12, 12)), (({x}, 0), ({x}, 12))]", "count": 1},
+        {"rule": "LOCAL.S.1", "key": f"[((8, 12), (8, 16)), (({x}, {x-7}), ({x}, 12))]", "count": 1},
+    ]
+
+
+def test_archive_location_counts_preserve_multiplicity() -> None:
+    from collections import Counter
+    from rsi_eda.gates.locations import Location
+    from rsi_eda.wide.workers import archive_locations
+
+    marks = [Location("B", "a"), Location("A", "z"), Location("A", "a"), Location("A", "z")]
+    expected = [
+        {"rule": "A", "key": "a", "count": 1},
+        {"rule": "A", "key": "z", "count": 2},
+        {"rule": "B", "key": "a", "count": 1},
+    ]
+    assert archive_locations(Counter(marks)) == expected
+    assert archive_locations(Counter(reversed(marks))) == expected
+    assert archive_locations(Counter()) == []
+
+
+@pytest.mark.usefixtures("isolated_worker")
+def test_near_repair_keeps_far_clearance(tmp_path: Path) -> None:
+    """On this same parent, shrinking the near pad leaves the remote gap intact."""
+    from rsi_eda.wide.workers import run_isolated_records
+
+    plan, traces, actor = worker_pair(tmp_path)
+    actor = replace(actor, responses=(
+        actor.responses[0],
+        recorded_edit(
+            traces[1], "i0001_pad", "move_left", 3,
+            checkpoint="i0001_pad left edge x=17 faces wall x=12, gap 5 DBU < LOCAL.S.1 minimum 8 DBU",
+            adjustment="+3 DBU moves the left edge to x=20 to cover the 3 DBU deficit",
+            expected="Near gap reaches 8 DBU, upper edge of i0002_pad unchanged",
+        ),
+    ))
+    first, second = run_isolated_records(plan, traces, actor, workers=2)
+    assert first.status == "STOPPED" and second.status == "SIMULATED_PASS"
+    doc = json.loads(second.path.read_bytes())
+    assert not doc["accepted"] and doc["verification"]["hard_status"] == "PASSED"
+    assert doc["verdict"]["delta"] == {
+        "added": [], "removed": [dict(doc["policy"]["targets"][0], count=1)], "retained": [],
+    }
+    changes = {c["object_id"]: c for c in doc["preview"]["changes"]}
+    basis = doc["decision"]["decision"]["program"]["basis"]
+    assert "i0001_pad left edge x=17" in basis["checkpoint"] and "wall x=12" in basis["checkpoint"]
+    assert "5 DBU < LOCAL.S.1 minimum 8 DBU" in basis["checkpoint"]
+    assert "+3 DBU" in basis["parameters"]["i0001_pad.delta"] and "8 DBU" in basis["expected"]
+    assert changes["i0001_pad"]["new"]["x0"] == 20
+    remote = changes["i0002_pad"]
+    assert remote["new"]["y0"] == 20 and remote["new"]["y1"] == remote["original"]["y1"] == 40
