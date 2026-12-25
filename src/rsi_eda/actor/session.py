@@ -150,18 +150,27 @@ is gone, when nothing new can be learned, or when the task is out of budget.
 Never state a fact you did not read.
 """
 
-WIDE_PROMPT = """You are the Actor for one Wide development task. Return one JSON object only.
-Use the visible parent, target, rule, objects, guidance and listed permissions. Never guess hidden facts.
-Return {"stop":"reason"} or {"program":"...","edit":{"target":"rule@key","checkpoint":"...",
+WIDE_PROMPT = """You are the Actor for one Wide development task.
+You have one response and no follow-up call. Return one JSON object only.
+Diagnose the target from the visible geometry of the parent. Compare the relevant edges with the
+rule in DBU and check the listed permissions, bounds, protected objects and affected placements.
+Stored experience is optional. A miss means only that no stored suggestion is currently available.
+Assess the local evidence independently. Pending observations are unknown. Never guess hidden facts.
+
+If this task's evidence supports a permitted edit, you may propose a candidate in this form.
+{"program":"...","edit":{"target":"rule@key","checkpoint":"...",
 "parameters":{"ROLE.delta":"source of the signed integer DBU"},"expected":"...",
 "recheck":["..."]},"references":[],"submit":true}. Use the actual role in place of ROLE.
-Choose one target exactly as listed. Use precisely one edit(id, side, delta) and then verify().
+For a proposal, choose one target exactly as listed. Use one edit(id, side, delta) and then verify().
 Python literals and bounded integer arithmetic only. Use a permitted role and signed nonzero integer
 delta within max_delta. translate_x shifts the whole rectangle in x. move_left and move_right
 change just the named x edge by delta. For move_edge choose move_left or move_right. A shared
 source edge changes in every rotated or mirrored placement. Respect protected objects and bounds.
 verify() locks this draft and consumes one preview. No further edits, imports or other calls.
-submit is a top-level request for a simulated judgment only. Stop if there is insufficient evidence.
+submit is a top-level request for a simulated judgment only.
+
+If the evidence is insufficient or you cannot justify a permitted edit, return {"stop":"reason"}.
+Name the specific missing evidence or unresolved risk in this task.
 """
 
 

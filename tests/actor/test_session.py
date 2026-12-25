@@ -236,6 +236,43 @@ def test_recorded_decision(monkeypatch: pytest.MonkeyPatch) -> None:
     assert third.request.digest != second.request.digest
 
 
+@pytest.mark.parametrize("reason", ["no_visible_match", "unconfirmed_action_side"])
+def test_wide_miss_keeps_local_evidence_and_stop_available(
+    monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    from rsi_eda.actor.model_service import LocalRoute
+
+    monkeypatch.setattr(socket, "socket", _refuse_network)
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    frozen = route.frozen
+    pending = []
+    missing = "The visible target lacks edge coordinates"
+    if reason == "unconfirmed_action_side":
+        pending.append({"short_id": "Q-side", "question": "observe proposed_edit_side_is_editable"})
+        missing = "Permission for the proposed edge is unknown"
+    shown = json.dumps({
+        "mode": "wide", "task_id": "task-1", "targets": ["R@edge"],
+        "guidance": {"status": "miss", "miss_reason": reason, "suggestions": [], "pending": pending},
+    })
+    raw = json.dumps({"stop": missing})
+    service = Scripted(raw)
+    live = Session(service, frozen.route, frozen.prompt, parameters=frozen.parameters)
+    result = ask(live, shown, _budget("missing-evidence")[0])
+    assert service.asked == [route.request(shown)]
+    assert result.request.messages == (_system(frozen.prompt), _user(shown))
+    said = " ".join(frozen.prompt.lower().split())
+    assert "a miss means only that no stored suggestion is currently available" in said
+    assert "pending observations are unknown" in said
+    assert "assess the local evidence independently" in said
+    assert "diagnose the target from the visible geometry" in said
+    assert "rule" in said and "permissions" in said
+    assert result.decision and result.decision.kind == "stop"
+    assert result.response == raw and result.decision.reason == missing
+    replay = Session(Replay(live.recording), frozen.route, frozen.prompt, parameters=frozen.parameters)
+    again = ask(replay, shown, _budget("replay")[0])
+    assert (again.request, again.decision, again.usage) == (result.request, result.decision, result.usage)
+
+
 def test_api_timeout() -> None:
     slow = _Slow()
     session = Session(slow, _ROUTE, parameters=_PARAMETERS)
@@ -344,6 +381,33 @@ def test_api_timeout() -> None:
     wordy = ask(Session(mum, _ROUTE, secrets=(secret,)), "eighth", _budget("ask-9")[0])
     assert (wordy.outcome, secret in wordy.reason) == ("TIMED_OUT", False), wordy
     assert "key=[REDACTED]" in wordy.reason, wordy.reason
+
+
+def test_wide_single_response_budget_distinguishes_stop_from_timeout() -> None:
+    from rsi_eda.actor.model_service import LocalRoute
+
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    frozen = route.frozen
+    slow = _Slow()
+    session = Session(slow, frozen.route, frozen.prompt, parameters=frozen.parameters)
+    charge = _budget("wide-once")[0].charge
+    shown = '{"mode":"wide","guidance":{"status":"miss"}}'
+    ledger = Ledger("task", {"api": 1}, seconds=30, api_timeout=2)
+    late = ask(session, shown, ApiBudget(ledger, charge))
+    assert late.request == route.request(shown)
+    assert (late.outcome, late.decision, late.response) == ("TIMED_OUT", None, None)
+    assert _trail(ledger)[-2:] == [("started", ""), ("failed", "request timeout")]
+    assert ledger.balance("api").remaining == 0
+    assert not session.recording and not session.history
+
+    expired = Ledger("task", {"api": 1}, seconds=0)
+    denied = ask(session, shown, ApiBudget(expired, replace(charge, event_id="expired")))
+    assert denied.outcome == "NOT_BOOKED" and denied.decision is None
+    assert _trail(expired) == [("denied", "time exhausted")]
+    assert slow.timeouts == [2.0]
+    said = " ".join(late.request.messages[0].content.lower().split())
+    assert "one response" in said and "no follow-up call" in said
+    assert "name the specific missing evidence or unresolved risk" in said
 
 
 def test_the_prompt_states_what_the_model_must_know() -> None:
