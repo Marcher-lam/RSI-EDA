@@ -4,12 +4,16 @@ No container is started here: the runtime is replaced or not reached, the
 ledger is an in-memory M10 ledger, and the fixtures are temp files.
 """
 
+import json
+from collections.abc import Callable
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal
+from xml.etree import ElementTree as ET
 
+import klayout.db as db
 import pytest
 
 import rsi_eda.repair.block_backend as block_backend
@@ -18,11 +22,20 @@ from rsi_eda.block.assets import AssetSet, inventory
 from rsi_eda.block.connectivity import RouteCheck
 from rsi_eda.block.environment import InstallCheck, Installation
 from rsi_eda.block.materialize import BlockCandidate
-from rsi_eda.block.normalize import OfficialReport
-from rsi_eda.block.sanity import SanityCheck
-from rsi_eda.block.script import ScriptIndex
-from rsi_eda.block.verify import BlockContext, BlockDrcEvidence, BlockParent, verify_block
+from rsi_eda.block.normalize import OfficialReport, normalize_block
+from rsi_eda.block.sanity import ProcessResult, SanityCheck
+from rsi_eda.block.script import ScriptIndex, parse_script
+from rsi_eda.block.verify import BlockContext, BlockDrcEvidence, BlockParent
+from rsi_eda.core.geometry import Rect
 from rsi_eda.gates.g2 import Policy
+from rsi_eda.actor.interpreter import Limits as ProgramLimits
+from rsi_eda.actor.request import Phase
+from rsi_eda.actor.session import Answer, ApiBudget, RecordedDecision, Request, Session, ask
+from rsi_eda.repair.initial import Assignment, classify_task
+from rsi_eda.repair.diagnose import Opening, RepairBudget, RepairTrace, diagnose
+from rsi_eda.tools.expand import Candidate
+from rsi_eda.tools.preview import Draft, Limits, Parent, draft_identity, preview
+from rsi_eda.tools.rules import RuleBundle, RuleEntry
 from rsi_eda.repair.block_backend import (
     BLOCK5_ROUTES,
     BlockBackend,
@@ -77,7 +90,7 @@ def test_booked_sanity_books_its_launch_and_completion() -> None:
 
     outcome = booked_sanity(
         ledger, _charge(), event_id="task-1:1.sanity", input_digest="a" * 64,
-        call=lambda: check,
+        call=lambda start: start(lambda timeout: lambda: check),
     )
 
     assert outcome == SanityOutcome(check, "")
@@ -101,7 +114,7 @@ def test_sanity_with_zero_quota_is_not_booked_and_launches_nothing() -> None:
 
     outcome = booked_sanity(
         ledger, _charge(), event_id="task-1:1.sanity", input_digest="a" * 64,
-        call=call,
+        call=lambda start: start(lambda timeout: call),
     )
 
     assert outcome.check is None and "not booked" in outcome.problem
@@ -116,7 +129,7 @@ def test_a_failed_sanity_is_settled_as_failed() -> None:
 
     outcome = booked_sanity(
         ledger, _charge(), event_id="task-1:1.sanity", input_digest="a" * 64,
-        call=lambda: _sanity("REJECTED", "connectivity broken"),
+        call=lambda start: start(lambda timeout: lambda: _sanity("REJECTED", "connectivity broken")),
     )
 
     assert outcome.check is not None and outcome.check.status == "REJECTED"
@@ -132,12 +145,12 @@ def test_a_failed_sanity_is_settled_as_failed() -> None:
 def test_a_sanity_that_does_not_start_is_recorded_as_not_started() -> None:
     ledger = Ledger("task", {"sanity": 1})
 
-    def broke() -> SanityCheck:
+    def broke(timeout: float | None) -> Callable[[], SanityCheck]:
         raise RuntimeError("docker missing")
 
     outcome = booked_sanity(
         ledger, _charge(), event_id="task-1:1.sanity", input_digest="a" * 64,
-        call=broke,
+        call=lambda start: start(broke),
     )
 
     assert outcome.check is None
@@ -159,7 +172,7 @@ def test_a_sanity_that_cannot_be_launched_releases_its_reservation() -> None:
 
     outcome = booked_sanity(
         ledger, _charge(), event_id="task-1:1.sanity", input_digest="a" * 64,
-        call=call, ready=lambda: "missing candidate inputs",
+        call=lambda start: start(lambda timeout: call), ready=lambda: "missing candidate inputs",
     )
 
     assert outcome.check is None and "not launched" in outcome.problem
@@ -357,9 +370,9 @@ def _formal_fixture(
             task_id="task-1",
             revision=1,
             attempt_id=1,
-            event_id=f"e-{resource}",
+            event_id="task-1.r1.sanity" if resource == "sanity" else "e-drc",
             purpose=resource,
-            input_digest="a" * 64,
+            input_digest=gds_sha,
         )
         permit = reserve(ledger, request)
         permit.start(lambda timeout: None)
@@ -419,7 +432,7 @@ def test_formal_verification_without_sanity_accounting_is_unverified(
 ) -> None:
     parent, candidate, context = _formal_fixture(tmp_path, sanity_charged=False)
 
-    verification = formal_verification(parent, candidate, context)
+    verification = formal_verification(parent, candidate, context, _charge())
 
     assert (verification.status, verification.reason) == (
         "UNVERIFIED",
@@ -430,85 +443,34 @@ def test_formal_verification_without_sanity_accounting_is_unverified(
 def test_formal_verification_with_the_booked_evidence_is_verified(tmp_path: Path) -> None:
     parent, candidate, context = _formal_fixture(tmp_path, sanity_charged=True)
 
-    verification = formal_verification(parent, candidate, context)
+    verification = formal_verification(parent, candidate, context, _charge())
 
     assert (verification.status, verification.hard_status) == ("VERIFIED", "PASSED")
 
 
 def test_the_backend_refuses_to_verify_without_sanity_accounting(tmp_path: Path) -> None:
-    parent, _candidate, context = _formal_fixture(tmp_path, sanity_charged=True)
-    backend = cast(Any, object.__new__(BlockBackend))
-    backend.parent_facts = ()
-    backend._parents = {parent.digest: SimpleNamespace(block_parent=parent)}
-    script = Path(context.official.raw_path).with_name("candidate.py")
-    gds = Path(context.drc.report_path).with_name("candidate.gds")
-    prepared = block_backend._Prepared(
-        script_path=script,
-        gds_path=gds,
-        integrity=True,
-        sanity=None,
-        sanity_problem="sanity was not booked: quota zero",
-    )
-    candidate = SimpleNamespace(
-        draft=SimpleNamespace(revision="1"),
-        parent=SimpleNamespace(digest=parent.digest),
-    )
-
-    verification = backend._formal(candidate, prepared)
-
-    assert (verification.status, verification.reason) == (
-        "UNVERIFIED",
-        "missing sanity accounting: sanity was not booked: quota zero",
-    )
+    ledger = Ledger("task", {"sanity": 0, "drc": 1})
+    tools = LocalTools()
+    backend, candidate = _block_case(tmp_path, tools, ledger)
+    result = backend.check(candidate)
+    assert result.status == "UNVERIFIED" and "sanity budget" in result.reason
+    assert ledger.balance("drc").reserved == ledger.balance("drc").charged == 0
+    assert not tools.calls
 
 
-def test_the_backend_takes_its_verification_from_d10(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    parent, _candidate, context = _formal_fixture(tmp_path, sanity_charged=True)
-    script = Path(context.official.raw_path).with_name("candidate.py")
-    gds = Path(context.drc.report_path).with_name("candidate.gds")
-    backend = cast(Any, object.__new__(BlockBackend))
-    backend.parent_facts = ()
-    backend.runtime = SimpleNamespace(
-        drc=lambda _gds, _out: (Path(context.official.raw_path), 0)
-    )
-    backend._normalizer = lambda _raw, _script, _case: context.official
-    backend.assets = context.assets
-    backend.installs = context.installs
-    backend.deck_sha = context.drc.deck_sha256
-    backend.policy = context.policy
-    backend.catalog = context.catalog
-    backend.ledger = context.ledger
-    backend._parents = {parent.digest: SimpleNamespace(block_parent=parent)}
-    backend.routes_requirement = BLOCK5_ROUTES
-    backend._prefix = "t"
-    prepared = block_backend._Prepared(
-        script_path=script,
-        gds_path=gds,
-        script_sha=sha256(script.read_bytes()).hexdigest(),
-        gds_sha=context.drc.gds_sha256,
-        integrity=True,
-        sanity=context.sanity,
-        routes=context.routes,
-    )
-    called: list[int] = []
-    real = verify_block
-
-    def spy(p: Any, c: Any, ctx: Any) -> Any:
-        called.append(1)
-        return real(p, c, ctx)
-
-    monkeypatch.setattr("rsi_eda.repair.block_backend.verify_block", spy)
-    candidate = SimpleNamespace(
-        draft=SimpleNamespace(revision="1"),
-        parent=SimpleNamespace(digest=parent.digest),
-    )
-
-    verification = backend._formal(candidate, prepared)
-
-    assert called == [1]
-    assert verification.status == "VERIFIED"
+def test_the_backend_takes_its_verification_from_d10(tmp_path: Path) -> None:
+    ledger = Ledger("task", {"sanity": 1, "drc": 1})
+    tools = LocalTools()
+    backend, candidate = _block_case(tmp_path, tools, ledger)
+    result = backend.check(candidate)
+    assert result.status == "VERIFIED" and result.hard_status == "PASSED"
+    assert result.action_sha256 and result.parent_verification_id == "baseline"
+    assert result.candidate_path and result.report_path
+    assert result.candidate_digest == sha256(Path(result.candidate_path).read_bytes()).hexdigest()
+    assert result.report_sha256 == sha256(Path(result.report_path).read_bytes()).hexdigest()
+    assert tools.calls == ["render", "sanity", "drc"]
+    assert backend.check(candidate) == result
+    assert ledger.balance("drc").completed == ledger.balance("sanity").completed == 1
 
 
 def test_a_sanity_that_runs_out_of_time_on_completion_is_not_accepted() -> None:
@@ -521,7 +483,7 @@ def test_a_sanity_that_runs_out_of_time_on_completion_is_not_accepted() -> None:
 
     outcome = booked_sanity(
         ledger, _charge(), event_id="task-1:1.sanity", input_digest="a" * 64,
-        call=call,
+        call=lambda start: start(lambda timeout: call),
     )
 
     assert outcome.check is None and "ran out" in outcome.problem
@@ -545,7 +507,7 @@ def test_a_launch_check_that_raises_releases_the_reservation() -> None:
 
     outcome = booked_sanity(
         ledger, _charge(), event_id="task-1:1.sanity", input_digest="a" * 64,
-        call=call, ready=ready,
+        call=lambda start: start(lambda timeout: call), ready=ready,
     )
 
     assert outcome.check is None
@@ -553,3 +515,433 @@ def test_a_launch_check_that_raises_releases_the_reservation() -> None:
     assert launches == []
     assert [event.state for event in ledger.events] == ["reserved", "cancelled"]
     assert ledger.balance("sanity").reserved == 0
+
+
+def test_another_candidates_sanity_cannot_pay_for_this_check(tmp_path: Path) -> None:
+    parent, candidate, context = _formal_fixture(tmp_path, sanity_charged=False)
+    booked_sanity(
+        context.ledger, _charge(), event_id="other.sanity", input_digest="0" * 64,
+        call=lambda start: start(lambda timeout: _sanity),
+    )
+
+    result = formal_verification(parent, candidate, context, _charge())
+
+    assert result.status == "UNVERIFIED"
+    assert "sanity accounting" in result.reason
+
+
+_LAYOUT = """import pya
+layout = pya.Layout()
+layout.dbu = 0.00025
+cell_Block5 = layout.create_cell("Block5")
+cell_Block5.name = "Block5"
+p893 = pya.Polygon([pya.Point(0, 0), pya.Point(20, 0), pya.Point(20, 20), pya.Point(0, 20)])
+cell_Block5.shapes(layout.layer(pya.LayerInfo(30, 0))).insert(p893)
+layout.write("Block5.gds")
+"""
+
+
+def _raw_report(item: str = "") -> str:
+    return (
+        "<report-database><categories><category><name>S.1</name></category>"
+        f"</categories><items>{item}</items></report-database>"
+    )
+
+
+class LocalParser:
+    """Only the external parser is substituted. D08 validates the raw XML."""
+
+    def parse_lyrpt(self, path: str) -> dict[str, Any]:
+        values = ET.parse(path).findall("./items/item/values/value")
+        return {"positions": [node.text for node in values]}
+
+    def build_drc_json(
+        self, parsed: dict[str, Any], case_name: str, design_type: str
+    ) -> dict[str, Any]:
+        positions = [{"key": key} for key in parsed["positions"]]
+        return {"rules": {"S.1": {"violations": positions}} if positions else {}}
+
+    def apply_dot_to_polygon_lookup(
+        self, data: dict[str, Any], layout_script_path: str
+    ) -> int:
+        return 0
+
+    def dedupe_violations(self, data: dict[str, Any]) -> int:
+        return 0
+
+    def _violation_dedupe_key(self, violation: dict[str, Any]) -> str:
+        return str(violation["key"])
+
+
+class LocalTools:
+    """Controlled process boundary. Read back an actual, one-box GDS."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def render(self, script: Path, gds: Path) -> tuple[int, str]:
+        self.calls.append("render")
+        layout = db.Layout()
+        layout.dbu = 0.00025
+        cell = layout.create_cell("Block5")
+        cell.shapes(layout.layer(30, 0)).insert(db.Box(4, 0, 24, 20))
+        layout.write(str(gds))
+        return 0, ""
+
+    def start_sanity(
+        self, command: tuple[str, ...], timeout: float | None
+    ) -> Callable[[], ProcessResult]:
+        return lambda: self.sanity(command)
+
+    def sanity(self, command: tuple[str, ...]) -> ProcessResult:
+        self.calls.append("sanity")
+        output = Path(command[-1].split("=", 1)[1])
+        output.write_text(json.dumps({
+            "passed": True, "connectivity_preserved": True, "seeds_checked": 3,
+        }))
+        return ProcessResult(0, "ok")
+
+    def start_drc(
+        self, gds: Path, out_dir: Path, timeout: float | None
+    ) -> Callable[[], tuple[Path, int]]:
+        self.timeout = timeout
+        return lambda: self.drc(gds, out_dir)
+
+    def drc(self, gds: Path, out_dir: Path) -> tuple[Path, int]:
+        self.calls.append("drc")
+        out_dir.mkdir()
+        path = out_dir / "report.lyrpt"
+        path.write_text(_raw_report())
+        return path, 0
+
+
+def _block_case(
+    tmp_path: Path, runtime: LocalTools, ledger: Ledger,
+    *, routes: RouteRequirement = BLOCK5_ROUTES,
+) -> tuple[BlockBackend, Candidate]:
+    root = tmp_path / "bench"
+    _bench(root).entries["layout_script"].path.write_text(_LAYOUT)
+    assets = inventory(root, _CASE)
+    index = parse_script(_LAYOUT)
+    assert index.supported
+    gds = assets.entries["gds"]
+    deck = assets.entries["deck"].sha256
+    assert deck and gds.sha256
+    parent = Parent(gds.sha256, block_backend.block_objects(index, frozenset()))
+    report_path = tmp_path / "opening.lyrpt"
+    report_path.write_text(_raw_report(
+        "<item><category>S.1</category><values><value>left</value></values></item>"
+    ))
+    parser = LocalParser()
+    official = normalize_block(report_path, assets.entries["layout_script"].path, _CASE, parser)
+    assert official.positions == (("S.1", "left", 1),)
+    opening = Opening(
+        parent=parent, report=block_backend.initial_report(official, "baseline"),
+        rules=RuleBundle(deck, "v1", {"S.1": RuleEntry("spacing", "DBU")}),
+    )
+    expected = _installation(assets)
+    backend = BlockBackend(
+        assets=assets, index=index, script_text=_LAYOUT,
+        parser=parser, opening=opening, official_open=official,
+        catalog=("S.1",), ledger=ledger, charge=_charge(), orig_gds=gds.path,
+        orig_gds_sha=gds.sha256, deck_sha=deck, policy=Policy(strategy="block_progress"),
+        installs=install_checks(assets, expected, {"H:before": expected, "H:after": expected}),
+        routes=routes, runtime=runtime, work_root=tmp_path / "candidate",
+    )
+    moved = replace(parent.objects["p893"], bounds=Rect(4, 0, 24, 20))
+    draft = Draft(parent.digest, "1", {"p893": moved})
+    return backend, Candidate(parent, draft, preview(parent, draft, Limits(8, 8)))
+
+
+def test_no_render_or_formal_call_without_sanity_budget(tmp_path: Path) -> None:
+    ledger = Ledger("task", {"sanity": 0, "drc": 2})
+    tools = LocalTools()
+    backend, candidate = _block_case(tmp_path, tools, ledger)
+    assert "protection" not in backend.settles(candidate)
+    assert backend.check(candidate).status == "UNVERIFIED"
+    assert ledger.balance("sanity").charged == 0
+    assert tools.calls == []
+
+
+def test_sanity_timeout_after_launch_is_a_failure(tmp_path: Path) -> None:
+    ledger = Ledger("task", {"sanity": 1, "drc": 1})
+
+    class Timeout(LocalTools):
+        def sanity(self, command: tuple[str, ...]) -> ProcessResult:
+            self.calls.append("sanity")
+            raise TimeoutError("tool launched but deadline expired")
+
+    tools = Timeout()
+    backend, candidate = _block_case(tmp_path, tools, ledger)
+    assert "protection" not in backend.settles(candidate)
+    assert backend.check(candidate).status == "UNVERIFIED"
+    assert tools.calls == ["render", "sanity"]
+    assert [e.state for e in ledger.events] == ["reserved", "charged", "started", "failed"]
+    assert "deadline expired" in ledger.events[-1].reason
+
+
+class OneEdit:
+    def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+        raw = json.dumps({
+            "program": "edit(id='p893', side='right', delta=4)\nverify()\n",
+            "edit": {
+                "target": "S.1@left", "checkpoint": "p893 starts at 0",
+                "parameters": {"p893.delta": "registered action"},
+                "expected": "move to x=4", "recheck": ["spacing"],
+            },
+            "submit": True,
+        })
+        return lambda: Answer(raw=raw)
+
+
+def _exercise(backend: BlockBackend, ledger: Ledger) -> RepairTrace:
+    session = Session(OneEdit(), "controlled")
+
+    def actor(
+        visible_input: str, budget: ApiBudget, *, phase: Phase = "act"
+    ) -> RecordedDecision:
+        return ask(session, visible_input, budget, phase=phase)
+
+    opening = backend.opening()
+    state = classify_task(
+        SimpleNamespace(sha256=opening.parent.digest), opening.report,
+        Assignment(experience="empty", strategy="block_progress"),
+    )
+    budget = RepairBudget(
+        ledger=ledger, charge=_charge(), edits=True, view=Limits(8, 8),
+        program=ProgramLimits(source_bytes=8192, nodes=2000, steps=2000, depth=16,
+                              calls=32, values=400_000, seconds=60),
+    )
+    return diagnose(state, actor, backend, budget)
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_drc_failure_after_launch_is_charged_once(tmp_path: Path, timeout: bool) -> None:
+    ledger = Ledger("task", {"sanity": 1, "drc": 1, "api": 1, "program": 1, "preview": 1},
+                    seconds=60)
+
+    class BrokenDrc(LocalTools):
+        def drc(self, gds: Path, out_dir: Path) -> tuple[Path, int]:
+            self.calls.append("drc")
+            if timeout:
+                raise TimeoutError("deadline")
+            return out_dir / "missing.lyrpt", 3
+
+    tools = BrokenDrc()
+    backend, _ = _block_case(tmp_path, tools, ledger)
+    trace = _exercise(backend, ledger)
+    assert tools.calls == ["render", "sanity", "drc"]
+    assert trace.outcome == "UNVERIFIED"
+    assert [e.state for e in ledger.events if e.request.resource == "drc"] == [
+        "reserved", "charged", "started", "failed",
+    ]
+    assert tools.timeout is not None and 0 < tools.timeout <= 60
+
+
+def test_mismatched_task_ledger_is_rejected_before_edit(tmp_path: Path) -> None:
+    backend_ledger = Ledger("different", {"sanity": 1})
+    actor_ledger = Ledger("task", {"sanity": 1, "drc": 1, "api": 1, "program": 1, "preview": 1})
+    tools = LocalTools()
+    backend, _ = _block_case(tmp_path, tools, backend_ledger)
+    with pytest.raises(ValueError, match="ledger"):
+        _exercise(backend, actor_ledger)
+    assert not tools.calls and not backend_ledger.events and not actor_ledger.events
+
+
+def test_no_tool_call_on_unauthorized_or_diagonal_move(tmp_path: Path) -> None:
+    tools = LocalTools()
+    ledger = Ledger("task", {"sanity": 1, "drc": 1})
+    backend, candidate = _block_case(tmp_path, tools, ledger)
+    parent = candidate.parent
+    moved = replace(parent.objects["p893"], bounds=Rect(4, 1, 24, 21))
+    draft = Draft(parent.digest, "1", {"p893": moved})
+    diagonal = Candidate(parent, draft, preview(parent, draft, Limits(8, 8)))
+    assert "authorization" not in backend.settles(diagonal)
+    assert not backend.check(diagonal).issued
+    assert not tools.calls and not ledger.events
+
+
+def test_backend_requires_both_routes_and_sanity_before_drc(tmp_path: Path) -> None:
+    tools = LocalTools()
+    ledger = Ledger("task", {"sanity": 1, "drc": 1})
+    backend, candidate = _block_case(
+        tmp_path, tools, ledger, routes=RouteRequirement(require_lvs=True),
+    )
+    assert "connectivity" not in backend.settles(candidate)
+    assert backend.check(candidate).status == "UNVERIFIED"
+    assert tools.calls == ["render", "sanity"]
+    assert ledger.balance("drc").charged == 0
+
+
+def test_missing_before_or_foreign_install_does_not_authorize_render() -> None:
+    assert block_backend.install_problem((_installed("after"),))
+    assert block_backend.install_problem((replace(_installed("before"), system="B"),))
+
+
+def test_read_back_keeps_d10_identity_and_checks_fresh_bytes(tmp_path: Path) -> None:
+    tools = LocalTools()
+    backend, candidate = _block_case(tmp_path, tools, Ledger("task", {"drc": 1, "sanity": 1}))
+    verified = backend.check(candidate)
+    read = backend.read_back(candidate, verified)
+    assert read.report.verification_id == verified.verification_id
+    with pytest.raises(RuntimeError):
+        backend.read_back(candidate, replace(verified, verification_id="unrelated"))
+    assert verified.candidate_path
+    Path(verified.candidate_path).write_bytes(b"changed")
+    with pytest.raises(RuntimeError):
+        backend.read_back(candidate, verified)
+    assert backend.deliver(read.parent, read.report, tmp_path / "out").status == "INVALID"
+    assert not (tmp_path / "out/final.gds").exists()
+
+
+def test_bad_render_geometry_stops_before_sanity(tmp_path: Path) -> None:
+    class WrongScale(LocalTools):
+        def render(self, script: Path, gds: Path) -> tuple[int, str]:
+            result = super().render(script, gds)
+            layout = db.Layout()
+            layout.read(str(gds))
+            layout.dbu *= 2
+            layout.write(str(gds))
+            return result
+
+    tools = WrongScale()
+    backend, candidate = _block_case(tmp_path, tools, Ledger("task", {"drc": 1, "sanity": 1}))
+    assert backend.check(candidate).status == "UNVERIFIED"
+    assert tools.calls == ["render"]
+
+
+def test_audit_preserves_both_hard_checks_and_formal_identity(tmp_path: Path) -> None:
+    tools = LocalTools()
+    backend, candidate = _block_case(tmp_path, tools, Ledger("task", {"drc": 1, "sanity": 1}))
+    result = backend.check(candidate)
+    evidence, = backend.evidence()
+    assert evidence.verification == result
+    assert evidence.sanity and evidence.sanity.status == "PASSED"
+    assert evidence.sanity.inputs["candidate_gds"] == result.candidate_digest
+    assert evidence.routes and evidence.routes.commit_allowed
+    assert evidence.official and evidence.official.raw_sha256 == result.report_sha256
+    assert evidence.integrity and not evidence.failures
+    assert tools.calls == ["render", "sanity", "drc"]
+
+
+def test_foreign_parent_cannot_reuse_a_prepared_draft(tmp_path: Path) -> None:
+    tools = LocalTools()
+    backend, candidate = _block_case(tmp_path, tools, Ledger("task", {"drc": 1, "sanity": 1}))
+    assert backend.check(candidate).status == "VERIFIED"
+    wrong = replace(candidate, parent=replace(candidate.parent, digest="b" * 64))
+    assert backend.check(wrong).status == "UNVERIFIED"
+    assert tools.calls == ["render", "sanity", "drc"]
+
+
+def test_no_drc_capacity_skips_render_and_sanity(tmp_path: Path) -> None:
+    tools = LocalTools()
+    backend, candidate = _block_case(tmp_path, tools, Ledger("task", {"drc": 0, "sanity": 1}))
+    assert backend.check(candidate).status == "UNVERIFIED"
+    assert not tools.calls
+
+
+def test_interrupted_preflight_releases_reservation_and_propagates() -> None:
+    ledger = Ledger("task", {"sanity": 1})
+
+    def interrupt() -> str:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        booked_sanity(
+            ledger, _charge(), event_id="interrupted", input_digest="a" * 64,
+            call=lambda start: pytest.fail("unexpected launch"), ready=interrupt,
+        )
+    assert [e.state for e in ledger.events] == ["reserved", "cancelled"]
+    assert ledger.balance("sanity").reserved == 0
+
+
+def test_incomplete_official_report_cannot_verify(tmp_path: Path) -> None:
+    class MissingCategories(LocalTools):
+        def drc(self, gds: Path, out_dir: Path) -> tuple[Path, int]:
+            report, rc = super().drc(gds, out_dir)
+            report.write_text("<report-database><items/></report-database>")
+            return report, rc
+
+    backend, candidate = _block_case(
+        tmp_path, MissingCategories(), Ledger("task", {"drc": 1, "sanity": 1})
+    )
+    result = backend.check(candidate)
+    assert result.status == "UNVERIFIED" and "categories" in result.reason
+
+
+def test_failure_after_acceptance_names_current_parent_markers(tmp_path: Path) -> None:
+    backend, candidate = _block_case(
+        tmp_path, LocalTools(), Ledger("task", {"drc": 1, "sanity": 1})
+    )
+    accepted = backend.read_back(candidate, backend.check(candidate))
+    assert accepted.report.markers == ()
+    draft = Draft(accepted.parent.digest, "2", accepted.parent.objects)
+    second = Candidate(accepted.parent, draft, preview(accepted.parent, draft, Limits(8, 8)))
+    failure = backend.check(second)
+    assert failure.status == "UNVERIFIED" and failure.parent_digest == accepted.parent.digest
+    assert failure.parent_facts == ()
+
+
+def test_foreign_drc_request_cannot_start_physical_check(tmp_path: Path) -> None:
+    tools = LocalTools()
+    ledger = Ledger("task", {"sanity": 1, "drc": 1})
+    backend, candidate = _block_case(tmp_path, tools, ledger)
+    assert backend.settles(candidate)
+    request = replace(
+        _charge(), resource="drc", purpose="formal", event_id="other.drc",
+        input_digest="f" * 64,
+    )
+    with pytest.raises(ValueError, match="request"):
+        backend.check_with_permit(candidate, reserve(ledger, request))
+    assert tools.calls == ["render", "sanity"]
+    assert ledger.balance("drc").charged == ledger.balance("drc").reserved == 0
+
+
+@pytest.mark.parametrize("other_attempt", [False, True])
+def test_identical_gds_does_not_transfer_sanity_across_drafts_or_attempts(
+    tmp_path: Path, other_attempt: bool,
+) -> None:
+    parent, candidate, context = _formal_fixture(tmp_path, sanity_charged=False)
+    assert candidate.gds_sha256
+    booked_sanity(
+        context.ledger, replace(_charge(), attempt_id=2 if other_attempt else 1),
+        event_id="task-1.r1.sanity" if other_attempt else "task-1.r2.sanity",
+        input_digest=candidate.gds_sha256,
+        call=lambda start: start(lambda timeout: _sanity),
+    )
+    result = formal_verification(parent, candidate, context, _charge())
+    assert result.status == "UNVERIFIED" and "sanity accounting" in result.reason
+
+
+def test_expired_sanity_stops_before_partition_comparison(tmp_path: Path) -> None:
+    now = 0.0
+
+    class LateSanity(LocalTools):
+        def sanity(self, command: tuple[str, ...]) -> ProcessResult:
+            nonlocal now
+            now = 5.0
+            return super().sanity(command)
+
+    ledger = Ledger("task", {"sanity": 1, "drc": 1}, seconds=5, clock=lambda: now)
+    tools = LateSanity()
+    backend, candidate = _block_case(tmp_path, tools, ledger)
+    assert backend.check(candidate).status == "UNVERIFIED"
+    assert ledger.balance("sanity").failed == 1 and tools.calls == ["render", "sanity"]
+    assert backend.evidence()[0].routes is None
+
+
+def test_cancelled_request_does_not_authorize_another_ledgers_permit(tmp_path: Path) -> None:
+    tools = LocalTools()
+    ledger = Ledger("task", {"sanity": 1, "drc": 1})
+    backend, candidate = _block_case(tmp_path, tools, ledger)
+    assert backend.settles(candidate)
+    request = replace(
+        _charge(), resource="drc", purpose="formal", event_id="task-1:1.drc",
+        input_digest=draft_identity(candidate.draft),
+    )
+    reserve(ledger, request).cancel("unused")
+    other = Ledger("other", {"drc": 1})
+    with pytest.raises(ValueError, match="request"):
+        backend.check_with_permit(candidate, reserve(other, request))
+    assert tools.calls == ["render", "sanity"]
+    assert other.balance("drc").charged == other.balance("drc").reserved == 0

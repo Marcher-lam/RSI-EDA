@@ -264,3 +264,17 @@ def test_launch_failure_without_message(error: Exception) -> None:
     assert ledger.balance("drc") == Balance(limit=1, charged=1, not_started=1)
     assert ledger.events[-1].state == "not_started"
     assert ledger.events[-1].reason == type(error).__name__
+
+
+def test_permit_identifies_issuing_ledger_even_when_request_is_reused() -> None:
+    group = Ledger("group", {"drc": 2})
+    first = Ledger("first", {"drc": 1}, parent=group)
+    second = Ledger("second", {"drc": 1}, parent=group)
+    old = reserve(first, INITIAL)
+    old.cancel("unused")
+    current = reserve(second, INITIAL)
+    assert current.belongs_to(second)
+    assert not current.belongs_to(first)
+    assert not current.belongs_to(group)
+    current.cancel("done")
+    assert group.balance("drc") == Balance(limit=2)

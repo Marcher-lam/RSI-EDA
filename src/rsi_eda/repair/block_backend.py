@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from rsi_eda.block.assets import AssetSet
 from rsi_eda.block.connectivity import (
@@ -52,12 +52,10 @@ from rsi_eda.repair.diagnose import Opening
 from rsi_eda.repair.initial import InitialReport
 from rsi_eda.repair.run import Delivered, Delivery
 from rsi_eda.runtime.binding import MarkerFact, Verification
-from rsi_eda.runtime.budget import BudgetExhausted, Charge, Ledger, reserve
-from rsi_eda.tools.expand import CONDITIONS, Candidate, Condition
+from rsi_eda.runtime.budget import BudgetExhausted, Charge, Ledger, Permit, reserve
+from rsi_eda.tools.expand import Candidate, Condition
 from rsi_eda.tools.inspect import ObjectView
-from rsi_eda.tools.preview import Parent, draft_identity
-
-Normalizer = Callable[[Path, Path, str], OfficialReport]
+from rsi_eda.tools.preview import Parent, draft_identity, may_edit
 
 
 class BlockRuntime(Protocol):
@@ -65,9 +63,29 @@ class BlockRuntime(Protocol):
 
     def render(self, script: Path, gds: Path) -> tuple[int, str]: ...
 
-    def drc(self, gds: Path, out_dir: Path) -> tuple[Path, int]: ...
+    def start_drc(
+        self, gds: Path, out_dir: Path, timeout: float | None
+    ) -> Callable[[], tuple[Path, int]]: ...
 
-    def sanity(self, command: tuple[str, ...]) -> ProcessResult: ...
+    def start_sanity(
+        self, command: tuple[str, ...], timeout: float | None
+    ) -> Callable[[], ProcessResult]: ...
+
+
+def run_drc(
+    runtime: BlockRuntime, permit: Permit, gds: Path, out_dir: Path
+) -> Path:
+    """One M10 launch and wait for either the baseline or the candidate."""
+    wait = permit.start(lambda timeout: runtime.start_drc(gds, out_dir, timeout))
+    try:
+        report, rc = wait()
+        if rc != 0 or not report.is_file():
+            raise RuntimeError(f"drc exit {rc}, report present={report.is_file()}")
+    except BaseException as wrong:
+        permit.fail(_named(wrong))
+        raise
+    permit.complete()
+    return report
 
 
 def install_checks(
@@ -88,6 +106,10 @@ def install_problem(checks: Sequence[InstallCheck]) -> str:
     """Why the measured installation is not the frozen one, or "" when it is."""
     if not checks:
         return "no installation was measured"
+    if tuple((item.system, item.phase) for item in checks) not in (
+        (("H", "before"),), (("H", "before"), ("H", "after")),
+    ):
+        return "expected a repair installation measurement before running"
     issues = [
         f"{check.system}:{check.phase} {issue}"
         for check in checks
@@ -144,13 +166,31 @@ def _named(wrong: BaseException) -> str:
     return f"{type(wrong).__name__}: {message}"
 
 
+T = TypeVar("T")
+
+
+class SanityLaunch:
+    """Put the M10 start boundary around process creation, before waiting."""
+
+    def __init__(self, permit: Permit) -> None:
+        self._permit = permit
+        self.attempted = False
+        self.started = False
+
+    def __call__(self, launch: Callable[[float | None], Callable[[], T]]) -> T:
+        self.attempted = True
+        wait = self._permit.start(launch)
+        self.started = True
+        return wait()
+
+
 def booked_sanity(
     ledger: Ledger,
     charge: Charge,
     *,
     event_id: str,
     input_digest: str,
-    call: Callable[[], SanityCheck],
+    call: Callable[[SanityLaunch], SanityCheck],
     ready: Callable[[], str] | None = None,
 ) -> SanityOutcome:
     """Run one sanity check inside one M10 ``sanity`` permit.
@@ -175,18 +215,31 @@ def booked_sanity(
     if ready is not None:
         try:
             why = ready()
-        except (Exception, SystemExit) as wrong:
+        except BaseException as wrong:
             permit.cancel(f"the launch check failed: {_named(wrong)}")
+            if not isinstance(wrong, (Exception, SystemExit)):
+                raise
             return SanityOutcome(None, f"sanity was not launched: {_named(wrong)}")
         if why:
             permit.cancel(why)
             return SanityOutcome(None, f"sanity was not launched: {why}")
+    start = SanityLaunch(permit)
     try:
-        check = permit.start(lambda timeout: call())
-    except BudgetExhausted as exc:
-        return SanityOutcome(None, f"sanity did not start: {exc}")
-    except (Exception, SystemExit) as wrong:
-        return SanityOutcome(None, f"sanity did not start: {_named(wrong)}")
+        check = call(start)
+    except BaseException as wrong:
+        reason = _named(wrong)
+        if start.started:
+            permit.fail(reason)
+        elif not start.attempted:
+            permit.cancel(reason)
+        if not isinstance(wrong, (Exception, SystemExit)):
+            raise
+        phase = "failed after launch" if start.started else "did not start"
+        return SanityOutcome(None, f"sanity {phase}: {reason}")
+    if not start.started:
+        if not start.attempted:
+            permit.cancel(check.reason or "no process")
+        return SanityOutcome(None, "sanity did not start: " + check.reason)
     if check.status != "PASSED":
         permit.fail(check.reason or check.status)
         return SanityOutcome(check, "")
@@ -199,11 +252,33 @@ def booked_sanity(
     return SanityOutcome(check, "")
 
 
+def _sanity_id(charge: Charge, revision: str) -> str:
+    return f"{charge.event_id}.r{revision}.sanity"
+
+
 def formal_verification(
-    parent: BlockParent, candidate: BlockCandidate, context: BlockContext
+    parent: BlockParent, candidate: BlockCandidate, context: BlockContext, charge: Charge,
 ) -> Verification:
     """D10's evidence gate: the verification the loop sees, checked, not hand-built."""
-    return verify_block(parent, candidate, context).verification
+    result = verify_block(parent, candidate, context).verification
+    if result.status == "VERIFIED" and context.sanity.status == "PASSED":
+        # D10 checks aggregate charges. Repeated GDS bytes do not transfer
+        # payment from another attempt, task or draft.
+        expected = replace(
+            charge, resource="sanity", purpose="sanity",
+            event_id=_sanity_id(charge, candidate.revision),
+            input_digest=candidate.gds_sha256,
+        )
+        if not any(
+            event.request == expected and event.state == "completed"
+            for event in context.ledger.events
+        ):
+            return Verification(
+                status="UNVERIFIED", reason="missing candidate sanity accounting",
+                parent_digest=parent.digest, revision=candidate.revision,
+                parent_facts=result.parent_facts, candidate_facts=None,
+            )
+    return result
 
 
 @dataclass(frozen=True)
@@ -279,12 +354,25 @@ def block_objects(
 @dataclass
 class _ParentState:
     parent: Parent
-    official: OfficialReport
     index: ScriptIndex
     script_text: str
-    script_sha256: str | None
-    verification_id: str
     block_parent: BlockParent
+
+
+@dataclass(frozen=True)
+class BlockEvidence:
+    """One attempted draft, including calls that stopped before D10."""
+
+    draft_digest: str
+    script_sha256: str | None
+    gds_sha256: str | None
+    integrity: bool
+    sanity: SanityCheck | None
+    sanity_problem: str
+    routes: RouteCheck | None
+    official: OfficialReport | None
+    verification: Verification | None
+    failures: tuple[str, ...]
 
 
 @dataclass
@@ -335,7 +423,6 @@ class BlockBackend:
         routes: RouteRequirement,
         runtime: BlockRuntime,
         work_root: Path,
-        normalizer: Normalizer | None = None,
         prefix: str = "verify",
     ) -> None:
         problem = install_problem(installs)
@@ -359,19 +446,12 @@ class BlockBackend:
         self.runtime = runtime
         self.work_root = work_root
         self._prefix = prefix
-        self._normalizer: Normalizer = normalizer or (
-            lambda raw, script, case: normalize_block(raw, script, case, parser)
-        )
-        self._parent = BlockParent(
+        original = BlockParent(
             digest=orig_gds_sha,
             gds_sha256=orig_gds_sha,
             script_sha256=assets.entries["layout_script"].sha256,
             verification_id=opening.report.verification_id,
             report=official_open,
-        )
-        self.parent_facts = tuple(
-            MarkerFact(rule, key, mult)
-            for rule, key, mult in official_open.positions
         )
         self.opening_calls = 0
         self._prepared: dict[str, _Prepared] = {}
@@ -379,14 +459,22 @@ class BlockBackend:
         self._parents: dict[str, _ParentState] = {
             orig_gds_sha: _ParentState(
                 parent=opening.parent,
-                official=official_open,
                 index=index,
                 script_text=script_text,
-                script_sha256=assets.entries["layout_script"].sha256,
-                verification_id=opening.report.verification_id,
-                block_parent=self._parent,
+                block_parent=original,
             )
         }
+
+    def evidence(self) -> tuple[BlockEvidence, ...]:
+        """Snapshot without triggering any further tool calls."""
+        return tuple(
+            BlockEvidence(
+                item.key, item.script_sha, item.gds_sha, item.integrity,
+                item.sanity, item.sanity_problem, item.routes, item.official,
+                item.verification, tuple(item.failures),
+            )
+            for item in self._prepared.values()
+        )
 
     # -- R11's Tools ----------------------------------------------------
     def opening(self) -> Opening:
@@ -397,35 +485,65 @@ class BlockBackend:
         return self._prepare(candidate).settled
 
     def check(self, candidate: Candidate) -> Verification:
+        """Standalone callers book their own check. R11 already holds its slot."""
         prepared = self._prepare(candidate)
-        if prepared.verification is None:
-            prepared.verification = self._formal(candidate, prepared)
+        if prepared.verification is not None:
+            return prepared.verification
+        prepared.verification = self._formal(candidate, prepared, None)
         return prepared.verification
 
+    def check_with_permit(self, candidate: Candidate, permit: Permit) -> Verification:
+        key = draft_identity(candidate.draft)
+        request = permit.request
+        expected = replace(
+            self.charge, resource="drc", purpose="formal", input_digest=key,
+            event_id=request.event_id,
+        )
+        if request != expected or not permit.belongs_to(self.ledger):
+            permit.cancel("foreign DRC request")
+            raise ValueError("wrong ledger, task or draft in DRC request")
+        prepared = self._prepared.get(key)
+        if prepared is None or self._bound_parent(candidate) is None:
+            permit.cancel("no prepared draft")
+            raise ValueError("formal check before preparation")
+        if prepared.verification is not None:
+            permit.cancel("already checked")
+            return prepared.verification
+        result = self._formal(candidate, prepared, permit)
+        prepared.verification = result
+        return result
+
     def read_back(self, candidate: Candidate, verification: Verification) -> Opening:
-        prepared = self._prepare(candidate)
+        prepared = self._prepared.get(draft_identity(candidate.draft))
         if (
-            prepared.gds_sha is None
+            prepared is None
+            or self._bound_parent(candidate) is None
+            or verification != prepared.verification
+            or verification.status != "VERIFIED"
+            or verification.hard_status != "PASSED"
+            or verification.parent_digest != candidate.parent.digest
+            or prepared.report is None
+            or prepared.gds_path is None
+            or prepared.gds_sha is None
             or prepared.official is None
             or prepared.script_path is None
             or prepared.script_sha is None
+            or _sha(prepared.gds_path) != prepared.gds_sha
+            or _sha(prepared.script_path) != prepared.script_sha
+            or not verification.report_path
+            or _sha(Path(verification.report_path)) != prepared.report.report_sha256
         ):
-            raise RuntimeError("the candidate was not materialized")
-        report = prepared.report or initial_report(
-            prepared.official, f"{self._prefix}-readback-{prepared.gds_sha[:12]}"
-        )
-        prepared.report = report
+            raise RuntimeError("the candidate does not match its verification")
+        report = prepared.report
+        self._gds_by_sha[prepared.gds_sha] = prepared.gds_path
         parent = Parent(prepared.gds_sha, candidate.draft.objects)
         text = prepared.script_path.read_text()
         self._parents.setdefault(
             prepared.gds_sha,
             _ParentState(
                 parent=parent,
-                official=prepared.official,
                 index=parse_script(text),
                 script_text=text,
-                script_sha256=prepared.script_sha,
-                verification_id=report.verification_id,
                 block_parent=BlockParent(
                     digest=prepared.gds_sha,
                     gds_sha256=prepared.gds_sha,
@@ -457,9 +575,21 @@ class BlockBackend:
                     reason="no image is known for this parent",
                 )
             source, status = known, "DELIVERED"
+        state = self._parents.get(parent.digest)
+        data = source.read_bytes()
+        if (
+            state is None or state.parent != parent
+            or report.verification_id != state.block_parent.verification_id
+            or report.report_sha256 != state.block_parent.report.raw_sha256
+            or sha256(data).hexdigest() != parent.digest
+        ):
+            return Delivered(
+                status="INVALID", digest="", report_sha256=None,
+                reason="the parent, report and image do not agree",
+            )
         out.mkdir(parents=True, exist_ok=True)
         target = out / "final.gds"
-        target.write_bytes(Path(source).read_bytes())
+        target.write_bytes(data)
         return Delivered(
             status=status,
             digest=_sha(target),
@@ -468,15 +598,24 @@ class BlockBackend:
         )
 
     # -- preparation: authorized edit, render, read-back, booked sanity, routes
+    def _bound_parent(self, candidate: Candidate) -> _ParentState | None:
+        state = self._parents.get(candidate.draft.parent_digest)
+        return state if state is not None and state.parent == candidate.parent else None
+
     def _prepare(self, candidate: Candidate) -> _Prepared:
         key = draft_identity(candidate.draft)
+        state = self._bound_parent(candidate)
+        if state is None:
+            return _Prepared(key=key, failures=["unknown or mismatched parent"])
         if key in self._prepared:
             return self._prepared[key]
         prepared = _Prepared(key=key)
         self._prepared[key] = prepared
-        state = self._parents.get(candidate.parent.digest)
-        if state is None:
-            prepared.failures.append(f"unknown parent: {candidate.parent.digest}")
+        if self.ledger.balance("sanity").remaining <= 0:
+            prepared.failures.append("no sanity budget before render")
+            return prepared
+        if self.ledger.balance("drc").remaining <= 0 or self.ledger.remaining_seconds <= 0:
+            prepared.failures.append("no formal budget before render")
             return prepared
         parent_objects = state.parent.objects
         draft_objects = candidate.draft.objects
@@ -497,15 +636,15 @@ class BlockBackend:
         dx = new.bounds.x0 - old.bounds.x0
         prepared.name, prepared.dx = name, dx
         prepared.authorized = (
-            old.editable
-            and not old.protected
+            may_edit(old)
             and replace(old, bounds=new.bounds) == new
             and (new.bounds.x1 - new.bounds.x0) == (old.bounds.x1 - old.bounds.x0)
-            and (new.bounds.y1 - new.bounds.y0) == (old.bounds.y1 - old.bounds.y0)
+            and (new.bounds.y0, new.bounds.y1) == (old.bounds.y0, old.bounds.y1)
             and dx != 0
         )
         if not prepared.authorized:
             prepared.failures.append("the edit is not an authorized horizontal move")
+            return prepared
         try:
             self._materialize(candidate, prepared, old, state)
         except Exception as exc:
@@ -575,8 +714,7 @@ class BlockBackend:
             return
         prepared.gds_path = gds_path
         prepared.gds_sha = _sha(gds_path)
-        self._gds_by_sha[prepared.gds_sha] = gds_path
-        readback_ok = self._top_boxes(gds_path) == Counter(
+        readback_ok = self._top_boxes(gds_path, index) == Counter(
             (
                 shape.layer,
                 shape.datatype,
@@ -589,16 +727,19 @@ class BlockBackend:
         )
         if not readback_ok:
             prepared.failures.append("the rendered GDS does not match the draft")
+            return
         outcome = booked_sanity(
             self.ledger,
             self.charge,
-            event_id=f"{self.charge.event_id}.r{candidate.draft.revision}.sanity",
+            event_id=_sanity_id(self.charge, candidate.draft.revision),
             input_digest=prepared.gds_sha,
-            call=lambda: run_sanity(
+            call=lambda start: run_sanity(
                 self.assets,
                 SanityCandidate(script_path, gds_path),
                 workdir / "sanity",
-                run=self.runtime.sanity,
+                run=lambda command: start(
+                    lambda timeout: self.runtime.start_sanity(command, timeout)
+                ),
             ),
             ready=lambda: ""
             if script_path.is_file() and gds_path.is_file()
@@ -606,34 +747,29 @@ class BlockBackend:
         )
         prepared.sanity = outcome.check
         prepared.sanity_problem = outcome.problem
+        prepared.integrity = True
+        prepared.settled = frozenset({"authorization", "integrity"})
+        if outcome.check is None or outcome.check.status != "PASSED" or outcome.problem:
+            return
+        prepared.settled |= {"protection"}
         candidate_index = parse_script(script_path.read_text())
+        if self.ledger.remaining_seconds <= 0:
+            prepared.failures.append("no time for route comparison")
+            return
         routes = route_check(index, candidate_index, self.routes_requirement)
         prepared.routes = routes
-        settled: set[Condition] = set()
-        if prepared.authorized:
-            settled.add("authorization")
-        if (
-            outcome.check is not None
-            and outcome.check.status == "PASSED"
-            and not outcome.problem
-        ):
-            settled.add("protection")
-        if readback_ok:
-            settled.add("integrity")
-        if routes.status == "PASSED":
-            settled.add("connectivity")
-        prepared.integrity = readback_ok
-        prepared.settled = frozenset(
-            name for name in CONDITIONS if name in settled
-        )
+        if routes.commit_allowed:
+            prepared.settled |= {"connectivity"}
 
     @staticmethod
-    def _top_boxes(gds_path: Path) -> Counter[tuple[int, int, int, int, int, int]]:
+    def _top_boxes(gds_path: Path, index: ScriptIndex) -> Counter[tuple[int, int, int, int, int, int]]:
         import klayout.db as db
 
         layout = db.Layout()
         layout.read(str(gds_path))
         top = layout.top_cell()
+        if top.name != index.top_cell or layout.dbu != index.dbu:
+            raise ValueError("the GDS top cell or DBU differs from the script")
         boxes: Counter[tuple[int, int, int, int, int, int]] = Counter()
         for li in layout.layer_indexes():
             info = layout.get_info(li)
@@ -653,20 +789,27 @@ class BlockBackend:
         return boxes
 
     # -- the formal check: through D10's verify_block, never hand-built ---
-    def _formal(self, candidate: Candidate, prepared: _Prepared) -> Verification:
+    def _formal(
+        self, candidate: Candidate, prepared: _Prepared, permit: Permit | None
+    ) -> Verification:
         revision = candidate.draft.revision
+        state = self._bound_parent(candidate)
+        parent_facts = None if state is None else tuple(
+            MarkerFact(*position) for position in state.block_parent.report.positions
+        )
 
         def unverified(reason: str) -> Verification:
+            if permit is not None:
+                permit.cancel(reason)
             return Verification(
                 status="UNVERIFIED",
                 reason=reason,
                 parent_digest=candidate.parent.digest,
                 revision=revision,
                 candidate_facts=None,
-                parent_facts=self.parent_facts,
+                parent_facts=parent_facts,
             )
 
-        state = self._parents.get(candidate.parent.digest)
         if state is None:
             return unverified(f"unknown parent: {candidate.parent.digest}")
         if (
@@ -683,11 +826,23 @@ class BlockBackend:
         routes = prepared.routes
         if routes is None:
             return unverified("missing route evidence")
+        if not routes.commit_allowed or sanity.status != "PASSED":
+            return unverified(sanity.reason or routes.reason or "missing hard checks")
         workdir = prepared.script_path.parent
-        report_path, rc = self.runtime.drc(prepared.gds_path, workdir / "drc")
-        if rc != 0 or not report_path.is_file():
-            return unverified(f"drc exit {rc}")
-        official = self._normalizer(report_path, prepared.script_path, self.assets.case)
+        if permit is None:
+            request = replace(
+                self.charge, resource="drc", purpose="formal",
+                event_id=f"{self.charge.event_id}.r{revision}.drc",
+                input_digest=draft_identity(candidate.draft),
+            )
+            try:
+                permit = reserve(self.ledger, request)
+            except BudgetExhausted as exc:
+                return unverified(str(exc))
+        report_path = run_drc(self.runtime, permit, prepared.gds_path, workdir / "drc")
+        official = normalize_block(
+            report_path, prepared.script_path, self.assets.case, self.parser
+        )
         prepared.official = official
         if official.status != "OK":
             return Verification(
@@ -696,13 +851,11 @@ class BlockBackend:
                 parent_digest=candidate.parent.digest,
                 revision=revision,
                 candidate_facts=None,
-                parent_facts=self.parent_facts,
+                parent_facts=parent_facts,
             )
         assert prepared.gds_sha is not None and prepared.script_sha is not None
-        prepared.report = initial_report(
-            official, f"{self._prefix}-readback-{prepared.gds_sha[:12]}"
-        )
         verification_id = f"{self._prefix}-check-{prepared.gds_sha[:12]}"
+        prepared.report = initial_report(official, verification_id)
         block_candidate = BlockCandidate(
             status="LOCKED",
             reason="",
@@ -734,5 +887,4 @@ class BlockBackend:
             ledger=self.ledger,
             extraction=self.routes_requirement.extraction(),
         )
-        return formal_verification(state.block_parent, block_candidate, context)
-
+        return formal_verification(state.block_parent, block_candidate, context, self.charge)

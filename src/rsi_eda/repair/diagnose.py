@@ -15,7 +15,7 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from typing import Literal, Protocol, TypeVar, cast
+from typing import Literal, Protocol, TypeVar, cast, runtime_checkable
 
 from rsi_eda.actor.dispatch import Binding, Context, ToolChannel, Workspace
 from rsi_eda.actor.interpreter import Exchange, Limits as ProgramLimits
@@ -71,6 +71,19 @@ class Tools(Protocol):
     def check(self, candidate: Candidate) -> Verification: ...
 
     def read_back(self, candidate: Candidate, verification: Verification) -> Opening: ...
+
+
+@runtime_checkable
+class MeteredTools(Protocol):
+    """A process-backed check consumes R11's reservation at actual launch."""
+
+    @property
+    def ledger(self) -> Ledger: ...
+
+    @property
+    def charge(self) -> Charge: ...
+
+    def check_with_permit(self, candidate: Candidate, permit: Permit) -> Verification: ...
 
 
 class Actor(Protocol):
@@ -327,8 +340,11 @@ def diagnose(
     otherwise, and after an acceptance the targets are located again on the
     new report. The Runtime proposes no repair of its own. Nothing a model,
     a program or the backend does makes this raise; only a backend that
-    cannot even open the layout does, there being nothing to report on.
+    cannot open the layout or has conflicting ledger bindings does.
     """
+    if isinstance(tools, MeteredTools):
+        if tools.ledger is not budget.ledger or tools.charge != budget.charge:
+            raise ValueError("backend ledger or charge does not match the repair task")
     opening = tools.opening()
     work = Workspace(opening.parent, opening.report, opening.rules, bounds=opening.bounds)
     rounds: list[Round] = []
@@ -526,7 +542,15 @@ def diagnose(
         if isinstance(held, str):
             work.reopen()
             return progress(held)
-        verification, why = _ran(held, lambda: tools.check(candidate))
+        verification: Verification | None
+        if isinstance(tools, MeteredTools):
+            try:
+                verification = tools.check_with_permit(candidate, held)
+                why = ""
+            except (Exception, SystemExit) as wrong:
+                verification, why = None, _said(wrong)
+        else:
+            verification, why = _ran(held, lambda: tools.check(candidate))
         if verification is None or why:
             work.reopen()
             came = why or "it answered nothing that is a verification"

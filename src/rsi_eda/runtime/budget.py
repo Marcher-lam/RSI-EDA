@@ -185,6 +185,10 @@ class Permit:
     _ledger: Ledger
     request: Charge
 
+    def belongs_to(self, ledger: Ledger) -> bool:
+        """Identify the issuing scope, even if another scope saw the same charge."""
+        return self._ledger is ledger
+
     def start(self, launch: Callable[[float | None], T]) -> T:
         """Charge once, then launch outside the lock with the remaining seconds.
 
