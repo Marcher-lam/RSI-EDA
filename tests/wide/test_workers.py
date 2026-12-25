@@ -129,8 +129,8 @@ def recorded_edit(trace: AdmissionTrace, role: str, kind: str, delta: int) -> tu
     }
     source = f"edit({role!r}, {kind!r}, {delta})\nverify()"
     return trace.slot.pick.seed.task_id, Answer(raw=json.dumps({
-        "program": source, "edit": edit, "submit": True,
-    }), usage={"tokens": 19})
+        "program": source, "edit": edit, "references": [], "submit": True,
+    }, separators=(",", ":")), usage={"tokens": 19})
 
 
 def test_wide_no_commit(tmp_path: Path) -> None:
@@ -495,6 +495,8 @@ def test_isolated_worker_no_commit(tmp_path: Path) -> None:
 
     plan, traces, actor = worker_pair(tmp_path)
     assert [[s.revision for s in t.steps] for t in traces] == [[0], [0, 1]]
+    assert traces[1].steps[0].result.reason.endswith("missing_marker")
+    assert all(step.attempt_id == 0 for trace in traces for step in trace.steps)
     actor = replace(actor, responses=(
         recorded_edit(traces[0], "right", "translate_x", 5),
         recorded_edit(traces[1], "i0001_pad", "move_right", 4),
@@ -515,6 +517,14 @@ def test_isolated_worker_no_commit(tmp_path: Path) -> None:
     for i, doc in enumerate(rows):
         assert sha256(results[i].path.read_bytes()).hexdigest() == results[i].digest
         assert doc["accepted"] is False and doc["submission"] == "SIMULATED"
+        # The positive control must fit the same constrained wire shape as a live proposal.
+        request = doc["decision"]["request"]
+        shown = request["messages"][1]["content"]
+        assert request["grammar"] == actor.route.request(shown).grammar
+        assert json.loads(shown)["edge_index"]
+        raw = doc["decision"]["response"]
+        assert json.loads(raw).get("references") == []
+        assert json.dumps(json.loads(raw), separators=(",", ":")) == raw
         assert doc["isolation"]["reaped"] and doc["isolation"]["uid"] == 65534
         assert doc["lock"]["worker_id"] == doc["isolation"]["worker_id"]
         assert doc["lock"]["draft"] == doc["preview"]["draft_digest"]
@@ -726,3 +736,118 @@ def test_filtered_entry_cannot_supply_a_miss_question(tmp_path: Path, monkeypatc
     row = json.loads(second.path.read_bytes())
     assert row["query"]["rejections"] and row["query"]["pending"]
     assert second.status == "UNVERIFIED" and row["spent"]["api"] == 0 and row["decision"] is None
+
+
+def test_visible_undirected_edges(tmp_path: Path) -> None:
+    from rsi_eda.wide.workers import run_isolated_records
+
+    plan, traces, actor = worker_pair(tmp_path)
+    rows = run_isolated_records(plan, traces, actor, workers=2)
+    for i, row in enumerate(rows):
+        ready = traces[i].ready
+        assert ready and row.status == "STOPPED"
+        archive = json.loads(row.path.read_bytes())
+        request = archive["decision"]["request"]
+        shown = request["messages"][1]["content"]
+        view = json.loads(shown)
+        assert view["targets"] == [f"{t.rule}@{t.key}" for t in ready.parent.policy.targets]
+        assert "edge_index" in view
+        index = view["edge_index"]
+        assert sum(len(roles) for edges in index.values() for roles in edges.values()) == sum(
+            len(obj["points"]) for obj in view["objects"])
+        assert request["digest"] == actor.route.request(shown).digest
+        assert archive["snapshot"] == plan.previous.snapshot_digest
+        assert rows[1-i].task_id not in shown and str(tmp_path) not in shown
+        assert ("i0001_pad" in request["grammar"]) == bool(i)
+        if not i:
+            assert index["20/0"]["((17, 0), (17, 16))"] == ["right"]  # closing edge
+            assert "i0001_pad" not in shown
+            continue
+        assert index["20/0"]["((12, 0), (12, 12))"] == ["wall"]
+        assert index["20/0"]["((17, 0), (17, 12))"] == ["i0001_pad"]  # reversed
+        assert index["20/0"]["((90, 17), (90, 40))"] == ["i0002_pad"]
+        assert "((17, 0), (17, 11))" not in index["20/0"]
+        pads = [obj for obj in view["objects"] if obj["source"] == "VIA_dev/pad"]
+        assert [p["role"] for p in pads] == ["i0001_pad", "i0002_pad"]
+        assert pads[0]["path"][0]["rotation"] == 1 and pads[1]["path"][0]["mirror"]
+        assert "right" not in request["grammar"].replace("move_right", "")
+
+
+def test_edge_index_preserves_ambiguity_and_layers() -> None:
+    from rsi_eda.wide.signature import Feature
+    from rsi_eda.wide.workers import visible_edge_index
+
+    shape = Feature("strip", "A", "N", 8, 0, ((-4, 3), (5, 3), (5, 8), (-4, 8)))
+    other = replace(shape, role="peer", points=tuple(reversed(shape.points)))
+    repeated = replace(shape, role="fold", points=((-4, 3), (5, 3), (-4, 3), (0, 8), (-4, 3)))
+    features = (shape, other, repeated, replace(shape, role="mark", datatype=2),
+                replace(shape, role="pad", layer=9))
+    index = visible_edge_index(features)
+    assert index == visible_edge_index(tuple(reversed(features)))
+    assert set(index) == {"8/0", "8/2", "9/0"}
+    shared = "((-4, 3), (5, 3))"
+    assert index["8/0"][shared] == ["fold", "fold", "peer", "strip"]
+    assert index["8/2"][shared] == ["mark"] and index["9/0"][shared] == ["pad"]
+    assert index["8/0"]["((-4, 3), (-4, 8))"] == ["peer", "strip"]
+    assert "((-4, 3), (5, 8))" not in index["8/0"]  # diagonal between non-neighbors
+    assert "((-4, 3), (-4, 3))" not in index["8/0"]
+    assert visible_edge_index(()) == {}
+
+
+def test_second_task_settles_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Release the first API answer only after the second worker returns its archive."""
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from hashlib import sha256
+    from threading import Event
+    from typing import Any
+    from rsi_eda.wide.workers import TaskArchive, run_isolated_records
+
+    plan, traces, actor = worker_pair(tmp_path)
+    gate = Barrier(2, timeout=3)
+    start = RecordedService.start
+    submit = ThreadPoolExecutor.submit
+    second_done = Event()
+    finished: list[TaskArchive] = []
+
+    def completed(job: Future[Any]) -> None:
+        result = job.result()
+        if isinstance(result, TaskArchive):
+            finished.append(result)
+            if result.task_id == "w-000002":
+                second_done.set()
+
+    def observe(pool: ThreadPoolExecutor, *args: Any, **kwargs: Any) -> Future[Any]:
+        job = submit(pool, *args, **kwargs)
+        job.add_done_callback(completed)
+        return job
+
+    def overlapping(service: RecordedService, request: Request,
+                    timeout: float | None) -> Callable[[], Answer]:
+        answer = start(service, request, timeout)
+        gate.wait()
+        if json.loads(request.messages[-1].content)["task_id"] == "w-000001":
+            def wait() -> Answer:
+                assert second_done.wait(3)
+                second, = finished
+                assert second.status == "STOPPED"
+                assert sha256(second.path.read_bytes()).hexdigest() == second.digest
+                return answer()
+            return wait
+        return answer
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", observe)
+    monkeypatch.setattr(RecordedService, "start", overlapping)
+    rows = run_isolated_records(plan, traces, actor, 2)
+    assert finished == list(reversed(rows))
+    assert [row.status for row in rows] == ["STOPPED", "STOPPED"]
+    order = [e.request.task_id for e in actor.accounts.group.events
+             if e.request.resource == "api" and e.state == "completed"]
+    assert order == ["w-000002", "w-000001"]
+    assert [row.task_id for row in rows] == list(reversed(order))
+    for i, row in enumerate(rows):
+        sealed = json.loads(row.path.read_bytes())
+        assert sealed["spent"] == dict(api=1, drc=2+i, measure=0, program=0, preview=0, sanity=0)
+        assert [s["revision"] for s in sealed["steps"]] == list(range(i+1))
+        ledger = actor.accounts.tasks[i]
+        assert ledger.events == tuple(e for e in actor.accounts.group.events if e.request.task_id == row.task_id)
+    print("worker order", [r.task_id for r in finished], "API order", order, "settled", [row.task_id for row in rows])

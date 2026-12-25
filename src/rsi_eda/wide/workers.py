@@ -37,6 +37,7 @@ from rsi_eda.wide.mechanism_backend import Action, _evidence, box, edit_mechanis
 from rsi_eda.wide.transfer_backend import TransferEnvironment, edit_transfer
 from rsi_eda.wide.allocation import BatchPlan, Funds, plan_batch
 from rsi_eda.wide.explore import CellProposals
+from rsi_eda.wide.signature import Feature
 
 
 @dataclass(frozen=True)
@@ -282,6 +283,24 @@ def _guidance(found: Retrieval, locked: Binding) -> dict[str, object]:
     return visible
 
 
+def visible_edge_index(features: tuple[Feature, ...]) -> dict[str, dict[str, list[str]]]:
+    """Index full, undirected top-level DBU segments. Each occurrence keeps its role."""
+    index: dict[str, dict[str, list[str]]] = {}
+    for feature in features:
+        edges = index.setdefault(f"{feature.layer}/{feature.datatype}", {})
+        points = feature.points
+        for i, end in enumerate(points):
+            start = points[i - 1]  # Include the closing edge.
+            if start == end:
+                continue
+            segment = (start, end) if start < end else (end, start)
+            edges.setdefault(str(segment), []).append(feature.role)
+    for edges in index.values():
+        for roles in edges.values():
+            roles.sort()
+    return index
+
+
 def _visible(initial: Initial, found: Retrieval, locked: Binding) -> str:
     parent, env = initial.parent, initial.env
     return json.dumps({
@@ -289,6 +308,7 @@ def _visible(initial: Initial, found: Retrieval, locked: Binding) -> str:
         "targets": [f"{t.rule}@{t.key}" for t in parent.policy.targets],
         "rule": asdict(env.rule), "dbu_pm": parent.scene.dbu_pm,
         "objects": [asdict(f) for f in parent.scene.features],
+        "edge_index": visible_edge_index(parent.scene.features),
         "max_delta": env.max_delta, "bounds": asdict(env.bounds),
         "guidance": _guidance(found, locked),
     }, sort_keys=True)
