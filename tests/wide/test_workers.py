@@ -1,0 +1,340 @@
+"""Local recordings only. No model, live route, official deck or delivery."""
+import json
+from dataclasses import replace
+from pathlib import Path
+from threading import Barrier
+from collections.abc import Callable
+
+import pytest
+
+from rsi_eda.actor.session import Answer, Request
+from rsi_eda.memory.binding import BindingRequest
+from rsi_eda.memory.genesis import initialize
+from rsi_eda.memory.objects import ObjectStore
+from rsi_eda.memory.revision import FactRegistry
+from rsi_eda.memory.snapshot import SnapshotRef
+from rsi_eda.runtime.budget import Ledger
+from rsi_eda.wide.admission import AdmissionTrace, admit_slot
+from rsi_eda.wide.allocation import BatchPlan
+from rsi_eda.wide.workers import RecordedActor, RecordedService, run_admitted
+
+from .test_admission import cases
+
+
+def batch(root: Path, *, block_second: bool = False, remote: bool = False, api: int = 1, text: bool = False, subinterval: bool = False) -> tuple[
+    BatchPlan, tuple[AdmissionTrace, AdmissionTrace], RecordedActor,
+]:
+    plan, a, b = cases(root)
+    if subinterval:
+        goal = a.binding.goal
+        assert goal.interval
+        a = replace(a, binding=replace(a.binding, goal=replace(goal, interval=replace(goal.interval, lo=1))))
+    if remote:
+        from rsi_eda.wide.catalog import register_template
+        from rsi_eda.wide.transfer import Binding
+
+        cell = b.binding
+        assert isinstance(cell, Binding)
+        copies = cell.material.copies
+        material = replace(cell.material, copies=(*copies[:2], replace(copies[2], dx=90, dy=50)))
+        source = replace(cell.template.source, material_digest=material.digest)
+        policy = replace(cell.permissions, development=(source,))
+        template = register_template(cell.template.spec, source, policy)
+        cell.registry.sources = (a.binding.template.source, source)
+        b = replace(b, binding=replace(cell, material=material, template=template, permissions=policy))
+    if api != 1:
+        from rsi_eda.wide.allocation import plan_batch
+        from rsi_eda.wide.explore import CellProposals
+
+        demands = tuple(replace(d, cost=replace(d.cost, api=api)) for d in plan.policy.demands)
+        policy_with_api = replace(plan.policy, demands=demands)
+        cells = CellProposals(tuple(d.cell for d in demands), (), plan.archive)
+        plan = plan_batch(plan.previous, cells, policy_with_api, plan.remaining)
+        a = replace(a, pick=plan.selected[0])
+        b = replace(b, pick=plan.selected[1])
+    facts = FactRegistry({}, frozenset({a.binding.rule.digest}))
+    memory = root / "memory"
+    library = initialize(memory, "runtime-publisher", facts)
+    snapshot = SnapshotRef(library.snapshot_id, library.snapshot_sha256)
+    request = BindingRequest("repair", facts, snapshot_ref=snapshot, expected_commit=library.genesis_commit_id)
+    if text:
+        request = with_text(ObjectStore(memory), library.genesis_commit_id, a.binding.rule.digest)
+    assert request.snapshot_ref and request.expected_commit
+    plan = replace(plan, previous=replace(plan.previous, commit=request.expected_commit,
+                                         snapshot_digest=request.snapshot_ref.sha256))
+    group = Ledger("batch", {"api": 2, "program": 2, "drc": 7, "measure": 4}, seconds=30)
+
+    def task(name: str, drc: int) -> Ledger:
+        return Ledger(name, {"api": 1, "program": 1, "drc": drc, "measure": 2},
+                      parent=group, seconds=30, api_timeout=5)
+
+    first = admit_slot(a, (), plan, task("one", 3))
+    second = admit_slot(b, (first,), plan, task("two", 0 if block_second else 4))
+    assert first.ready and bool(second.ready) != block_second
+    responses = tuple((p.seed.task_id, Answer(raw='{"stop":"end of recording"}',
+                                              usage={"tokens": 7})) for p in plan.selected)
+    return plan, (first, second), RecordedActor(request, ObjectStore(memory), responses)
+
+
+def test_wide_session_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan, traces, actor = batch(tmp_path)
+    gate = Barrier(2, timeout=3)
+    calls: list[tuple[RecordedService, Request]] = []
+    start = RecordedService.start
+
+    def overlapping(service: RecordedService, request: Request,
+                    timeout: float | None) -> Callable[[], Answer]:
+        calls.append((service, request))
+        gate.wait()
+        if "i0001_pad" in request.messages[-1].content:
+            raise RuntimeError("controlled task failure")
+        return start(service, request, timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RecordedService, "start", overlapping)
+        archives = run_admitted(plan, traces, actor, workers=2)
+    assert len(calls) == 2 and calls[0][0] is not calls[1][0]
+    assert [a.task_id for a in archives] == ["w-000001", "w-000002"]
+    assert [a.status for a in archives] == ["STOPPED", "UNVERIFIED"]
+    assert archives[0].path.parent != archives[1].path.parent
+    for i, archive in enumerate(archives):
+        saved = json.loads(archive.path.read_bytes())
+        assert saved["snapshot"] == plan.previous.snapshot_digest
+        assert saved["query"]["status"] == "miss" and saved["query"]["queries_used"] == 1
+        messages = saved["decision"]["request"]["messages"]
+        assert [m["role"] for m in messages] == ["system", "user"]
+        shown = messages[-1]["content"]
+        assert archive.task_id in shown and archives[1-i].task_id not in shown
+        assert ("i0001_pad" in shown) == bool(i)
+        assert not any(s in shown for s in ("baseline", "reference", "patch", "answer", "seed",
+                                             "previous_failure", str(tmp_path)))
+        for trace in traces:
+            assert trace.ready and trace.ready.sample.baseline.gds_sha256 not in shown
+        assert saved["spent"]["api"] == 1 and saved["online_calls"] == 0
+        assert all(e["request"]["task_id"] == archive.task_id for e in saved["events"])
+
+    plan, traces, actor = batch(tmp_path / "blocked", block_second=True)
+    result = run_admitted(plan, traces, actor, workers=2)
+    assert [a.status for a in result] == ["STOPPED", "NOT_ADMITTED"]
+    refused = json.loads(result[1].path.read_bytes())
+    assert refused["decision"] is None and refused["spent"]["api"] == 0
+
+
+def recorded_edit(trace: AdmissionTrace, role: str, kind: str, delta: int) -> tuple[str, Answer]:
+    assert trace.ready
+    target = trace.ready.parent.policy.targets[0]
+    edit = {
+        "target": f"{target.rule}@{target.key}", "checkpoint": "gap on the parent marker",
+        "parameters": {role + ".delta": "LOCAL.S.1 spacing adjustment in DBU"},
+        "expected": "increase local separation", "recheck": ["spacing", "remote placements"],
+    }
+    source = f"edit({role!r}, {kind!r}, {delta})\nverify()"
+    return trace.slot.pick.seed.task_id, Answer(raw=json.dumps({
+        "program": source, "edit": edit, "submit": True,
+    }), usage={"tokens": 19})
+
+
+def test_wide_no_commit(tmp_path: Path) -> None:
+    from hashlib import sha256
+
+    plan, traces, actor = batch(tmp_path, remote=True)
+    actor = replace(actor, responses=(
+        recorded_edit(traces[0], "right", "translate_x", 5),
+        recorded_edit(traces[1], "i0001_pad", "move_right", 4),
+    ))
+    originals = []
+    for trace in traces:
+        assert trace.ready
+        parent = trace.ready.parent.report
+        originals.append((parent.gds.read_bytes(), parent.report.read_bytes()))
+    results = run_admitted(plan, traces, actor, workers=2)
+    assert [a.status for a in results] == ["SIMULATED_PASS", "REJECTED"]
+    for i, archive in enumerate(results):
+        initial = traces[i].ready
+        assert initial
+        parent = initial.parent.report
+        assert (parent.gds.read_bytes(), parent.report.read_bytes()) == originals[i]
+        assert sha256(archive.path.read_bytes()).hexdigest() == archive.digest
+        saved = json.loads(archive.path.read_bytes())
+        assert saved["submission"] == "SIMULATED" and saved["accepted"] is False
+        assert saved["decision"]["decision"]["submit"] is True
+        assert saved["decision"]["usage"] == {"tokens": 19} and saved["online_calls"] == 0
+        assert saved["verification"]["parent_gds_sha256"] == parent.gds_sha256
+        assert saved["verification"]["hard_status"] == "PASSED"
+        assert saved["spent"] == {"api": 1, "program": 1, "drc": 3+i, "measure": 1-i,
+                                  "sanity": 0, "preview": 0}
+        assert saved["candidate"]["charge"]["task_id"] == archive.task_id
+        assert saved["candidate"]["charge"]["revision"] == i
+        assert saved["candidate"]["gds_sha256"] == sha256(Path(saved["candidate"]["gds"]).read_bytes()).hexdigest()
+        assert saved["candidate"]["gds_sha256"] != parent.gds_sha256
+        assert saved["candidate"]["report_sha256"] == sha256(Path(saved["candidate"]["report"]).read_bytes()).hexdigest()
+        assert all(e["request"]["task_id"] == archive.task_id for e in saved["events"])
+        verdict = saved["verdict"]
+        if i:
+            assert verdict["reason"] == "new_location" and verdict["added"] == 1
+            assert verdict["retained"] == 1 and verdict["decision"] == "REJECTED"
+        else:
+            assert verdict["decision"] == "ADVANCE" and verdict["task_complete"]
+            assert verdict["removed"] == 1 and verdict["added"] == 0
+
+
+def test_explicit_snapshot_and_ledger_only(tmp_path: Path) -> None:
+    plan, traces, actor = batch(tmp_path)
+    request = actor.request
+    assert request.snapshot_ref
+    for wrong in (
+        replace(request, mode="acceptance"), replace(request, snapshot_ref=None),
+        replace(request, snapshot_ref=replace(request.snapshot_ref, snapshot_id="8"*64)),
+        replace(request, expected_commit="d"*64), replace(request, allow_empty_fallback=True),
+        replace(request, retrieval_strategy="future"), replace(request, view_id="subset"),
+    ):
+        with pytest.raises(ValueError, match="snapshot"):
+            run_admitted(plan, traces, replace(actor, request=wrong), 2)
+    with pytest.raises(ValueError, match="plan"):
+        run_admitted(plan, traces, actor, 3)
+    first, second = traces
+    assert first.ready and second.ready
+    swapped = replace(first.ready, env=replace(first.ready.env, ledger=Ledger("other", {"api": 1})))
+    with pytest.raises(ValueError, match="ledger"):
+        run_admitted(plan, (replace(first, ready=swapped), second), actor, 1)
+    assert not any((t.slot.binding.out / "worker").exists() for t in traces)
+    assert first.ready.env.ledger.balance("api").charged == 0
+
+
+def test_private_output_conflict_preserves_sibling(tmp_path: Path) -> None:
+    plan, traces, actor = batch(tmp_path)
+    taken = traces[1].slot.binding.out / "worker"
+    taken.mkdir()
+    original = taken / "archive.json"
+    original.write_bytes(b"existing evidence")
+    results = run_admitted(plan, traces, actor, 2)
+    assert results[0].status == "STOPPED" and results[0].path.is_file()
+    assert results[1].status == "UNVERIFIED"
+    assert results[1].path != original and original.read_bytes() == b"existing evidence"
+    assert json.loads(results[1].path.read_bytes())["spent"]["api"] == 0
+
+
+def test_reserved_api_before_actor(tmp_path: Path) -> None:
+    plan, traces, actor = batch(tmp_path, api=0)
+    results = run_admitted(plan, traces, actor, workers=1)
+    assert [r.status for r in results] == ["UNVERIFIED", "UNVERIFIED"]
+    for row in results:
+        saved = json.loads(row.path.read_bytes())
+        assert saved["spent"]["api"] == 0 and saved["decision"] is None
+        assert "budget" in saved["error"]
+
+
+def with_text(store: ObjectStore, parent: str, bundle: str) -> BindingRequest:
+    """A local development fixture from the L23 test registry, before batch opening."""
+    from hashlib import sha256
+    from typing import TYPE_CHECKING
+
+    if TYPE_CHECKING:
+        from memory.test_binding import POLICY, PUBLISHER, _fact, _registry, _review, _revision
+    else:
+        from tests.memory.test_binding import POLICY, PUBLISHER, _fact, _registry, _review, _revision
+    from rsi_eda.memory.commit import CommitRequest, commit_decision
+    from rsi_eda.memory.g3 import review_claims
+    from rsi_eda.memory.history import read_pointer
+    from rsi_eda.memory.learn import Proposal
+    from rsi_eda.memory.request import identify_request
+    from rsi_eda.memory.revision import revision_to_bytes
+
+    registry = replace(_registry(), rule_bundles=frozenset({bundle}))
+    base = _revision("exp-000001", claim="Inspect the editable spacing contributor")
+    revision = replace(base, match=replace(base.match, topology="via", rule_bundle=bundle))
+    fact = replace(_fact("evidence-00001"), rule_bundle=bundle, interval=(0, 16))
+    evidence = _review(fact)
+    proposal = Proposal(admitted=True, operation="add", reason="fixture", task_id="task-001",
+                        run_id="run-1", revision=1, scope="via", prohibitions=(), recheck=("gap",),
+                        citations=("evidence-00001",), claims=(), calls=1, budget=1, view_id="view-001")
+    request = CommitRequest(
+        identity=identify_request("event-1", proposal, parent, evidence), publisher=PUBLISHER,
+        policy=POLICY, registry=registry, proposal=proposal, evidence=evidence, revision=revision,
+        candidate_digest=sha256(revision_to_bytes(revision)).hexdigest(),
+    )
+    result = commit_decision(store, request, parent, review_claims(proposal, evidence, None))
+    assert result.status == "PUBLISHED"
+    pointer = read_pointer(store)
+    return BindingRequest("repair", registry, snapshot_ref=SnapshotRef(pointer.snapshot_id, pointer.sha256),
+                          expected_commit=pointer.commit_id)
+
+
+def test_frozen_text_requires_parent_observation(tmp_path: Path) -> None:
+    plan, traces, actor = batch(tmp_path, text=True)
+    pointer = tmp_path / "memory/current.json"
+    before = pointer.read_bytes()
+    one, two = run_admitted(plan, traces, actor, 2)
+    flat, cell = (json.loads(a.path.read_bytes()) for a in (one, two))
+    assert flat["query"]["status"] == "hit"
+    assert flat["observations"]["gap_dbu"] == 5
+    assert flat["spent"]["measure"] == 1 and flat["query"]["budget_left"] == 0
+    assert cell["query"]["status"] == "miss" and cell["query"]["rejections"]
+    for row, visible in ((flat, True), (cell, False)):
+        sent = row["decision"]["request"]["messages"][-1]["content"]
+        assert ("Inspect the editable spacing contributor" in sent) == visible
+    assert pointer.read_bytes() == before
+
+
+def test_worker_seals_evidence_and_refuses_nonliteral_program(tmp_path: Path) -> None:
+    from hashlib import sha256
+
+    plan, traces, actor = batch(tmp_path, remote=True)
+    task, answer = recorded_edit(traces[0], "right", "translate_x", 5)
+    content = json.loads(answer.raw)
+    content["program"] = "edit('right', 'translate_x', 4+1)\nverify()"
+    actor = replace(actor, responses=((task, Answer(raw=json.dumps(content))),
+                                    recorded_edit(traces[1], "i0001_pad", "move_right", 4)))
+    first, second = run_admitted(plan, traces, actor, 2)
+    flat, cell = (json.loads(a.path.read_bytes()) for a in (first, second))
+    assert first.status == "UNVERIFIED" and "literal" in flat["error"]
+    assert flat["spent"]["drc"] == 2 and flat["spent"]["program"] == 1
+    assert second.status == "REJECTED"
+    for row in (flat, cell):
+        assert row["mode"] == "wide" and row["binding_mode"] == "repair"
+        assert row["parent"]["gds_sha256"] == row["query"]["target"]["parent_digest"]
+        assert row["reserved"]["candidate"] == 1
+        for path, digest in row["artifacts"].items():
+            assert sha256(Path(path).read_bytes()).hexdigest() == digest
+    assert {"verification.json", "projection.json", "admission-v1-t0.json"} <= {
+        Path(p).name for p in cell["artifacts"]
+    }
+    assert cell["verdict"]["delta"]["added"][0]["count"] == 1
+
+
+def test_lost_admission_does_not_cancel_sibling(tmp_path: Path) -> None:
+    plan, traces, actor = batch(tmp_path)
+    second = traces[1]
+    identity = second.slot.binding.out / "admission-v1-t0.json"
+    identity.rename(identity.with_suffix(".lost"))
+    first, lost = run_admitted(plan, traces, actor, workers=2)
+    assert first.status == "STOPPED" and first.path.is_file()
+    assert lost.status == "UNSEALED" and not lost.digest and lost.error
+    assert second.ready and second.ready.env.ledger.balance("api").charged == 0
+
+
+def test_verification_alone_is_not_a_submission(tmp_path: Path) -> None:
+    plan, traces, actor = batch(tmp_path)
+    task, response = recorded_edit(traces[0], "right", "translate_x", 5)
+    body = json.loads(response.raw)
+    body.pop("submit")
+    actor = replace(actor, responses=((task, Answer(raw=json.dumps(body))), actor.responses[1]))
+    first, other = run_admitted(plan, traces, actor, 1)
+    row = json.loads(first.path.read_bytes())
+    assert first.status == "SIMULATED_PASS" and other.status == "STOPPED"
+    assert row["verdict"]["decision"] == "ADVANCE" and row["accepted"] is False
+    assert row["submission"] == "NOT_REQUESTED"
+
+
+def test_optional_observation_preserves_mandatory_measurement_budget(tmp_path: Path) -> None:
+    plan, traces, actor = batch(tmp_path, text=True, subinterval=True)
+    actor = replace(actor, responses=(recorded_edit(traces[0], "right", "translate_x", 5),
+                                      actor.responses[1]))
+    one, two = run_admitted(plan, traces, actor, 2)
+    row = json.loads(one.path.read_bytes())
+    assert one.status == "SIMULATED_PASS" and two.status == "STOPPED"
+    assert row["query"]["status"] == "miss" and not row["observations"]
+    assert row["spent"]["measure"] == 2
+    measured = [e["request"]["event_id"] for e in row["events"]
+                if e["state"] == "charged" and e["request"]["resource"] == "measure"]
+    assert [m.split("/")[-1] for m in measured] == ["original", "global"]
