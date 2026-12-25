@@ -93,3 +93,4 @@
   4. R99 不记初态检查的账——归属须 S0 定。
 - **R99 合入前还欠**：真实后端上的 AC1（独占输出目录里跑一次 `run_repair`，再对同一目录跑 `replay`，保留凭据）；R09–R11 与 R99 的跨解释器核实。
 - **下游因此卡住**：W00、W07、W99、E13 的直接依赖里有 R99；G06 的开门条件是 R99 与 L99 都已验收并合入。
+- **R99 合入补记（2026-12-25 晚）**：R99 返工后合入 main（`feature/g03-r99` 经 `integration/g03-on-02a0e4e`）。上面 should-fix 第 3 条（`ExperienceView` → `FrozenView`）与第 4 条（初态检查记账）已解决：视图改用 L22 `FrozenView`（构造函数与回放都以 `verify_frozen_view` 重核，只收空库视图）；初态检查归调用方基线（D12 `begin_block` 记一笔 `drc`），`Backend.opening()` 只读不记账，`run_repair` 的 `cost` 与 spend 只算本运行在账本上记的那些（账本可先有调用方的账）。R99 的 AC1 真实部分仍待 S0 授权的显式运行，记录标「待外部验证」；`doc/contracts.md` 未登记本组接口与隔离闸门仍留 S0。
