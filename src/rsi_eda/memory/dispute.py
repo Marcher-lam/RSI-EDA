@@ -54,11 +54,19 @@ class DisputeDecision:
     learn_coordination: bool = False
 
 
-def _credible(fact: EvidenceFact) -> bool:
+def credible(fact: EvidenceFact) -> bool:
     return (
         fact.hard_status in _CREDIBLE_HARD
         and fact.outcome not in _NON_CREDIBLE_OUTCOMES
     )
+
+
+def polarity(fact: EvidenceFact) -> Literal["positive", "negative", "none"]:
+    if _positive(fact):
+        return "positive"
+    if _negative(fact):
+        return "negative"
+    return "none"
 
 
 def _positive(fact: EvidenceFact) -> bool:
@@ -101,7 +109,7 @@ def _cited(
     return tuple(
         fact
         for fact in evidence.facts
-        if fact.evidence_id in refs and _credible(fact)
+        if fact.evidence_id in refs and credible(fact)
     )
 
 
