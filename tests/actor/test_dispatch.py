@@ -20,6 +20,7 @@ from rsi_eda.actor.interpreter import Limits as RunLimits
 from rsi_eda.actor.interpreter import execute
 from rsi_eda.actor.request import EditBasis
 from rsi_eda.core.geometry import Rect
+from rsi_eda.synthetic.pair import Grid
 from rsi_eda.repair.initial import MarkerView
 from rsi_eda.runtime.budget import Event, Ledger, Resource
 from rsi_eda.tools.expand import Candidate
@@ -1194,3 +1195,162 @@ def test_a_booking_says_which_geometry_it_looked_at() -> None:
     assert booked[0] == booked[1] == booked[3], booked
     assert len({booked[0], booked[2], booked[4]}) == 3, booked
     assert booked[4] == booked[5] == booked[6], booked
+
+
+_GRID = Grid(dbu_pm=1000, step=1, origin_x=0, origin_y=0, rounding="exact")
+_FLAT = (("B", "TOP", "rect"),)
+
+
+@pytest.fixture(scope="module")
+def isolated_runtime() -> None:
+    from rsi_eda.actor.isolated_worker import worker_available
+
+    if not worker_available():
+        pytest.skip("external evidence requires the pinned local R08 worker")
+
+
+@pytest.mark.usefixtures("isolated_runtime")
+def test_model_edit_lease_and_lock() -> None:
+    from rsi_eda.actor import dispatch as runtime
+    from rsi_eda.actor.request import Program
+    from rsi_eda.synthetic.pair import Grant
+
+    grant = Grant(owner="TOP", definition="rect", layer=71, datatype=3,
+                  action="translate_x", placements=("B",))
+    bound = replace(_BINDING, batch_id="batch", snapshot="c" * 64)
+    scope = runtime.EditScope(bound, (_BASIS.target,), (grant,), 5, _GRID, flat=_FLAT)
+    ledger = Ledger("task", {"preview": 1})
+    work = Workspace(Parent(_PARENT, _FOUR), _REPORT, _RULES)
+    ctx = Context(binding=bound, ledger=ledger, work=work, limits=_LIMITS, basis=_BASIS)
+    program = Program(source="d = 2 + 2\nedit('B', 'translate_x', d)\nverify()", basis=_BASIS)
+    ran = runtime.run_bound_edit(ctx, scope, program, _RUN)
+    assert ran.lock and ran.execution.isolation and ran.execution.isolation.reaped
+    assert ran.lock.worker_id == ran.execution.isolation.worker_id
+    assert ran.lock.binding == bound and ran.lock.grant == grant
+    assert (ran.lock.role, ran.lock.kind, ran.lock.delta) == ("B", "translate_x", 4)
+    assert work.locked and ran.lock.draft == draft_identity(work.locked.draft)
+    assert work.locked.draft.objects["B"].bounds == Rect(121, 0, 211, 18)
+    assert work.parent.objects["B"].bounds == Rect(117, 0, 207, 18)
+    assert ledger.balance("preview").completed == 1
+    assert all(e.request.task_id == bound.task_id and e.request.batch_id == "batch"
+               and e.request.purpose == "verify" for e in ledger.events)
+
+
+@pytest.mark.usefixtures("isolated_runtime")
+def test_model_edit_denies_stale_or_unisolated_and_late() -> None:
+    from rsi_eda.actor.dispatch import EditScope, run_bound_edit
+    from rsi_eda.actor.request import Program
+    from rsi_eda.synthetic.pair import Grant
+
+    bound = replace(_BINDING, batch_id="batch", snapshot="c" * 64)
+    grant = Grant(owner="TOP", definition="rect", layer=71, datatype=3,
+                  action="translate_x", placements=("B",))
+    scope = EditScope(bound, (_BASIS.target,), (grant,), 5, _GRID, flat=_FLAT)
+    edit = "edit('B', 'translate_x', 4)"
+    for binding, source, credits, cost in (
+        (bound, edit, 1, 0),
+        (bound, edit + "\nverify()\n" + edit, 1, 1),
+        (bound, edit + "\nverify()\nrun_experience('unknown', [])", 1, 1),
+        (bound, edit + "\nverify()", 0, 0),
+        (replace(bound, snapshot="x"), edit, 1, 0),
+        (replace(bound, task_id="other"), edit, 1, 0),
+        (replace(bound, parent_digest="new"), edit, 1, 0),
+        (bound, edit + "\n" + edit, 1, 0),
+        (bound, "verify()", 1, 0),
+    ):
+        work = Workspace(Parent(_PARENT, _FOUR), _REPORT, _RULES)
+        ledger = Ledger("task", {"preview": credits}, seconds=0 if source == edit and binding == bound else 10)
+        ctx = Context(binding=binding, ledger=ledger, work=work, limits=_LIMITS,
+                      basis=_BASIS, edits=True)
+        program = Program(source=source, basis=_BASIS if "edit" in source else None)
+        ran = run_bound_edit(ctx, scope, program, _RUN)
+        assert not ran.lock and ran.execution.program.outcome == "REFUSED", ran
+        assert len(work.attempts) <= 1 and ledger.balance("preview").charged == cost
+        assert work.parent.objects["B"].bounds == Rect(117, 0, 207, 18)
+        if source == edit:
+            assert not work.attempts
+        if cost:
+            assert work.locked and work.locked.draft is work.draft
+        else:
+            assert not work.locked
+    legacy = Context(binding=bound, ledger=ledger, work=work, limits=_LIMITS,
+                     basis=_BASIS, edits=True)
+    assert dispatch(legacy, Call(tool="edit", arguments=("B", "right", 4))).outcome == "refused"
+    assert not work.attempts
+
+
+@pytest.mark.usefixtures("isolated_runtime")
+def test_model_source_edge_all_placements() -> None:
+    from rsi_eda.actor.dispatch import EditScope, run_bound_edit
+    from rsi_eda.actor.request import Program
+    from rsi_eda.synthetic.pair import Grant
+    from rsi_eda.wide.transfer import Copy, Hierarchy, Member, map_hierarchy
+
+    from rsi_eda.block.permissions import BlockPolicy
+
+    policy = BlockPolicy(frozenset({(20, 251)}), "VIA")
+    source = "BLOCK_LOCKED_LAYERS = [(20, 251)]\nVIA_CELL_PREFIX = 'VIA'"
+    binding = replace(_BINDING, batch_id="batch", snapshot="d" * 64)
+    for fault in ("d05", "stale", "", "protected", "partial", "delta", "source", "bounds", "missing"):
+        layer, datatype = (71, 3) if fault == "d05" else (20, 0)
+        pad = Member("VIA", "pad", layer, datatype, ((0, 0), (12, 0), (12, 14), (0, 14)))
+        wall = Member("TOP", "wall", 20, 0, ((0, 0), (2, 0), (2, 2), (0, 2)))
+        cut = Member("VIA", "cut", 21, 0, ((4, 4), (8, 4), (8, 8), (4, 8)))
+        hierarchy = Hierarchy("TOP", 1000, (pad, wall) if fault == "d05" else (pad, wall, cut),
+                              (Copy("VIA", 1, False, 40, 0), Copy("VIA", 0, True, 90, 40)), ())
+        mapping = map_hierarchy(hierarchy)
+        grant = Grant(owner="VIA", definition="pad", action="move_edge", layer=layer,
+                      datatype=datatype, placements=("B", "remote"))
+        scope = EditScope(binding, (_BASIS.target,), (grant,), 5, _GRID, placements=mapping,
+                          policy=policy, policy_source=source)
+        a = ObjectView("B", layer, datatype, Rect(26, 0, 40, 12), "VIA/pad", "i0001", editable=True)
+        b = ObjectView("remote", layer, datatype, Rect(90, 26, 102, 40), "VIA/pad", "i0002",
+                       editable=True, protected=fault == "protected")
+        if fault == "stale":
+            b = replace(b, bounds=Rect(90, 25, 102, 40))
+        objects = {"B": a, "remote": b}
+        work = Workspace(Parent(_PARENT, objects), _REPORT, _RULES,
+                         bounds=Rect(0, 0, 120, 40 if fault == "bounds" else 50))
+        ctx = Context(binding=binding, ledger=Ledger("task", {"preview": 1}), work=work,
+                      limits=_LIMITS, basis=_BASIS)
+        chosen = scope
+        if fault == "partial":
+            chosen = replace(scope, grants=(replace(grant, placements=("B",)),))
+        if fault == "source":
+            chosen = replace(scope, grants=(replace(grant, owner="other"),))
+        if fault == "missing":
+            chosen = replace(scope, placements=None)
+        step = 6 if fault == "delta" else 4
+        program = Program(source=f"edit('B', 'move_right', {step})\nverify()", basis=_BASIS)
+        result = run_bound_edit(ctx, chosen, program, _RUN)
+        if fault:
+            assert not result.lock and not work.attempts and not ctx.ledger.events, fault
+        else:
+            assert result.lock and work.locked, result
+            assert work.locked.draft.objects["B"].bounds == Rect(26, 0, 44, 12)
+            assert work.locked.draft.objects["remote"].bounds == Rect(90, 26, 102, 44)
+        assert work.parent.objects == {"B": a, "remote": b}
+
+
+@pytest.mark.usefixtures("isolated_runtime")
+def test_model_rejects_wrong_flat_identity() -> None:
+    from rsi_eda.actor.dispatch import EditScope, run_bound_edit
+    from rsi_eda.actor.request import Program
+    from rsi_eda.synthetic.pair import Grant
+
+    bound = replace(_BINDING, batch_id="batch", snapshot="c" * 64)
+    correct = Grant(owner="TOP", definition="rect", layer=71, datatype=3,
+                    action="translate_x", placements=("B",))
+    for grant, obj in (
+        (replace(correct, owner="other"), _FOUR["B"]),
+        (replace(correct, definition="via"), _FOUR["B"]),
+        (replace(correct, placements=("B", "B")), _FOUR["B"]),
+        (correct, replace(_FOUR["B"], instance="i0001")),
+    ):
+        scope = EditScope(bound, (_BASIS.target,), (grant,), 5, _GRID, flat=_FLAT)
+        work = Workspace(Parent(_PARENT, {**_FOUR, "B": obj}), _REPORT, _RULES)
+        ledger = Ledger("task", {"preview": 1})
+        ctx = Context(binding=bound, ledger=ledger, work=work, limits=_LIMITS, basis=_BASIS)
+        program = Program(source="edit('B','translate_x',4)\nverify()", basis=_BASIS)
+        ran = run_bound_edit(ctx, scope, program, _RUN)
+        assert not ran.lock and not work.attempts and not ledger.events

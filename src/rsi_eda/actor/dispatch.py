@@ -24,7 +24,12 @@ from types import MappingProxyType
 from typing import Any, Protocol, cast
 
 from rsi_eda.actor.interpreter import Answer, Channel, Reply
-from rsi_eda.actor.request import EditBasis
+from rsi_eda.actor.interpreter import Limits as ProgramLimits
+from rsi_eda.actor.isolated_worker import Execution, active_worker, execute_isolated
+from rsi_eda.actor.request import EditBasis, Program
+from rsi_eda.synthetic.pair import Grant, Grid
+from rsi_eda.block.permissions import BlockAction, BlockPolicy, authorize_block
+from rsi_eda.block.placement import EdgeRef, PlacementMap
 from rsi_eda.core.geometry import Interval, Rect
 from rsi_eda.gates.locations import Location
 from rsi_eda.repair.initial import InitialReport
@@ -144,6 +149,8 @@ class Binding:
     attempt_id: int
     event_id: str
     parent_digest: str
+    batch_id: str | None = None
+    snapshot: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("run_id", "task_id", "event_id", "parent_digest"):
@@ -413,6 +420,7 @@ def _paid(
                 resource=resource,
                 run_id=binding.run_id,
                 task_id=binding.task_id,
+                batch_id=binding.batch_id,
                 revision=binding.revision,
                 attempt_id=binding.attempt_id,
                 event_id=f"{binding.event_id}#{context.calls}",
@@ -531,7 +539,8 @@ def _walk(context: Context, tool: str) -> ToolReply:
     )
 
 
-def _verify(context: Context, given: Mapping[str, Any]) -> ToolReply:
+def _verify(context: Context, given: Mapping[str, Any],
+            live: Callable[[], bool] | None = None) -> ToolReply:
     work = context.work
     draft = work.draft
     if draft is None:
@@ -543,6 +552,8 @@ def _verify(context: Context, given: Mapping[str, Any]) -> ToolReply:
     def locked(found: object) -> ToolReply:
         # The candidate is what the Runtime verifies. The program is told that
         # its draft is locked, and nothing of what the preview saw.
+        if live and (not live() or work.draft is not draft or work.parent is not parent):
+            return ToolReply(outcome="refused", reason="expired candidate")
         work._lock(Candidate(parent, draft, cast(PreviewResult, found)))
         context.closed = True
         return ToolReply(
@@ -714,6 +725,8 @@ def dispatch(context: Context, call: Call) -> ToolReply:
             f"the accepted parent is {standing}",
         )
     if tool in _CLOSING:
+        if context.binding.batch_id is not None or context.binding.snapshot is not None:
+            return ToolReply(outcome="refused", reason="Wide requires a live isolated channel")
         if context.closed:
             return ToolReply(outcome="refused", reason=_STAGE_CLOSED)
         if context.work.locked is not None:
@@ -740,3 +753,169 @@ _HANDLERS: Mapping[str, Callable[[Context, Mapping[str, Any]], ToolReply]] = {
     "run_experience": _skill,
     "verify": _verify,
 }
+
+
+@dataclass(frozen=True)
+class EditScope:
+    """Runtime intersection of template and task grants for one Wide attempt."""
+    binding: Binding
+    targets: tuple[str, ...]
+    grants: tuple[Grant, ...]
+    max_delta: int
+    grid: Grid
+    flat: tuple[tuple[str, str, str], ...] = ()
+    placements: PlacementMap | None = None
+    policy: BlockPolicy | None = None
+    policy_source: str = ""
+
+
+@dataclass(frozen=True)
+class EditLock:
+    binding: Binding
+    worker_id: str
+    grant: Grant
+    role: str
+    kind: str
+    delta: int
+    draft: str
+
+
+@dataclass(frozen=True)
+class EditRun:
+    execution: Execution
+    lock: EditLock | None
+
+
+def _project(scope: EditScope, work: Workspace, role: str, kind: str,
+             delta: int) -> tuple[Grant, dict[str, ObjectView]]:
+    obj = work.objects[role]
+    group = {k: v for k, v in work.objects.items()
+             if k == role or (obj.source and obj.source == v.source)}
+    action = "move_edge" if scope.placements else kind
+    grants = [g for g in scope.grants if g.action == action and len(g.placements) == len(group)
+              and set(g.placements) == set(group)
+              and (g.layer, g.datatype) == (obj.layer, obj.datatype)]
+    if len(grants) != 1 or any(not may_edit(v) or v.polygon for v in group.values()):
+        raise ValueError("no complete placement grant")
+    grant = grants[0]
+    if kind not in ("translate_x", "move_right", "move_left"):
+        raise ValueError("unknown action")
+    moved: dict[str, ObjectView] = {}
+    r = obj.bounds
+    if scope.placements is None:
+        if (role, grant.owner, grant.definition) not in scope.flat:
+            raise ValueError("wrong material identity")
+        if len(group) != 1 or obj.instance is not None:
+            raise ValueError("shared edits require a placement map")
+        new = Rect(r.x0 + (0 if kind == "move_right" else delta), r.y0,
+                   r.x1 + (0 if kind == "move_left" else delta), r.y1)
+        moved[role] = replace(obj, bounds=new)
+    else:
+        if kind == "translate_x" or obj.source != f"{grant.owner}/{grant.definition}":
+            raise ValueError("wrong definition or action")
+        x = r.x0 if kind == "move_left" else r.x1
+        edge = EdgeRef(obj.layer, obj.datatype, "x", x, r.y0, r.y1)
+        before = scope.placements.inverse_edge(edge)
+        if not scope.policy:
+            raise ValueError("missing source policy")
+        after = authorize_block(BlockAction("move_edge", edge=edge, delta=delta),
+                                scope.placements, scope.policy, scope.policy_source)
+        if (not before.source or after.source != before.source or not after.allowed
+                or (before.source.cell, before.source.polygon) != (grant.owner, grant.definition)
+                or len(after.affected) != len(group)):
+            raise ValueError("stale or ambiguous source edge")
+        for old, new_edge in zip(before.affected, after.affected, strict=True):
+            names = [k for k, v in group.items() if v.instance == old.instance]
+            if len(names) != 1 or old.instance != new_edge.instance or names[0] in moved:
+                raise ValueError("ambiguous placement")
+            key = names[0]
+            item = group[key]
+            bounds = item.bounds
+            originals = [p for p in scope.placements.projections
+                         if (p.instance, p.cell, p.polygon, p.layer, p.datatype)
+                         == (item.instance, grant.owner, grant.definition, item.layer, item.datatype)]
+            corners = {(x, y) for x in (bounds.x0, bounds.x1) for y in (bounds.y0, bounds.y1)}
+            if len(originals) != 1 or len(originals[0].vertices) != 4 or set(originals[0].vertices) != corners:
+                raise ValueError("stale placement geometry")
+            prev, now = old.edge, new_edge.edge
+            axis = prev.axis
+            low, high = (bounds.x0, bounds.x1) if axis == "x" else (bounds.y0, bounds.y1)
+            span = (bounds.y0, bounds.y1) if axis == "x" else (bounds.x0, bounds.x1)
+            if ((prev.layer, prev.datatype) != (item.layer, item.datatype)
+                    or (prev.lo, prev.hi) != span or prev.coord not in (low, high)
+                    or (role == key and (prev != edge or now.coord != x + delta))):
+                raise ValueError("placement mismatch")
+            side = axis + ("0" if prev.coord == low else "1")
+            moved[key] = replace(item, bounds=replace(bounds, **{side: now.coord}))
+    scope.grid.validate()
+    for key, value in moved.items():
+        scope.grid.check_rect(key, value.bounds)
+    area = work.bounds
+    if area and any(not (area.x0 <= v.bounds.x0 < v.bounds.x1 <= area.x1
+                         and area.y0 <= v.bounds.y0 < v.bounds.y1 <= area.y1) for v in moved.values()):
+        raise ValueError("outside edit bounds")
+    return grant, moved
+
+
+class _WideChannel:
+    """One edit and one paid lock. Neither the Python program nor a bool grants authority."""
+
+    def __init__(self, ctx: Context, scope: EditScope, program: Program) -> None:
+        self.ctx, self.scope, self.program = ctx, scope, program
+        self.action: EditLock | None = None
+
+    def live(self) -> bool:
+        binding = self.ctx.binding
+        return bool(self.ctx.ledger.remaining_seconds > 0 and active_worker(self, self.program.source)
+                    and binding == self.scope.binding and binding.batch_id and binding.batch_id.strip()
+                    and binding.snapshot and len(binding.snapshot) == 64
+                    and all(c in "0123456789abcdef" for c in binding.snapshot)
+                    and binding.parent_digest == self.ctx.work.parent.digest)
+
+    def call(self, name: str, arguments: tuple[object, ...],
+             keywords: Mapping[str, object]) -> ToolReply:
+        ctx, work = self.ctx, self.ctx.work
+        ctx.calls += 1
+        if not self.live():
+            return ToolReply(outcome="refused", reason="no live worker for this task")
+        if ctx.closed or work.locked or (name == "edit" and (work.draft or self.action)):
+            return ToolReply(outcome="refused", reason=_STAGE_CLOSED if ctx.closed else _LOCKED)
+        if name not in ("edit", "verify"):
+            return ToolReply(outcome="refused", reason="tool not granted in this phase")
+        given = _bind(name, Call(tool=name, arguments=arguments, keywords=keywords))
+        if isinstance(given, str):
+            return ToolReply(outcome="refused", reason=given)
+        if name == "verify":
+            if (not self.action or not work.draft or draft_identity(work.draft) != self.action.draft
+                    or self.action.worker_id != active_worker(self, self.program.source)):
+                return ToolReply(outcome="refused", reason="no matching isolated draft")
+            return _verify(ctx, given, self.live)
+        basis = self.program.basis
+        role, kind, dx = given["id"], given["side"], given["delta"]
+        shape = work.objects.get(role) if type(role) is str else None
+        if (not shape or not may_edit(shape) or not basis or ctx.basis != basis
+                or basis.target not in self.scope.targets or role + ".delta" not in basis.parameters
+                or type(dx) is not int or not 0 < abs(dx) <= self.scope.max_delta):
+            return ToolReply(outcome="refused", reason="outside declared edit")
+        try:
+            grant, moved = _project(self.scope, work, role, kind, dx)
+        except ValueError as exc:
+            return ToolReply(outcome="refused", reason=str(exc))
+        worker = active_worker(self, self.program.source)
+        if not worker or not self.live():
+            return ToolReply(outcome="refused", reason="no live grant")
+        draft = work._push({**work.objects, **moved})
+        self.action = EditLock(ctx.binding, worker, grant, role, kind, dx, draft_identity(draft))
+        return ToolReply(outcome="done", value={"revision": draft.revision, "moved": sorted(moved)})
+
+
+def run_bound_edit(ctx: Context, scope: EditScope, program: Program, limits: ProgramLimits) -> EditRun:
+    """Only a completed isolated program can return a candidate to the Wide backend."""
+    channel = _WideChannel(ctx, scope, program)
+    ran = execute_isolated(program.source, limits, channel)
+    locked, action = ctx.work.locked, channel.action
+    if (ran.program.outcome != "COMPLETED" or not ran.isolation or not ran.isolation.reaped
+            or not locked or not action or ran.isolation.worker_id != action.worker_id
+            or action.draft != draft_identity(locked.draft)):
+        return EditRun(ran, None)
+    return EditRun(ran, action)
