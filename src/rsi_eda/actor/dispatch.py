@@ -20,6 +20,7 @@ edit, the ledger having no quota for them.
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from hashlib import sha256
+from threading import Lock
 from types import MappingProxyType
 from typing import Any, Protocol, cast
 
@@ -33,7 +34,7 @@ from rsi_eda.block.placement import EdgeRef, PlacementMap
 from rsi_eda.core.geometry import Interval, Rect
 from rsi_eda.gates.locations import Location
 from rsi_eda.repair.initial import InitialReport
-from rsi_eda.runtime.budget import BudgetExhausted, Charge, Ledger, Resource, reserve
+from rsi_eda.runtime.budget import BudgetExhausted, Charge, Ledger, Permit, Resource, reserve
 from rsi_eda.tools.expand import Candidate
 from rsi_eda.tools.inspect import Context as InspectionContext
 from rsi_eda.tools.inspect import Cursor, ObjectView, inspect
@@ -396,6 +397,16 @@ def _looked_at(work: Workspace, limits: Limits) -> str:
     return sha256(f"{standing} {limits.digest}".encode()).hexdigest()
 
 
+def _charge(context: Context, resource: Resource, purpose: str) -> Charge:
+    binding = context.binding
+    return Charge(
+        resource=resource, run_id=binding.run_id, task_id=binding.task_id,
+        batch_id=binding.batch_id, revision=binding.revision, attempt_id=binding.attempt_id,
+        event_id=f"{binding.event_id}#{context.calls}", purpose=purpose,
+        input_digest=_looked_at(context.work, context.limits),
+    )
+
+
 def _paid(
     context: Context,
     purpose: str,
@@ -411,23 +422,8 @@ def _paid(
     before the call starts, the booking is cancelled and nothing is charged;
     if it runs out while the tool runs, the call failed.
     """
-    binding = context.binding
     try:
-        digest = _looked_at(context.work, context.limits)
-        permit = reserve(
-            context.ledger,
-            Charge(
-                resource=resource,
-                run_id=binding.run_id,
-                task_id=binding.task_id,
-                batch_id=binding.batch_id,
-                revision=binding.revision,
-                attempt_id=binding.attempt_id,
-                event_id=f"{binding.event_id}#{context.calls}",
-                purpose=purpose,
-                input_digest=digest,
-            ),
-        )
+        permit = reserve(context.ledger, _charge(context, resource, purpose))
     except BudgetExhausted as exc:
         return ToolReply(
             outcome="refused", reason=f"the task cannot pay for this call: {exc}"
@@ -540,7 +536,7 @@ def _walk(context: Context, tool: str) -> ToolReply:
 
 
 def _verify(context: Context, given: Mapping[str, Any],
-            live: Callable[[], bool] | None = None) -> ToolReply:
+            channel: "_WideChannel | None" = None) -> ToolReply:
     work = context.work
     draft = work.draft
     if draft is None:
@@ -552,7 +548,7 @@ def _verify(context: Context, given: Mapping[str, Any],
     def locked(found: object) -> ToolReply:
         # The candidate is what the Runtime verifies. The program is told that
         # its draft is locked, and nothing of what the preview saw.
-        if live and (not live() or work.draft is not draft or work.parent is not parent):
+        if channel and (not channel.live() or work.draft is not draft or work.parent is not parent):
             return ToolReply(outcome="refused", reason="expired candidate")
         work._lock(Candidate(parent, draft, cast(PreviewResult, found)))
         context.closed = True
@@ -566,6 +562,8 @@ def _verify(context: Context, given: Mapping[str, Any],
             reason="locked for the Runtime to verify",
         )
 
+    if channel:
+        return channel.paid_preview(parent, draft, locked)
     return _paid(
         context,
         "verify",
@@ -863,6 +861,51 @@ class _WideChannel:
     def __init__(self, ctx: Context, scope: EditScope, program: Program) -> None:
         self.ctx, self.scope, self.program = ctx, scope, program
         self.action: EditLock | None = None
+        self._guard = Lock()
+        self._closed = False
+        self._pending: Permit | None = None
+
+    def close(self) -> None:
+        # A slow host preview may outlive its worker. Seal its fee before W10 can archive.
+        with self._guard:
+            self._closed = True
+            if self._pending:
+                self._pending.fail("worker expired during preview")
+                self._pending = None
+
+    def paid_preview(self, parent: Parent, draft: Draft,
+                     answer: Callable[[object], ToolReply]) -> ToolReply:
+        ctx = self.ctx
+        charge = _charge(ctx, "preview", "verify")
+        with self._guard:
+            if self._closed or not self.live() or self._pending:
+                return ToolReply(outcome="refused", reason="no live preview grant")
+            try:
+                permit = reserve(ctx.ledger, charge)
+                run = permit.start(lambda _: preview)
+            except BudgetExhausted as exc:
+                return ToolReply(outcome="refused", reason=str(exc))
+            self._pending = permit
+        try:
+            found = run(parent, draft, ctx.limits)
+        except (Exception, SystemExit) as exc:
+            with self._guard:
+                if self._pending is permit:
+                    permit.fail(type(exc).__name__)
+                    self._pending = None
+            return _broke("in the preview", exc)
+        with self._guard:
+            if self._pending is not permit:
+                return ToolReply(outcome="failed", reason="preview already expired")
+            self._pending = None
+            if not self.live():
+                permit.fail("expired preview")
+                return ToolReply(outcome="failed", reason="expired preview")
+            try:
+                permit.complete()
+            except BudgetExhausted as exc:
+                return ToolReply(outcome="failed", reason=str(exc))
+            return _settled("in the preview", answer, found)
 
     def live(self) -> bool:
         binding = self.ctx.binding
@@ -889,7 +932,7 @@ class _WideChannel:
             if (not self.action or not work.draft or draft_identity(work.draft) != self.action.draft
                     or self.action.worker_id != active_worker(self, self.program.source)):
                 return ToolReply(outcome="refused", reason="no matching isolated draft")
-            return _verify(ctx, given, self.live)
+            return _verify(ctx, given, self)
         basis = self.program.basis
         role, kind, dx = given["id"], given["side"], given["delta"]
         shape = work.objects.get(role) if type(role) is str else None
@@ -912,7 +955,10 @@ class _WideChannel:
 def run_bound_edit(ctx: Context, scope: EditScope, program: Program, limits: ProgramLimits) -> EditRun:
     """Only a completed isolated program can return a candidate to the Wide backend."""
     channel = _WideChannel(ctx, scope, program)
-    ran = execute_isolated(program.source, limits, channel)
+    try:
+        ran = execute_isolated(program.source, limits, channel)
+    finally:
+        channel.close()
     locked, action = ctx.work.locked, channel.action
     if (ran.program.outcome != "COMPLETED" or not ran.isolation or not ran.isolation.reaped
             or not locked or not action or ran.isolation.worker_id != action.worker_id

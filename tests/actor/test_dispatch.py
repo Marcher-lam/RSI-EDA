@@ -1354,3 +1354,40 @@ def test_model_rejects_wrong_flat_identity() -> None:
         program = Program(source="edit('B','translate_x',4)\nverify()", basis=_BASIS)
         ran = run_bound_edit(ctx, scope, program, _RUN)
         assert not ran.lock and not work.attempts and not ledger.events
+
+
+@pytest.mark.usefixtures("isolated_runtime")
+def test_expired_preview_is_final_before_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event as Signal, current_thread, Thread
+    from rsi_eda.actor import dispatch as runtime
+    from rsi_eda.actor.request import Program
+    from rsi_eda.synthetic.pair import Grant
+    from rsi_eda.tools.preview import PreviewResult, preview as original
+
+    release = Signal()
+    callers: list[Thread] = []
+
+    def blocked(parent: Parent, draft: Draft, limits: Limits) -> PreviewResult:
+        callers.append(current_thread())
+        assert release.wait(10)
+        return original(parent, draft, limits)
+
+    monkeypatch.setattr(runtime, "preview", blocked)
+    bound = replace(_BINDING, batch_id="batch", snapshot="c" * 64)
+    grant = Grant(owner="TOP", definition="rect", layer=71, datatype=3,
+                  action="translate_x", placements=("B",))
+    scope = runtime.EditScope(bound, (_BASIS.target,), (grant,), 5, _GRID, flat=_FLAT)
+    ledger = Ledger("task", {"preview": 1}, seconds=20)
+    work = Workspace(Parent(_PARENT, _FOUR), _REPORT, _RULES)
+    ctx = Context(binding=bound, ledger=ledger, work=work, limits=_LIMITS, basis=_BASIS)
+    program = Program(source="edit('B', 'translate_x', 4)\nverify()", basis=_BASIS)
+    try:
+        ran = runtime.run_bound_edit(ctx, scope, program, replace(_RUN, seconds=1))
+        sealed = ledger.events
+        assert callers and ran.lock is None and ran.execution.isolation and ran.execution.isolation.reaped
+        assert [e.state for e in sealed] == ["reserved", "charged", "started", "failed"]
+    finally:
+        release.set()
+        for thread in callers:
+            thread.join(2)
+    assert not callers[0].is_alive() and ledger.events == sealed and work.locked is None
