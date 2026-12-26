@@ -1,9 +1,11 @@
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -157,6 +159,41 @@ def test_missing_external_report(tmp_path: Path) -> None:
     (pub.policy.archive.root / "evidence-00009/report").unlink()
     with pytest.raises(ValueError, match="evidence-00009/report"):
         restore_prefix(p.ref, p.digest)
+
+
+def test_prefix_semantic_tamper(tmp_path: Path) -> None:
+    from rsi_eda.wide.prefix import restore_prefix
+
+    decision, pub = sample(tmp_path)
+    p = seal_prefix(tmp_path / "prefix", (decision,), pub.store, pub.policy.registry)
+    original = json.loads(p.ref.read_bytes())
+
+    def check(name: str, mutate: Callable[[dict[str, Any]], object]) -> None:
+        variant = json.loads(json.dumps(original))
+        assert callable(mutate)
+        mutate(variant)
+        path = tmp_path / f"{name}.json"
+        path.write_bytes(json.dumps(variant, sort_keys=True, separators=(",", ":")).encode())
+        digest = sha256(path.read_bytes()).hexdigest()
+        with pytest.raises(ValueError, match="history|policy|unbound"):
+            restore_prefix(path, digest)
+
+    check("history", lambda state: state["batches"][0]["history"].update(outcomes=[]))
+    check(
+        "policy",
+        lambda state: (
+            state["batches"][0].pop("policy"),
+            state["batches"][0].update(reasons=[]),
+        ),
+    )
+    check(
+        "observations",
+        lambda state: state["batches"][0]["decisions"][0].update(
+            observations=["not in worker archive"],
+            query="not in worker archive",
+            provider_usage={"tokens": 9999},
+        ),
+    )
 
 
 def two_batches(tmp_path: Path, *, reset: bool = False) -> tuple[WideDecision, WideDecision, Publisher]:
