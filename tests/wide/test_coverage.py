@@ -268,3 +268,12 @@ def test_success_requires_completed_candidate(tmp_path: Path, fault: str) -> Non
         row["verification"]["candidate_digest"] = "0" * 64
     with pytest.raises(ValueError, match="candidate|digest|verdict|event"):
         summarize_batch(plan, (replace(ok, digest=seal(ok.path, row)), b))
+
+
+def test_reject_archives_from_different_runs(tmp_path: Path) -> None:
+    plan, (a, b) = pair(tmp_path)
+    first = stage(b.task_id, 0)
+    foreign = replace(first, charges=(replace(first.charges[0], run_id="other"),))
+    other = archived(tmp_path / "other", plan, 1, (foreign,))
+    with pytest.raises(ValueError, match="run"):
+        summarize_batch(plan, (a, other))

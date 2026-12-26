@@ -60,6 +60,7 @@ class TaskFacts:
     sent: bool
     completed: bool
     reference: bool | None
+    run_id: str
 
     @property
     def admitted(self) -> bool:
@@ -329,7 +330,7 @@ def _facts(plan: BatchPlan, pick: Pick, archive: TaskArchive) -> TaskFacts:
     if reference is not None and type(reference) is not bool:
         raise ValueError("invalid reference outcome")
     return TaskFacts(archive.task_id, pick.cell.cell_id, archive, tuple(steps), row["spent"],
-                     family, sent, complete, reference)
+                     family, sent, complete, reference, source["slot"]["binding"]["charge"]["run_id"])
 
 
 def summarize_batch(plan: BatchPlan, archives: tuple[TaskArchive, ...]) -> CoverageReport:
@@ -338,4 +339,7 @@ def summarize_batch(plan: BatchPlan, archives: tuple[TaskArchive, ...]) -> Cover
     if (len(by_id) != len(archives) or len(plan.selected) != len(archives)
             or set(by_id) != {p.seed.task_id for p in plan.selected}):
         raise ValueError("missing, repeated or unexpected task")
-    return CoverageReport(plan, tuple(_facts(plan, p, by_id[p.seed.task_id]) for p in plan.selected))
+    tasks = tuple(_facts(plan, p, by_id[p.seed.task_id]) for p in plan.selected)
+    if len({t.run_id for t in tasks}) > 1:
+        raise ValueError("archives from different runs")
+    return CoverageReport(plan, tasks)
