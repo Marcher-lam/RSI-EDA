@@ -2,13 +2,19 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Literal
 
 from rsi_eda.memory.evidence import EvidenceReview
 from rsi_eda.memory.objects import ObjectIdentity, ObjectPathError, identity_path
 from rsi_eda.memory.request import canonical_digest
-from rsi_eda.memory.revision import Revision, Status, revision_to_json
-from rsi_eda.memory.snapshot import Snapshot
+from rsi_eda.memory.revision import (
+    Revision,
+    Status,
+    revision_to_bytes,
+    revision_to_json,
+)
+from rsi_eda.memory.snapshot import Snapshot, manifest_bytes, snapshot_manifest
 
 ViewKind = Literal["empty", "text"]
 
@@ -99,6 +105,44 @@ def _check_snapshot_source(snapshot: Snapshot) -> None:
         raise ViewError(f"invalid snapshot identity: {exc}") from exc
     if snapshot.path != expected_path:
         raise ViewError("snapshot path does not match its identity")
+    seen: set[str] = set()
+    manifest_entries: list[dict[str, object]] = []
+    for entry in snapshot.entries:
+        if entry.experience_id in seen:
+            raise ViewError("snapshot has duplicate experience id")
+        seen.add(entry.experience_id)
+        try:
+            entry_path = identity_path(
+                ObjectIdentity("experience", entry.experience_id, entry.revision)
+            )
+        except ObjectPathError as exc:
+            raise ViewError(f"invalid snapshot entry identity: {exc}") from exc
+        if entry.path != entry_path:
+            raise ViewError("snapshot entry path does not match its identity")
+        value = entry.value
+        if (
+            value.experience_id != entry.experience_id
+            or value.revision != entry.revision
+        ):
+            raise ViewError("snapshot entry identity does not match its revision")
+        if sha256(revision_to_bytes(value)).hexdigest() != entry.sha256:
+            raise ViewError("snapshot entry content digest does not match its bytes")
+        manifest_entries.append(
+            {
+                "experience_id": entry.experience_id,
+                "revision": entry.revision,
+                "path": entry.path,
+                "sha256": entry.sha256,
+            }
+        )
+    manifest = snapshot_manifest(
+        parent_snapshot_id=snapshot.parent_snapshot_id,
+        entries=manifest_entries,
+    )
+    if manifest["snapshot_id"] != snapshot.snapshot_id:
+        raise ViewError("snapshot entries do not match its snapshot id")
+    if sha256(manifest_bytes(manifest)).hexdigest() != snapshot.sha256:
+        raise ViewError("snapshot manifest digest does not match the source snapshot")
 
 
 def _check_evidence(snapshot: Snapshot, evidence: EvidenceReview) -> None:

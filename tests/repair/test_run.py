@@ -25,8 +25,13 @@ from rsi_eda.actor.session import (
 from rsi_eda.core.geometry import Rect
 from rsi_eda.memory.evidence import EvidenceReview
 from rsi_eda.memory.objects import ObjectIdentity, identity_path
-from rsi_eda.memory.revision import Guidance, Match, Revision
-from rsi_eda.memory.snapshot import Snapshot, SnapshotEntry
+from rsi_eda.memory.revision import Guidance, Match, Revision, revision_to_bytes
+from rsi_eda.memory.snapshot import (
+    Snapshot,
+    SnapshotEntry,
+    manifest_bytes,
+    snapshot_manifest,
+)
 from rsi_eda.memory.view import FrozenView, ViewPolicy, export_view
 from rsi_eda.repair.diagnose import Opening, RepairBudget
 from rsi_eda.repair.initial import (
@@ -280,46 +285,61 @@ def _budget(**changes: object) -> RepairBudget:
 def _view(kind: Literal["empty", "text"] = "empty", entries: int = 0) -> FrozenView:
     """A frozen view L22 exports: an empty store, or a snapshot it excludes entries of.
 
-    The snapshot is built here rather than stored, so L08 does not verify it.
+    The snapshot is built here with a self-consistent manifest rather than
+    stored, so L08 storage verification is not needed.
     """
     rows: list[SnapshotEntry] = []
     for number in range(1, entries + 1):
         name = f"exp-{number:06d}"
+        value = Revision(
+            format_version=1,
+            experience_id=name,
+            revision=1,
+            previous_revision=None,
+            status="recommended",
+            match=Match(
+                rule_bundle="asap7-config-a",
+                physical_relation="spacing",
+                topology="same_net_overlapping_metal",
+                required_observations=(),
+            ),
+            guidance=Guidance(
+                claim="claim", procedure=("step",), recheck=("recheck",)
+            ),
+            skill_refs=(),
+            evidence_refs=(),
+            change_reason="first entry",
+        )
         rows.append(
             SnapshotEntry(
                 experience_id=name,
                 revision=1,
                 path=identity_path(ObjectIdentity("experience", name, 1)),
-                sha256="e" * 64,
-                value=Revision(
-                    format_version=1,
-                    experience_id=name,
-                    revision=1,
-                    previous_revision=None,
-                    status="recommended",
-                    match=Match(
-                        rule_bundle="asap7-config-a",
-                        physical_relation="spacing",
-                        topology="same_net_overlapping_metal",
-                        required_observations=(),
-                    ),
-                    guidance=Guidance(
-                        claim="claim", procedure=("step",), recheck=("recheck",)
-                    ),
-                    skill_refs=(),
-                    evidence_refs=(),
-                    change_reason="first entry",
-                ),
+                sha256=sha256(revision_to_bytes(value)).hexdigest(),
+                value=value,
             )
         )
+    manifest = snapshot_manifest(
+        parent_snapshot_id=None,
+        entries=[
+            {
+                "experience_id": row.experience_id,
+                "revision": row.revision,
+                "path": row.path,
+                "sha256": row.sha256,
+            }
+            for row in rows
+        ],
+    )
+    snapshot_id = cast(str, manifest["snapshot_id"])
     snapshot = Snapshot(
         format_version=1,
-        snapshot_id="snap-view",
+        snapshot_id=snapshot_id,
         parent_snapshot_id=None,
         entries=tuple(rows),
         skills=(),
-        path=identity_path(ObjectIdentity("snapshot", "snap-view")),
-        sha256="a" * 64,
+        path=identity_path(ObjectIdentity("snapshot", snapshot_id)),
+        sha256=sha256(manifest_bytes(manifest)).hexdigest(),
     )
     return export_view(
         snapshot,
@@ -922,7 +942,7 @@ def test_the_view_is_the_empty_one_l22_exported(tmp_path: Path) -> None:
     assert (held["view_id"], held["kind"], held["source_snapshot_id"]) == (
         view.view_id,
         "empty",
-        "snap-view",
+        view.source_snapshot_id,
     )
     assert held["excluded"] == [
         ["exp-000001", 1, "empty view policy excludes all experiences"]
@@ -958,8 +978,8 @@ def test_what_the_record_holds(tmp_path: Path) -> None:
     assert record["view"] == {
         "view_id": view.view_id,
         "kind": "empty",
-        "source_snapshot_id": "snap-view",
-        "source_snapshot_sha256": "a" * 64,
+        "source_snapshot_id": view.source_snapshot_id,
+        "source_snapshot_sha256": view.source_snapshot_sha256,
         "policy_version": "1",
         "permitted_revisions": [],
         "entries": [],
