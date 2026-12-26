@@ -303,8 +303,8 @@ def test_keep_parent(tmp_path: Path) -> None:
 
     delivery = finalize(state, tmp_path / "delivery-a")
 
-    assert delivery.status == "DELIVERED" and delivery.outcome == "REPAIRED"
-    assert not delivery.recorded_success and delivery.task_outcome == "PARTIAL"
+    assert delivery.status == "DELIVERED" and delivery.task_outcome == "PARTIAL"
+    assert not delivery.recorded_success
     assert delivery.accepted_event_id == "accept-a"
     assert delivery.gds_sha256 == accepted_bound.sha256
     assert delivery.gds_sha256 == sha256(accepted_bytes).hexdigest()
@@ -403,7 +403,7 @@ def test_corrupt_final(tmp_path: Path) -> None:
     )
     clean_delivery: Delivery = finalize(clean, tmp_path / "delivery-clean")
     assert clean_delivery.status == "NO_REPAIR_NEEDED"
-    assert clean_delivery.outcome == "NO_REPAIR_NEEDED"
+    assert clean_delivery.task_outcome == "NO_REPAIR_NEEDED"
     assert not clean_delivery.recorded_success
     assert clean_delivery.accepted_event_id is None and clean_delivery.accepted is None
     assert clean_delivery.gds_path is not None
@@ -415,7 +415,7 @@ def test_corrupt_final(tmp_path: Path) -> None:
 
     corrupt = finalize(state, tmp_path / "delivery-corrupt")
 
-    assert corrupt.status == "INVALID" and corrupt.outcome == "INVALID"
+    assert corrupt.status == "INVALID" and corrupt.task_outcome == "INVALID"
     assert not corrupt.recorded_success
     assert corrupt.gds_path is None and corrupt.gds_sha256 is None
     assert corrupt.accepted_event_id == "order-b"
@@ -473,7 +473,7 @@ def test_corrupt_final(tmp_path: Path) -> None:
     )
     original_delivery = finalize(plain, tmp_path / "delivery-original")
     assert original_delivery.status == "ORIGINAL"
-    assert original_delivery.outcome == "NOT_ACCEPTED"
+    assert original_delivery.task_outcome == "NOT_ACCEPTED"
     assert not original_delivery.recorded_success
     assert original_delivery.accepted_event_id is None and original_delivery.accepted is None
     assert original_delivery.gds_path is not None
@@ -508,3 +508,60 @@ def test_keep_parent_refuses_first_revision_for_second_candidate(tmp_path: Path)
     assert delivery.gds_sha256 == bound.sha256 and delivery.report_sha256 == report.report_sha256
     assert delivery.failures[0].revision == old_revision
     assert not delivery.recorded_success and delivery.task_outcome == "PARTIAL"
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_partial_or_exhausted_delivery_is_never_success(
+    tmp_path: Path, exhausted: bool
+) -> None:
+    profile = _profile(tmp_path)
+    if exhausted:
+        profile_data = json.loads(profile.read_bytes())
+        profile_data["budget"]["max_drc"] = 2
+        profile.write_text(json.dumps(profile_data))
+    fixture = prepare_repair_fixture(profile, tmp_path / "fixture")
+    state, bound, report, _ = _accepted_state(fixture, tmp_path / "state")
+    if exhausted:
+        before = state.draft.revision
+        draft = state.revise(
+            EditOperation(kind="apply", move=Move(role="right_route", dx=1)),
+            event_id="edit-exhaust",
+        )
+        assert draft.revision != before and draft.origin.target.target_id == "t-b"
+        candidate = round_trip(
+            _layout_with(fixture, {**bound.layout.objects, "right_b": draft.geometry.right}),
+            fixture.out / "exhaust-b.gds",
+        )
+        request = Charge(
+            "drc", fixture.task.run_id, fixture.task.task_id,
+            fixture.task.revision, 1, "exhaust-b", "exhaust-b",
+            candidate.sha256, batch_id=fixture.task.batch_id,
+        )
+        with pytest.raises(BudgetExhausted) as denied:
+            reserve(fixture.ledger, request)
+        proof = Verification(
+            status="UNVERIFIED", reason=f"drc budget exhausted: {denied.value}",
+            parent_digest=state.parent_digest, revision=draft.revision,
+            candidate_digest=candidate.sha256, candidate_path=str(candidate.path),
+            action_sha256=step_action(_step(fixture, "t-b"), draft).sha256,
+        )
+        receipt = submit(state, SubmitRequest("exhaust-b", True, proof))
+        assert receipt.status == "UNVERIFIED"
+        assert [item.status for item in state.failures] == ["UNVERIFIED"]
+    else:
+        proof = _second_attempt(fixture, state, bound, report)
+        receipt = submit(state, SubmitRequest("reject-b", True, proof))
+        assert receipt.status == "REJECTED" and receipt.reason == "new_location"
+        assert [item.status for item in state.failures] == ["REJECTED"]
+
+    delivery = finalize(state, tmp_path / "delivery")
+
+    assert delivery.status == "DELIVERED"
+    assert delivery.task_outcome == "PARTIAL" and delivery.recorded_success is False
+    assert not hasattr(delivery, "outcome")
+    assert delivery.accepted_event_id == "accept-a"
+    assert delivery.gds_sha256 == bound.sha256
+    assert delivery.report_sha256 == report.report_sha256
+    assert delivery.gds_path is not None and delivery.report_path is not None
+    assert Path(delivery.gds_path).read_bytes() == bound.path.read_bytes()
+    assert Path(delivery.report_path).read_bytes() == report.report.read_bytes()

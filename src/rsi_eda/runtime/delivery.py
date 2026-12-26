@@ -15,8 +15,9 @@ Outcome = Literal["REPAIRED", "NOT_ACCEPTED", "NO_REPAIR_NEEDED", "INVALID"]
 class Delivery:
     """An artifact with a separate task result.
 
-    The legacy outcome identifies the delivered artifact. Task scoring must
-    use task_outcome, since an accepted layout may only be a partial repair.
+    Status describes the delivered artifact; task_outcome and recorded_success
+    carry the task verdict, since an accepted layout may only be a partial
+    repair.
     """
 
     status: Status
@@ -31,11 +32,6 @@ class Delivery:
     report_path: str | None
     report_sha256: str | None
     failures: tuple[Failure, ...]
-
-    @property
-    def outcome(self) -> Outcome:
-        """Legacy file classification for the pre-migration M99 caller."""
-        return "REPAIRED" if self.task_outcome == "PARTIAL" else self.task_outcome
 
 
 def _copy_verified(source: Path, target: Path, expected: str) -> str:
