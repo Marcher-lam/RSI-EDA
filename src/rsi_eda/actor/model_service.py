@@ -261,6 +261,7 @@ class _ChatService:
             try:
                 release()
             except Exception:
+                self._gate.fail()
                 cleanup_failed = True
                 if self.receipt:
                     self.receipt = replace(self.receipt, cleanup_failed=True)

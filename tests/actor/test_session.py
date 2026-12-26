@@ -1887,3 +1887,29 @@ def test_flash_delayed_watchdog(
     assert shutdown.is_set() and result.outcome == "TIMED_OUT"
     assert conn.request.call_count == 1
     assert 0 < conn.sock.settimeout.call_args.args[0] <= 0.2
+
+
+@pytest.mark.parametrize("fault", ["response", "connection"])
+def test_flash_cleanup_failure_after_valid_stop(fault: str, flash_stub: MagicMock) -> None:
+    from rsi_eda.actor import model_service as ms
+
+    route, gate = ms.DeepSeekRoute(512), ms.DispatchGate()
+    shown, _ = _wide_example()
+    proof = ms.DeepSeekApproval("a"*64, "a"*64, "a"*64, route.request(shown).digest)
+    first, other = [ms.DeepSeekService(route, proof, secret="fixture-only", gate=gate) for _ in range(2)]
+    conn = flash_stub.return_value
+    response = conn.getresponse.return_value
+    counts = dict(prompt_tokens=9, completion_tokens=3, total_tokens=12)
+    raw = '{"stop":"insufficient evidence"}'
+    response.read.return_value = json.dumps({
+        "model": route.model, "usage": counts,
+        "choices": [{"message": {"role": "assistant", "content": raw}, "finish_reason": "stop"}],
+    }).encode()
+    (response if fault == "response" else conn).close.side_effect = OSError("fixture-only")
+    result = ask(first.session("run-1", "task-1"), shown, _flash_charge()[1])
+    assert result.decision and result.decision.kind == "stop" and result.response == raw
+    assert first.receipt and first.receipt.started and first.receipt.cleanup_failed
+    assert result.usage == counts and first.usage == counts and result.state == "completed"
+    late = ask(other.session("run-1", "task-1"), shown, _flash_charge()[1])
+    assert late.state == "not_started" and not other.started
+    assert conn.request.call_count == 1 and "fixture-only" not in str((result.sealed(), late.sealed()))
