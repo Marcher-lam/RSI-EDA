@@ -98,3 +98,46 @@ def test_unfinished_does_not_count(tmp_path: Path, status: str) -> None:
     recorded = replace(done, plan=plan, archives=(bad, b))
     with pytest.raises(ValueError, match="terminal"):
         next_batch(recorded, report, queues, StopPolicy(1, 3, 2, REQUIRED), REQUIRED)
+
+
+def test_only_bound_settlements_may_open_next(tmp_path: Path) -> None:
+    import json
+    from .test_coverage import seal
+
+    done, report, queues = finished(tmp_path)
+    policy = StopPolicy(10, 3, 2, REQUIRED)
+    assert next_batch(done, report, queues, policy, REQUIRED).open_next
+    b, a = done.archives
+    raw = json.loads(a.path.read_bytes())
+    raw["action"] = {"delta": 999}
+    changed = (b, replace(a, digest=seal(a.path, raw)))
+    revised = summarize_batch(done.plan, changed)
+    feedback = route_feedback(revised, (), queues.policy)
+    with pytest.raises(ValueError, match="binding"):
+        next_batch(replace(done, archives=changed), revised, feedback, policy, REQUIRED)
+
+
+@pytest.mark.parametrize("field", ["proofs", "receipts", "calls", "missing", "intent", "audit", "closed", "pending"])
+def test_check_terminal_before_deciding(tmp_path: Path, field: str) -> None:
+    done, report, queues = finished(tmp_path)
+    policy = StopPolicy(8, 3, 2, REQUIRED)
+    assert next_batch(done, report, queues, policy, REQUIRED).open_next
+    first = done.proofs[0].path
+    if field == "proofs":
+        done = replace(done, proofs=done.proofs[::-1])
+    elif field == "receipts":
+        done = replace(done, receipts=done.receipts[::-1])
+    elif field == "calls":
+        done = replace(done, calls=(0, 1))
+    elif field == "intent":
+        first.with_suffix("").unlink()
+    elif field == "audit":
+        (first.parent.parent / "settlements" / (done.receipts[0].event_id + ".json")).unlink()
+    elif field == "pending":
+        first.with_suffix(".pending").write_bytes(b"{}")
+    elif field == "closed":
+        first.with_suffix(".closed").unlink()
+    else:
+        done = replace(done, proofs=())
+    with pytest.raises(ValueError, match="proof|binding"):
+        next_batch(done, report, queues, policy, REQUIRED)

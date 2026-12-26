@@ -1,10 +1,14 @@
 """Decide only after a complete Wide batch, before any branch selection."""
-from dataclasses import asdict, dataclass
+import json
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+
+from rsi_eda.memory.request import canonical_digest
 
 from rsi_eda.wide.allocation import Funds
-from rsi_eda.wide.coverage import CoverageReport, summarize_batch
+from rsi_eda.wide.coverage import CoverageReport, read_proof, summarize_batch
 from rsi_eda.wide.feedback import WorkQueues, route_feedback
-from rsi_eda.wide.settlement import BatchSettlement
+from rsi_eda.wide.settlement import BatchSettlement, receipt_identity
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,38 @@ class WideDecision:
         return self.closed - self.unverified - self.success
 
 
+def _verify_terminals(settlement: BatchSettlement, report: CoverageReport) -> None:
+    if len(settlement.proofs) != len(report.tasks):
+        raise ValueError("missing settlement proof")
+    batch = report.plan.policy.batch_id
+    for task, receipt, calls, proof in zip(report.tasks, settlement.receipts, settlement.calls,
+                                           settlement.proofs, strict=True):
+        path = proof.path
+        pending = path.with_suffix(".pending")
+        if pending.exists() or pending.is_symlink():
+            raise ValueError("pending and closed settlement proof")
+        terminal = json.loads(read_proof(path, proof.digest))
+        sealed = terminal["task"]
+        token = canonical_digest((batch, sealed["run_id"], task.task_id))
+        last = task.steps[-1]
+        if (terminal["batch"] != batch or path.name != token + ".terminal"
+                or sealed["task_id"] != task.task_id or sealed["revision"] != last.revision
+                or sealed["inputs"] != [task.archive.digest, last.signature]
+                or sealed["terminal"] != task.archive.status or terminal["calls"] != calls
+                or terminal["receipt"] != receipt_identity(receipt)
+                or terminal["original"] != asdict(replace(receipt, replayed=False))):
+            raise ValueError("terminal binding mismatch")
+        read_proof(path.with_suffix(".closed"), canonical_digest(dict(terminal=proof.digest)))
+        read_proof(path.with_suffix(".started"), canonical_digest(terminal["binding"]))
+        intent = json.loads(read_proof(path.with_suffix(""), terminal["intent"]))
+        if (intent["digest"] != canonical_digest(intent["payload"])
+                or intent["payload"]["binding"] != terminal["binding"]
+                or int(intent["payload"]["decision"] is not None) != calls):
+            raise ValueError("Learn binding mismatch")
+        for name, digest in terminal["evidence"].items():
+            read_proof(Path(name), digest)
+
+
 def next_batch(settlement: BatchSettlement, report: CoverageReport, queues: WorkQueues,
                policy: StopPolicy, budget: Funds, history: Progress = Progress(), *,
                validations: int = 0, suggestion: str = "") -> WideDecision:
@@ -105,6 +141,7 @@ def next_batch(settlement: BatchSettlement, report: CoverageReport, queues: Work
         if task.archive.status in {"UNVERIFIED", "INVALID"}:
             result = "unverified"
         current.append((batch, task.task_id, result))
+    _verify_terminals(settlement, report)
     progress = Progress((*history.batches, batch), history.outcomes + tuple(current),
                         0 if current else history.consecutive_empty + 1)
     previous = dict(plan.previous.independent)
