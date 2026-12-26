@@ -20,7 +20,7 @@ from rsi_eda.memory.retrieval import Retrieval
 from rsi_eda.memory.revision import FactRegistry
 from rsi_eda.memory.snapshot import SnapshotRef
 from rsi_eda.runtime.budget import Ledger
-from rsi_eda.wide import transfer, workers
+from rsi_eda.wide import mechanism, transfer, workers
 from rsi_eda.wide.admission import AdmissionTrace, Slot, admit_slot
 from rsi_eda.wide.allocation import BatchPlan
 from rsi_eda.wide.mechanism import Baseline
@@ -1138,3 +1138,295 @@ def test_connection_context_rejects_foreign_parent_receipt(tmp_path: Path, case:
     parent = replace(parent, report=replace(parent.report, charge=charge))
     with pytest.raises(ValueError, match="connection"):
         workers.visible_task(slot, parent, found, locked, connection=value)
+
+
+def flash_pair(root: Path, monkeypatch: pytest.MonkeyPatch, *, text: bool = False, previews: int = 2) -> tuple[
+    BatchPlan, tuple[AdmissionTrace, ...], "workers.DeepSeekActor",
+]:
+    """Simulate the W09 receipts and physical report reader. No admission or physical checks."""
+    from hashlib import sha256
+    from unittest.mock import MagicMock
+
+    from rsi_eda.actor.model_service import DeepSeekApproval, DeepSeekRoute
+    from rsi_eda.gates.g1 import Admission
+    from rsi_eda.runtime.budget import reserve
+    from rsi_eda.wide.admission import Initial, Step
+    from rsi_eda.wide.allocation import Funds
+    from rsi_eda.wide.mechanism_backend import Environment
+
+    base, a, b = cases(root)
+    facts = FactRegistry({}, frozenset({a.binding.rule.digest}))
+    memory = root / "memory"
+    library = initialize(memory, "runtime-publisher", facts)
+    snapshot = SnapshotRef(library.snapshot_id, library.snapshot_sha256)
+    request = BindingRequest("repair", facts, snapshot_ref=snapshot, expected_commit=library.genesis_commit_id)
+    if text:
+        request = with_text(ObjectStore(memory), library.genesis_commit_id, a.binding.rule.digest)
+    assert request.expected_commit and request.snapshot_ref
+    base = replace(base, previous=replace(base.previous, commit=request.expected_commit,
+                                          snapshot_digest=request.snapshot_ref.sha256))
+    plan = reserve_workers(base, previews=previews)
+    accounts = WorkerAccounts(plan, seconds=30, api_timeout=5)
+    route = DeepSeekRoute(512)
+    approvals = []
+    admissions = []
+    for i, pick in enumerate(plan.selected):
+        slot = replace((a, b)[i], pick=pick)
+        binding = slot.binding
+        parent, found, locked = connection_inputs(slot)
+        report = parent.report
+        task = slot.pick.seed.task_id
+        binding.out.mkdir(parents=True, exist_ok=True)
+        report.gds.write_bytes(("fixture-parent-" + task).encode())
+        report.report.write_bytes(b"fixture-report")
+        digest = sha256(report.gds.read_bytes()).hexdigest()
+        charge = replace(report.charge, resource="drc", input_digest=digest, event_id=task + "/initial")
+        report = replace(report, gds_sha256=digest, report_sha256=sha256(report.report.read_bytes()).hexdigest(),
+                         charge=charge)
+        parent = replace(parent, report=report)
+        found = replace(found, target=replace(found.target, parent_digest=digest, report_digest=report.report_sha256))
+        shown = workers.visible_task(slot, parent, found, locked)
+        approvals.append((task, DeepSeekApproval("a"*64, "a"*64, "a"*64, route.request(shown).digest)))
+        # Seed only the synthetic initial charge that W09 would have handed to W10.
+        ledger = accounts.tasks[i]
+        permit = reserve(ledger, charge)
+        permit.start(lambda _: None)
+        permit.complete()
+        env = Environment(binding.template, binding.permissions, binding.rule, ledger, binding.charge,
+                          binding.out, slot.bounds, slot.max_delta, slot.endpoints, slot.via_links)
+        step = Step(0, 0, None, "", (), "fixture", digest, Funds(initial=1),
+                    Admission("ADMITTED", "fixture"), (charge,))
+        (binding.out / "admission-v0-t0.json").write_bytes(b"synthetic-admission")
+        sample = MagicMock(spec=mechanism.ResolvedScene if not i else transfer.ResolvedScene)
+        ready = Initial(sample, parent, env, binding)
+        admissions.append(AdmissionTrace(slot, (step,), ready, plan))
+    proof = MagicMock(status="VERIFIED", report_sha256=sha256(b"fixture-report").hexdigest(),
+                      markers=(Location(a.binding.rule.name, "edge"),))
+    monkeypatch.setattr(workers, "_evidence", MagicMock(return_value=proof))
+    monkeypatch.setattr(workers, "verify_trace", MagicMock(return_value=None))
+    actor = workers.DeepSeekActor(request, ObjectStore(memory), accounts, route,
+                                  tuple(approvals), secret="synthetic-actor-only")
+    return plan, tuple(admissions), actor
+
+
+def test_deepseek_batch_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from typing import cast
+    from unittest.mock import MagicMock
+
+    from rsi_eda.actor.model_service import Approval, DeepSeekApproval
+
+    wire = MagicMock()
+    local = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPSConnection", wire)
+    monkeypatch.setattr(http.client, "HTTPConnection", local)
+    plan, traces, actor = flash_pair(tmp_path / "denied", monkeypatch)
+    assert actor.secret not in repr(actor)
+    first, (task, grant) = actor.approvals
+    old = cast(DeepSeekApproval, Approval(grant.manifest, grant.user, grant.s0, grant.request_digest))
+    for invalid in (old, replace(grant, s0="b"*64), replace(grant, request_digest="0"*64),
+                    replace(grant, manifest="e"*64, user="e"*64, s0="e"*64)):
+        with pytest.raises(ValueError, match="approval"):
+            workers.run_deepseek(plan, traces, replace(actor, approvals=(first, (task, invalid))), 2)
+    with pytest.raises(ValueError):
+        workers.run_local(plan, traces, cast(workers.LocalActor, actor), 2)
+    with pytest.raises(ValueError):
+        workers.run_deepseek(plan, traces, replace(actor, secret=""), 2)
+    with pytest.raises(ValueError):
+        workers.run_deepseek(plan, traces, replace(actor, approvals=(first,)), 2)
+    assert actor.accounts.group.balance("api").charged == 0 and not wire.called and not local.called
+    plan, traces, actor = flash_pair(tmp_path / "approved", monkeypatch)
+    gate = Barrier(2, timeout=3)
+    seen: dict[str, str] = {}
+
+    def connection(host: str, *, timeout: float) -> MagicMock:
+        assert host == "api.deepseek.com"
+        conn = MagicMock()
+
+        def respond() -> MagicMock:
+            body = json.loads(conn.request.call_args.args[2])
+            messages = body["messages"]
+            assert len(messages) == 2 and body["model"] == "deepseek-flash"
+            visible = messages[1]["content"]
+            own = json.loads(visible)["task_id"]
+            seen[own] = visible
+            gate.wait()
+            response = MagicMock(status=200)
+            response.read.return_value = json.dumps({
+                "model": body["model"], "usage": dict(prompt_tokens=40, completion_tokens=8, total_tokens=48),
+                "choices": [{"message": {"role": "assistant", "content": '{"stop":"missing edge evidence"}'},
+                             "finish_reason": "stop"}],
+            }).encode()
+            return response
+
+        conn.getresponse.side_effect = respond
+        return conn
+
+    wire.side_effect = connection
+    results = workers.run_deepseek(plan, traces, actor, 2)
+    assert [r.status for r in results] == ["STOPPED", "STOPPED"]
+    for i, result in enumerate(results):
+        doc = json.loads(result.path.read_bytes())
+        assert result.task_id == plan.selected[i].seed.task_id
+        assert results[1-i].task_id not in seen[result.task_id]
+        assert all(x not in seen[result.task_id] for x in ("baseline", "patch", "seed", str(tmp_path)))
+        assert doc["route_kind"] == "deepseek-flash" and doc["snapshot"] == plan.previous.snapshot_digest
+        assert doc["decision"]["request"]["digest"] == actor.approvals[i][1].request_digest
+        assert doc["decision"]["request"]["messages"][1]["content"] == seen[result.task_id]
+        assert actor.secret not in str(doc)
+    assert wire.call_count == 2 and not local.called
+
+
+def test_deepseek_archived_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from hashlib import sha256
+    from threading import Event
+    from unittest.mock import MagicMock
+
+    plan, traces, actor = flash_pair(tmp_path, monkeypatch)
+    usage = dict(prompt_tokens=60, completion_tokens=8, total_tokens=68,
+                 prompt_cache_hit_tokens=10, prompt_cache_miss_tokens=50)
+    second_done = Event()
+    order: list[str] = []
+
+    def connection(host: str, *, timeout: float) -> MagicMock:
+        conn = MagicMock()
+
+        def respond() -> MagicMock:
+            body = json.loads(conn.request.call_args.args[2])
+            task = json.loads(body["messages"][1]["content"])["task_id"]
+            response = MagicMock()
+            if task == plan.selected[1].seed.task_id:
+                response.status = 503
+                response.read.return_value = json.dumps({"error": actor.secret}).encode()
+                order.append(task)
+                second_done.set()
+            else:
+                assert second_done.wait(3)
+                order.append(task)
+                response.status = 200
+                response.read.return_value = json.dumps({
+                    "model": "deepseek-flash", "usage": usage,
+                    "choices": [{"message": {"role": "assistant", "content": '{"stop":"unresolved edge"}'},
+                                 "finish_reason": "stop"}],
+                }).encode()
+            return response
+
+        conn.getresponse.side_effect = respond
+        return conn
+
+    wire = MagicMock(side_effect=connection)
+    monkeypatch.setattr(http.client, "HTTPSConnection", wire)
+    results = workers.run_deepseek(plan, traces, actor, 2)
+    assert [r.task_id for r in results] == [p.seed.task_id for p in plan.selected] == order[::-1]
+    assert [r.status for r in results] == ["STOPPED", "UNVERIFIED"]
+    ok, failed = (json.loads(r.path.read_bytes()) for r in results)
+    assert ok["provider_usage"] == ok["decision"]["usage"] == usage
+    assert ok["transport"]["usage_known"] and ok["transport"]["stage"] == "complete"
+    assert failed["transport"]["http_status"] == 503 and failed["transport"]["stage"] == "http"
+    assert not failed["transport"]["usage_known"] and not failed["provider_usage"]
+    assert failed["provider_reply"] is None
+    for row, trace in zip((ok, failed), traces, strict=True):
+        assert trace.ready
+        parent = trace.ready.parent.report
+        assert sha256(parent.gds.read_bytes()).hexdigest() == parent.gds_sha256
+        assert not row["accepted"] and row["submission"] == "NOT_REQUESTED" and "candidate" not in row
+        assert row["spent"]["api"] == row["online_calls"] == 1
+        assert row["spent"]["program"] == row["spent"]["preview"] == 0
+        assert row["spent"]["drc"] == 1  # Only the simulated initial receipt.
+        assert all(e["request"]["task_id"] == row["task_id"] for e in row["events"])
+        assert actor.secret not in str((row, actor.accounts.group.events))
+    balance = actor.accounts.group.balance("api")
+    assert (balance.charged, balance.completed, balance.failed) == (2, 1, 1)
+    with pytest.raises(ValueError):
+        workers.run_deepseek(plan, traces, actor, 2)
+    assert wire.call_count == 2
+
+
+@pytest.mark.parametrize("manifest", ["", "not-a-manifest"])
+def test_deepseek_rejects_invalid_manifest_before_charge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: str,
+) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+
+    plan, traces, actor = flash_pair(tmp_path, monkeypatch)
+    wire = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPSConnection", wire)
+    grants = tuple((task, replace(a, manifest=manifest, user=manifest, s0=manifest)) for task, a in actor.approvals)
+    with pytest.raises(ValueError, match="approval"):
+        workers.run_deepseek(plan, traces, replace(actor, approvals=grants), 2)
+    assert not wire.called and not actor.accounts.group.balance("api").charged
+
+
+@pytest.mark.parametrize("cause", ["digest", "query"])
+def test_deepseek_failed_preflight_seals_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str,
+) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+
+    from rsi_eda.repair.guidance import FocusResult
+
+    plan, traces, actor = flash_pair(tmp_path, monkeypatch, text=True)
+    first, (task, grant) = actor.approvals
+    wire = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPSConnection", wire)
+    # Use the frozen misses after the actual first-task measurement.
+    responses: list[FocusResult | Exception] = []
+    for trace in traces:
+        assert trace.ready
+        report = trace.ready.parent.report
+        found = connection_inputs(trace.slot)[1]
+        target = replace(found.target, parent_digest=report.gds_sha256, report_digest=report.report_sha256)
+        responses.append(FocusResult(replace(found, target=target), {}))
+    if cause == "digest":
+        actor = replace(actor, approvals=(first, (task, replace(grant, request_digest="0"*64))))
+    else:
+        responses[1] = ValueError("synthetic-actor-only")
+    query = MagicMock(side_effect=responses)
+    monkeypatch.setattr(workers, "query_focus", query)
+    with pytest.raises(ValueError, match="approval") as failed:
+        workers.run_deepseek(plan, traces, actor, 2)
+    assert not wire.called and not actor.accounts.group.balance("api").charged
+    assert actor.accounts.group.balance("measure").charged == 1 and query.call_count == 2
+    assert actor.secret not in str(failed.value)
+    assert isinstance(failed.value, workers.ExternalPreflightError)
+    assert [r.task_id for r in failed.value.archives] == [p.seed.task_id for p in plan.selected]
+    for i, trace in enumerate(traces):
+        archive = trace.slot.binding.out / "worker/archive.json"
+        assert archive.is_file()
+        row = json.loads(archive.read_bytes())
+        assert row["status"] == "UNVERIFIED" and row["online_calls"] == row["spent"]["api"] == 0
+        assert row["spent"]["measure"] == int(i == 0)
+        events = [asdict(e) for e in actor.accounts.tasks[i].events]
+        assert row["events"] == json.loads(json.dumps(events, default=str))
+        assert actor.secret not in str(row)
+
+
+def test_deepseek_missing_admission_blocks_both_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+
+    plan, (one, two), actor = flash_pair(tmp_path, monkeypatch)
+    wire = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPSConnection", wire)
+    denied = replace(two.steps[0], result=replace(two.result, status="REJECTED"))
+    traces = (one, replace(two, ready=None, steps=(denied,)))
+    with pytest.raises(workers.ExternalPreflightError) as failure:
+        workers.run_deepseek(plan, traces, replace(actor, approvals=actor.approvals[:1]), 1)
+    assert [r.status for r in failure.value.archives] == ["UNVERIFIED", "NOT_ADMITTED"]
+    assert not actor.accounts.group.balance("api").charged and not wire.called
+
+
+def test_deepseek_rejects_budget_reduced_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+
+    plan, traces, actor = flash_pair(tmp_path, monkeypatch, previews=1)
+    assert len(plan.selected) == len(traces) == len(actor.approvals) == 1
+    wire = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPSConnection", wire)
+    with pytest.raises(ValueError, match="complete pair"):
+        workers.run_deepseek(plan, traces, actor, 1)
+    assert not wire.called and not actor.accounts.group.balance("api").charged

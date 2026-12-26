@@ -1,7 +1,8 @@
-"""Independent admitted tasks. Literal recordings, isolated playback and local calls use distinct entries."""
+"""Independent admitted tasks with distinct recording, loopback and external entries."""
 import ast
 import json
 import math
+import re
 from tempfile import mkdtemp
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +13,9 @@ from pathlib import Path
 from rsi_eda.actor.dispatch import Binding as EditBinding
 from rsi_eda.actor.dispatch import Context, EditLock, EditScope, Workspace, run_bound_edit
 from rsi_eda.actor.interpreter import Limits as ProgramLimits
-from rsi_eda.actor.model_service import Approval, LocalRoute, LocalService
+from rsi_eda.actor.model_service import (
+    Approval, DeepSeekApproval, DeepSeekRoute, DeepSeekService, LocalRoute, LocalService,
+)
 from rsi_eda.actor.request import Program
 from rsi_eda.actor.session import Answer, ApiBudget, Request, Session, ask
 from rsi_eda.block.permissions import BLOCK_METAL_LAYERS, BLOCK_VIA_LAYERS
@@ -154,6 +157,25 @@ class LocalActor:
 
 
 @dataclass(frozen=True)
+class DeepSeekActor:
+    """The operator supplies a fresh external grant per visible request and an ephemeral credential."""
+    request: BindingRequest
+    store: ObjectStore
+    accounts: WorkerAccounts
+    route: DeepSeekRoute
+    approvals: tuple[tuple[str, DeepSeekApproval], ...]
+    secret: str = field(repr=False, kw_only=True)
+    connections: tuple[ConnectionBinding, ...] = field(default=(), kw_only=True)
+
+
+@dataclass(frozen=True)
+class _ExternalTask:
+    focus: FocusResult
+    shown: str
+    service: DeepSeekService
+
+
+@dataclass(frozen=True)
 class RecordedService:
     response: Answer
 
@@ -170,7 +192,15 @@ class TaskArchive:
     error: str = ""
 
 
-def _lock(plan: BatchPlan, actor: RecordedActor | LocalActor) -> Binding:
+class ExternalPreflightError(ValueError):
+    """Approval failed before dispatch. Keep terminal records for costs already incurred."""
+
+    def __init__(self, reason: str, archives: tuple[TaskArchive, ...]) -> None:
+        super().__init__(reason)
+        self.archives = archives
+
+
+def _lock(plan: BatchPlan, actor: RecordedActor | LocalActor | DeepSeekActor) -> Binding:
     request = actor.request
     previous = plan.previous
     if (request.mode != "repair" or not request.snapshot_ref or request.allow_empty_fallback
@@ -576,8 +606,8 @@ def _verify_action(initial: Initial, action: Action, out: Path, data: dict[str, 
 
 
 def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
-         isolated: IsolatedRecords | LocalActor | None, account: Ledger | None,
-         connection: ConnectionBinding | None) -> TaskArchive:
+         isolated: IsolatedRecords | LocalActor | DeepSeekActor | None, account: Ledger | None,
+         connection: ConnectionBinding | None, external: _ExternalTask | None) -> TaskArchive:
     task = trace.slot.pick.seed.task_id
     verify_trace(trace)
     out = trace.slot.binding.out / "worker"
@@ -590,7 +620,9 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
         "steps": [asdict(s) for s in trace.steps], "decision": None, "online_calls": 0,
         "submission": "NOT_REQUESTED", "accepted": False,
     }
-    if isolated:
+    if isinstance(isolated, DeepSeekActor):
+        data["route_kind"] = isolated.route.model
+    elif isolated:
         data["route_kind"] = "local-model" if isinstance(isolated, LocalActor) else "isolated-recording"
     try:
         out.mkdir()
@@ -612,20 +644,28 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
                     or env.ledger.balance("program").remaining < 1
                     or env.ledger.balance("drc").remaining < 1):
                 raise ValueError("task budget exhausted")
-            focus = _query(ready, locked)
+            if isinstance(isolated, DeepSeekActor) and external is None:
+                raise ValueError("external approval preflight blocked")
+            focus = external.focus if external else _query(ready, locked)
             found = focus.result
             data.update(query=asdict(found), observations=focus.observations)
-            shown = visible_task(trace.slot, ready.parent, found, locked, connection=connection)
+            shown = external.shown if external else visible_task(trace.slot, ready.parent, found, locked,
+                                                                  connection=connection)
             if connection is not None:
                 data["connection_sha256"] = connection.expected_sha256
-            local = None
+            service: LocalService | DeepSeekService | None = None
             if isolated and env.ledger.balance("preview").remaining < 1:
                 raise ValueError("preview unavailable")
-            if isinstance(isolated, LocalActor):
+            if isinstance(isolated, DeepSeekActor):
+                assert external is not None
+                service = external.service
+                data["manifest"] = service.approval.manifest
+                session = service.session(env.charge.run_id, task)
+            elif isinstance(isolated, LocalActor):
                 approval = dict(isolated.approvals)[task]
                 data["manifest"] = approval.manifest
-                local = LocalService(isolated.route, approval, secret=isolated.secret)
-                session = local.session(env.charge.run_id, task)
+                service = LocalService(isolated.route, approval, secret=isolated.secret)
+                session = service.session(env.charge.run_id, task)
             elif isolated:
                 config = isolated.route.frozen
                 session = Session(RecordedService(responses[task]), config.route, config.prompt,
@@ -637,10 +677,10 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
                              event_id=env.charge.event_id + "/wide-act")
             decision = ask(session, shown, ApiBudget(env.ledger, charge))
             data["decision"] = decision.sealed()
-            if local:
-                data.update(online_calls=int(local.started), provider_reply=local.received,
-                            provider_usage=local.usage,
-                            transport=asdict(local.receipt) if local.receipt else None)
+            if service:
+                data.update(online_calls=int(service.started), provider_reply=service.received,
+                            provider_usage=service.usage,
+                            transport=asdict(service.receipt) if service.receipt else None)
             request = decision.decision
             visible = {key for item in found.suggestions for key in (item.short_id, item.experience_id)}
             visible.update(item.experience_id for item in found.reminders)
@@ -716,7 +756,8 @@ def run_isolated_records(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...]
 def run_local(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
               actor: LocalActor, workers: int) -> tuple[TaskArchive, ...]:
     """Only a trusted operator may supply the two approvals from the frozen driver."""
-    if type(actor) is not LocalActor:
+    if (type(actor) is not LocalActor or type(actor.route) is not LocalRoute
+            or any(type(a) is not Approval for _, a in actor.approvals)):
         raise ValueError("local approvals required")
     ready = tuple(t.slot.pick.seed.task_id for t in admissions if t.ready)
     if (tuple(key for key, _ in actor.approvals) != ready
@@ -727,9 +768,45 @@ def run_local(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
     return _batch(plan, admissions, actor, workers)
 
 
+def run_deepseek(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
+                 actor: DeepSeekActor, workers: int) -> tuple[TaskArchive, ...]:
+    """Dispatch only the externally approved bytes. The operator enforces the one-run grant."""
+    if (plan.skipped or tuple(p.seed.purpose for p in plan.selected) != ("mechanism", "transfer")
+            or len({p.seed.task_id for p in plan.selected}) != 2):
+        raise ValueError("external approval requires a complete pair")
+    ready = tuple(t.slot.pick.seed.task_id for t in admissions if t.ready)
+    if (type(actor) is not DeepSeekActor or type(actor.route) is not DeepSeekRoute
+            or tuple(key for key, _ in actor.approvals) != ready
+            or any(type(a) is not DeepSeekApproval or not isinstance(a.manifest, str)
+                   or not re.fullmatch("[0-9a-f]{64}", a.manifest)
+                   or a.manifest != a.user or a.manifest != a.s0
+                   for _, a in actor.approvals)
+            or len({a.manifest for _, a in actor.approvals}) > 1):
+        raise ValueError("missing or mismatched external approval")
+    return _batch(plan, admissions, actor, workers)
+
+
+def _prepare_external(actor: DeepSeekActor, trace: AdmissionTrace, locked: Binding,
+                      connection: ConnectionBinding | None) -> _ExternalTask:
+    verify_trace(trace)
+    ready = trace.ready
+    if not ready:
+        raise ValueError("missing admission")
+    task = trace.slot.pick.seed.task_id
+    approval = dict(actor.approvals)[task]
+    service = DeepSeekService(actor.route, approval, secret=actor.secret)
+    focus = _query(ready, locked)
+    shown = visible_task(trace.slot, ready.parent, focus.result, locked, connection=connection)
+    request = actor.route.request(shown)
+    request.check_wide_secrets((actor.secret,), external=True)
+    if request.digest != approval.request_digest:
+        raise ValueError("external request differs from approval")
+    return _ExternalTask(focus, shown, service)
+
+
 def _batch(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
-           actor: RecordedActor | LocalActor, workers: int) -> tuple[TaskArchive, ...]:
-    isolated = actor if isinstance(actor, (IsolatedRecords, LocalActor)) else None
+           actor: RecordedActor | LocalActor | DeepSeekActor, workers: int) -> tuple[TaskArchive, ...]:
+    isolated = actor if isinstance(actor, (IsolatedRecords, LocalActor, DeepSeekActor)) else None
     if isolated and (isolated.accounts.plan != plan
                      or any(t.ready and t.ready.env.ledger is not account for t, account in
                             zip(admissions, isolated.accounts.tasks, strict=True))):
@@ -760,10 +837,23 @@ def _batch(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
                     or any(e.request.task_id != task for e in ledger.events)):
                 raise ValueError("task ledger or admission mismatch")
             ledgers.add(ledger)
+    # Validate the entire pair before reserving either API call. W00 may already
+    # have charged a measurement, so a failed gate still needs both final ledgers.
+    external: dict[str, _ExternalTask] = {}
+    blocked = ""
+    if isinstance(actor, DeepSeekActor):
+        for trace in admissions:
+            task = trace.slot.pick.seed.task_id
+            try:
+                external[task] = _prepare_external(actor, trace, locked, connections.get(task))
+            except Exception as exc:
+                blocked = f"external approval preflight failed for {task} ({type(exc).__name__})"
+                external.clear()
+                break
     with ThreadPoolExecutor(max_workers=workers) as pool:
         jobs = [(t, pool.submit(_run, t, locked, responses, isolated,
                                isolated.accounts.tasks[i] if isolated else None,
-                               connections.get(t.slot.pick.seed.task_id)))
+                               connections.get(t.slot.pick.seed.task_id), external.get(t.slot.pick.seed.task_id)))
                 for i, t in enumerate(admissions)]
         results = []
         for trace, future in jobs:
@@ -773,4 +863,6 @@ def _batch(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
                 # Even a storage failure must not discard another task's sealed outcome.
                 results.append(TaskArchive(trace.slot.pick.seed.task_id, "UNSEALED",
                                            trace.slot.binding.out / "worker/archive.json", "", str(exc)))
+        if blocked:
+            raise ExternalPreflightError(blocked, tuple(results))
         return tuple(results)
