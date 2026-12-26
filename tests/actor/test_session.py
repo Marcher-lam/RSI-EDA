@@ -1259,6 +1259,7 @@ def test_wide_edit_uses_object_role_when_a_net_is_shared(monkeypatch: pytest.Mon
     route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
     example, raw = _wide_example()
     view = json.loads(example)
+    view["connectivity"] = {"net_semantics": "electrical"}
     for obj in view["objects"]:
         obj["net"] = "shared_wire"
     shown = json.dumps(view)
@@ -1275,11 +1276,41 @@ def test_wide_edit_uses_object_role_when_a_net_is_shared(monkeypatch: pytest.Mon
     assert not language.fullmatch(raw.replace("island", "shared_wire"))
     instructions = " ".join(result.request.messages[0].content.lower().split())
     assert "use the object's role as the edit id" in instructions
-    assert "net names the electrical connection" in instructions
+    assert "connectivity.net_semantics" in instructions
+    assert "mechanism (electrical), net names the electrical connection" in instructions
+    assert "transfer (placement), net identifies a placement and polygon" in instructions
+    assert "source identifies a shared definition" in instructions
     assert "which target edge" in instructions and "edge_index" in instructions
     replay = Session(Replay(session.recording), frozen.route, frozen.prompt, parameters=frozen.parameters)
     again = ask(replay, shown, _budget("role-replay")[0])
     assert (again.request, again.decision, again.usage) == (result.request, result.decision, result.usage)
+
+
+@pytest.mark.parametrize("choice", ["stop", "edit"])
+def test_wide_unknown_connections_preserve_one_independent_decision(choice: str) -> None:
+    from rsi_eda.actor.model_service import LocalRoute
+
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    example, edit = _wide_example()
+    view = json.loads(example)
+    view["connectivity"] = {"net_semantics": "placement", "status": "unknown"}
+    shown = json.dumps(view)
+    raw = '{"stop":"Cannot establish whether contact is permitted"}' if choice == "stop" else edit
+    service = Scripted(raw)
+    frozen = route.frozen
+    session = Session(service, frozen.route, frozen.prompt, parameters=frozen.parameters)
+    budget, ledger = _budget("unknown", {"api": 1})
+    result = ask(session, shown, budget)
+    assert service.asked == [route.request(shown)]
+    assert result.request.digest != route.request(example).digest
+    assert result.request.grammar == route.request(example).grammar
+    assert result.request.grammar and _wide_language(result.request.grammar).fullmatch(raw)
+    assert result.decision and result.decision.kind == choice
+    assert ledger.balance("api").remaining == 0
+    instructions = " ".join(result.request.messages[0].content.lower().split())
+    assert "only declared components" in instructions and "nonconductive" in instructions
+    assert "missing or unknown" in instructions
+    assert "never infer intended connections from placement names, shared sources or contact" in instructions
 
 
 def test_wide_grammar_rejects_mixed_and_malformed_replies() -> None:

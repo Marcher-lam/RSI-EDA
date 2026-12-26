@@ -204,8 +204,15 @@ Object points are in top-level DBU. The edge_index groups whole edges by layer/d
 Compare adjacent vertices in either direction, including the closing edge. Check all matching
 roles against the contours and every placement with the same source. Never guess an owner.
 
+Read connectivity.net_semantics for this task. For mechanism (electrical), net names the
+electrical connection and may be shared by several objects. For transfer (placement), net
+identifies a placement and polygon. Source identifies a shared definition across placements.
+For transfer, use only declared components of roles for electrical intent. Nonconductive
+roles cannot bridge components. If connectivity is missing or unknown, treat the intent as
+unknown. Never infer intended connections from placement names, shared sources or contact.
+
 If the evidence supports a permitted edit, you may propose a candidate. Use the object's role
-as the edit id. Net names the electrical connection and may be shared by several objects.
+as the edit id.
 In program give the Python source. In edit give the exact target. In checkpoint identify which
 target edge the edit affects and the measured relation to the rule. In parameters justify the
 signed adjustment for that role. State the expected effect and the relations to recheck,
