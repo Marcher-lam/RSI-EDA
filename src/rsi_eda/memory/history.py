@@ -328,4 +328,19 @@ def read_history(store: ObjectStore, pointer: Pointer) -> CommitChain:
         if commit.parent_commit_id is None:
             break
         current_id = commit.parent_commit_id
+    for commit in commits:
+        body = {
+            key: value
+            for key, value in commit_to_json(commit).items()
+            if key != "commit_id"
+        }
+        if new_commit_id(body) != commit.commit_id:
+            raise HistoryError(
+                [
+                    HistoryProblem(
+                        commit.commit_id,
+                        "commit content does not match its id",
+                    )
+                ]
+            )
     return CommitChain(pointer=pointer, commits=tuple(commits))
