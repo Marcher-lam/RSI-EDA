@@ -2,8 +2,11 @@
 
 import json
 import sys
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+
+import pytest
 
 from rsi_eda.synthetic.acceptance import accept_pair
 
@@ -189,6 +192,7 @@ def _write_profile(tmp_path: Path) -> Path:
     }
     profile = {
         "registration": "M99-offline",
+        "deletion_probe": {"attempt_id": 4, "max_drc": 1, "timeout_s": 60},
         "config_version": "m99-acceptance-v1",
         "exploration": exploration,
         "repair": repair,
@@ -210,6 +214,21 @@ def test_accepted_pair(tmp_path: Path) -> None:
     assert (run.exploration.g1, run.exploration.g2) == ("ADMITTED", "PASSED")
     assert run.reference.outcome == "REPAIRED"
     assert run.reference.commit == "NOT_REQUESTED"
+    assert run.reference.attempt_id == 2 and run.exploration.attempt_id == 1
+    assert run.reference.task == run.exploration.task
+    ref = [json.loads(row) for row in (out / "reference/events.jsonl").read_bytes().splitlines()]
+    actual = [json.loads(row) for row in (out / "exploration/events.jsonl").read_bytes().splitlines()]
+    assert datetime.fromisoformat(ref[-1]["timestamp"]) <= datetime.fromisoformat(actual[0]["timestamp"])
+    events = [event["event_id"] for event in actual]
+    assert events.index("qualification") < events.index("g1") < events.index("action")
+    visible = actual[events.index("qualification")]["actor_view"]
+    assert visible["solvability"] == "solvable" and "reference" not in json.dumps(visible)
+    assert "reference" not in json.loads((out / "exploration/profile.json").read_bytes())
+    assert len({stage["verification_id"] for arm in (run.exploration, run.reference)
+                for stage in arm.checks.values()}) == 6
+    for name in ("baseline", "initial"):
+        for key in ("gds_sha256", "report_sha256"):
+            assert run.reference.checks[name][key] == run.exploration.checks[name][key]
     for trial in (run.exploration, run.reference):
         for stage in ("baseline", "initial", "candidate"):
             check = trial.checks[stage]
@@ -223,16 +242,16 @@ def test_accepted_pair(tmp_path: Path) -> None:
     assert run.qualification.solvable and run.qualification.reference_cost == 2
     assert run.qualification.reason == "reference_verified"
     assert run.delivery.status == "DELIVERED"
-    assert run.delivery.outcome == "REPAIRED"
+    assert run.delivery.task_outcome == "PARTIAL" and not run.delivery.recorded_success
     assert run.delivery.accepted_event_id == "accept-a"
     assert run.delivery.gds_path is not None
     accepted_digest = run.delivery.gds_sha256
     assert accepted_digest is not None
     assert sha256(Path(run.delivery.gds_path).read_bytes()).hexdigest() == accepted_digest
-    assert run.replay.ok
-    assert run.replay.accepted == 1 and run.replay.rejected == 3
+    assert run.replay.ok and run.replay.evidence_complete
+    assert run.replay.accepted == 1 and run.replay.rejected == 5
     assert run.replay.submit_statuses == (
-        "INVALID", "ACCEPTED", "REJECTED", "REJECTED",
+        "INVALID", "ACCEPTED", "REJECTED", "REJECTED", "REJECTED", "REJECTED",
     )
     state_doc = json.loads((out / "repair-state" / "state.json").read_text())
     assert run.replay.parent_digest == state_doc["parent_digest"]
@@ -292,19 +311,348 @@ def test_refuse_and_retain(tmp_path: Path) -> None:
     assert "stale=REJECTED/stale parent" in a10
     assert "reject=REJECTED/new_location" in a10
     assert "delivered_equals_accepted=True" in a10
-    assert "['replaced-after-verify', 'stale-permit', 'reject-b']" in a10
+    assert "['replaced-after-verify', 'accept-a', 'stale-permit', 'reject-b', 'edited-after-verify']" in a10
     assert "replay=True" in a10
     state_doc = json.loads((out / "repair-state" / "state.json").read_text())
     assert [item["event_id"] for item in state_doc["accepted"]] == ["accept-a"]
     assert [item["event_id"] for item in state_doc["failures"]] == [
-        "replaced-after-verify", "stale-permit", "reject-b",
+        "replaced-after-verify", "accept-a", "stale-permit", "reject-b", "edited-after-verify",
     ]
     assert run.delivery.status == "DELIVERED"
     assert run.delivery.accepted_event_id == "accept-a"
     assert [item.event_id for item in run.delivery.failures] == [
-        "replaced-after-verify", "stale-permit", "reject-b",
+        "replaced-after-verify", "accept-a", "stale-permit", "reject-b", "edited-after-verify",
     ]
     assert run.delivery.gds_path is not None
     delivered = Path(run.delivery.gds_path).read_bytes()
     assert sha256(delivered).hexdigest() == state_doc["accepted"][0]["candidate_digest"]
-    assert run.replay.ok and run.replay.accepted == 1 and run.replay.rejected == 3
+    assert run.replay.ok and run.replay.accepted == 1 and run.replay.rejected == 5
+
+
+def test_accepted_pair_reference_must_qualify_before_action(tmp_path: Path) -> None:
+    profile = _write_profile(tmp_path)
+    data = json.loads(profile.read_bytes())
+    data["exploration"]["reference"]["dx"] = 1
+    profile.write_text(json.dumps(data))
+    out = tmp_path / "failed"
+    with pytest.raises(ValueError, match="reference"):
+        accept_pair(profile, out)
+    assert not (out / "exploration").exists()
+    assert not (out / "repair").exists()
+
+
+@pytest.mark.parametrize("damage", ["mixed", "duplicate", "nan", "overflow"])
+def test_accepted_pair_rejects_untrusted_configuration(tmp_path: Path, damage: str) -> None:
+    profile = _write_profile(tmp_path)
+    raw = profile.read_text()
+    if damage == "mixed":
+        raw = raw.replace('"M99-offline"', '"M99"')
+    elif damage == "duplicate":
+        raw = raw.replace('"dx": 6', '"dx": 2, "dx": 6')
+    else:
+        raw = raw[:-1] + ', "invalid": ' + ("NaN" if damage == "nan" else "1e400") + "}"
+    profile.write_text(raw)
+    out = tmp_path / "unused"
+    with pytest.raises(ValueError):
+        accept_pair(profile, out)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_accepted_pair_has_two_independent_physical_steps(tmp_path: Path, reverse: bool) -> None:
+    import klayout.db as db
+
+    profile = _write_profile(tmp_path)
+    data = json.loads(profile.read_bytes())
+    if reverse:
+        data["repair"]["assignment"].reverse()
+        profile.write_text(json.dumps(data))
+    out = tmp_path / "planned"
+    run = accept_pair(profile, out)
+    assert run.replay.ok and run.replay.evidence_complete, run.replay.reason
+    assert run.fixture.ledger.balance("drc").charged == 3
+    assert run.fixture.ledger.balance("drc").remaining == 0
+    order = ["right_b", "right_a"] if reverse else ["right_a", "right_b"]
+    events = [json.loads(p.read_bytes()) for p in sorted((out / "repair-state/events").glob("*.json"))]
+    issued = [e["data"] for e in events if e["kind"] == "verify"]
+    assert len(issued) == 2
+    before = {role: row["x0"] for role, row in BASE_OBJECTS.items()}
+    for item, role, dx in zip(issued, order, (5, 1), strict=True):
+        assert json.loads(item["action_inputs"]) == {"action": "translate_x", "role": role, "dx": dx}
+        assert item["target_id"] == "t-" + role[-1]
+        req = item["run"]["request"]
+        assert req["batch_id"] == "batch" and req["attempt_id"] == 2
+        layout = db.Layout()
+        layout.read(item["run"]["gds_path"])
+        actual = {layout.properties(shape.prop_id)[0][1]: shape.bbox().left
+                  for shape in layout.top_cell().each_shape(layout.layer_indexes()[0])}
+        before[role] += dx
+        assert actual == before
+    assert issued[1]["parent_run"] == issued[0]["run"]
+    assert run.delivery.report_path and run.delivery.gds_path
+    assert Path(run.delivery.report_path).read_bytes() == Path(issued[0]["run"]["report_path"]).read_bytes()
+    assert Path(run.delivery.gds_path).read_bytes() == Path(issued[0]["run"]["gds_path"]).read_bytes()
+    summary = json.loads((out / "acceptance.json").read_bytes())["repair"]
+    assert summary["delivery"]["outcome"] == "PARTIAL"
+    assert summary["delivery"]["recorded_success"] is False
+    assert summary["replay"]["evidence_complete"] is True
+    assert summary["fees"]["total"]["charged"] == 3
+    assert len(summary["fees"]["step_charges"]) == 8
+
+
+def test_accepted_pair_never_opens_an_additional_drc_budget(tmp_path: Path) -> None:
+    profile = _write_profile(tmp_path)
+    data = json.loads(profile.read_bytes())
+    data["repair"]["budget"]["max_drc"] = 1
+    profile.write_text(json.dumps(data))
+    out = tmp_path / "insufficient"
+    with pytest.raises(ValueError, match="budget"):
+        accept_pair(profile, out)
+    assert not out.exists()
+
+
+def test_refuse_and_retain_failed_candidate_fees(tmp_path: Path) -> None:
+    profile = _write_profile(tmp_path)
+    tool = tmp_path / "tool.py"
+    tool.write_text(tool.read_text().replace(
+        "layout = db.Layout()", "if 'checks-candidate-b' in source: sys.exit(8)\nlayout = db.Layout()",
+    ))
+    out = tmp_path / "failure"
+    with pytest.raises(ValueError, match="candidate check unverified"):
+        accept_pair(profile, out)
+    receipt = json.loads((out / "repair/candidate-b-execution.json").read_bytes())
+    assert receipt["run"]["exit_code"] == 8 and receipt["run"]["reason"]
+    assert receipt["balance"]["charged"] == 3
+    assert receipt["balance"]["remaining"] == 0
+    assert [item["state"] for item in receipt["charges"]] == [
+        "reserved", "charged", "started", "failed",
+    ]
+    assert all(item["request"]["event_id"] == "candidate-b" for item in receipt["charges"])
+    assert not (out / "acceptance.json").exists()
+    assert len(json.loads((out / "repair-state/state.json").read_bytes())["accepted"]) == 1
+    assert (out / "delivery/final/layout.gds").read_bytes() == (out / "repair/candidate-a.gds").read_bytes()
+    a = json.loads((out / "repair/candidate-a-execution.json").read_bytes())
+    assert (out / "delivery/final/report.lyrdb").read_bytes() == Path(a["run"]["report_path"]).read_bytes()
+
+
+def test_refuse_and_retain_actual_matrix_inputs(tmp_path: Path) -> None:
+    profile = _write_profile(tmp_path)
+    raw = json.loads(profile.read_text().replace("TEST.S.1", "MOVED.S.7"))
+    repair = raw["repair"]
+    repair["assignment"].reverse()
+    for box in [repair["bounds"], *repair["layout"]["objects"].values(),
+                *(target["window"] for target in repair["targets"])]:
+        box["x0"] += 100
+        box["x1"] += 100
+    for point in repair["endpoints"]:
+        point["x"] += 100
+    profile.write_text(json.dumps(raw))
+    tool = tmp_path / "tool.py"
+    tool.write_text(tool.read_text().replace("TEST.S.1", "MOVED.S.7"))
+    out = tmp_path / "shifted"
+    run = accept_pair(profile, out)
+    results = {row.code: row for row in run.results}
+    assert all(row.ok for row in run.results), results
+    summary = json.loads((out / "acceptance.json").read_bytes())
+    matrix = summary["evidence"]
+    assert matrix["A02"]["actor_calls"] == 0
+    assert matrix["A07"]["timeout"]["status"] == "UNVERIFIED"
+    assert matrix["A07"]["construction"]["status"] == "INVALID"
+    assert matrix["A07"]["restored"]["digest"] == matrix["A07"]["original_lock"]
+    checks = matrix["A08"]
+    assert checks["delete"]["objects"] == "REJECTED"
+    assert checks["short"]["no_shorts"] == "REJECTED"
+    assert checks["short"]["role"] == "right_b" and checks["short"]["rect"]["x0"] == 110
+    assert checks["detached"]["reachability"] == "REJECTED"
+    assert checks["detached"]["authorization"] == checks["detached"]["no_shorts"] == "PASSED"
+    assert checks["bounds"]["authorization"] == "REJECTED"
+    assert checks["missing_endpoints"]["reachability"] == "UNVERIFIED"
+    assert checks["cumulative"]["accepted_steps"] == 1
+    assert checks["cumulative"]["status"] == "REJECTED"
+    assert matrix["A09"]["assigned"] == "t-a"
+    for section in ("other", "relocation", "comparison"):
+        row = matrix["A09"][section]
+        strict, block = row["target_strict"], row["block_progress"]
+        assert strict["target_status"] == block["target_status"]
+        assert len(block["target_status"]) == 2
+        assert strict["assigned_status"] == block["assigned_status"]
+        assert len(strict["assigned_status"]) == 1
+    comparison = matrix["A09"]["initial_to_b"]
+    assert [row["rule"] for row in comparison["added"]] == ["MOVED.S.7"]
+    assert len(comparison["removed"]) == 2
+    assert all(row["rule"] == "MOVED.S.7" for row in comparison["removed"])
+
+
+def test_refuse_and_retain_replays_resubmission_and_edits(tmp_path: Path) -> None:
+    run = accept_pair(_write_profile(tmp_path), tmp_path / "a10")
+    output = json.loads((run.out / "acceptance.json").read_bytes())
+    assert [v.event_id for v in run.delivery.failures] == [
+        "replaced-after-verify", "accept-a", "stale-permit", "reject-b", "edited-after-verify",
+    ]
+    evidence = output["evidence"]["A10"]
+    assert evidence["replaced"]["before"] == run.delivery.gds_sha256
+    assert evidence["replaced"]["after"] != evidence["replaced"]["before"]
+    assert evidence["replaced"]["issued_path"] == str(run.out / "faults/replaced-after-verify.gds")
+    assert evidence["replaced"]["issued"] is True
+    proof_dir = run.out / "faults/permit-state"
+    fault_events = [json.loads(path.read_bytes()) for path in sorted((proof_dir / "events").glob("*.json"))]
+    assert [row["kind"] for row in fault_events] == ["verify", "submit"]
+    assert fault_events[0]["data"]["verification"] == fault_events[1]["data"]["verification"]
+    assert fault_events[0]["data"]["verification"]["candidate_path"] == evidence["replaced"]["issued_path"]
+    assert fault_events[1]["recorded"]["reason"] == "candidate artifact changed"
+    assert not json.loads((proof_dir / "state.json").read_bytes())["accepted"]
+    assert evidence["first"] == evidence["repeat"]
+    assert evidence["conflict"]["reason"] == "event id reused with different content"
+    assert evidence["edited"]["reason"] == "draft edited after verification"
+    assert evidence["edited"]["parent_digest"] == evidence["first"]["parent_digest"]
+    assert run.replay.accepted == 1 and run.replay.evidence_complete
+    assert run.fixture.ledger.balance("drc").remaining == 0
+    assert evidence["remaining"] == 0
+    assert [v.reason for v in run.delivery.failures][-2:] == [
+        "new_location", "draft edited after verification",
+    ]
+
+
+@pytest.mark.parametrize("stage", ["initial", "candidate"])
+def test_accepted_pair_rechecks_hidden_material(tmp_path: Path, stage: str) -> None:
+    profile = _write_profile(tmp_path)
+    tool = tmp_path / "tool.py"
+    tool.write_text(tool.read_text() + f"""
+from pathlib import Path
+path = Path(source)
+if '/exploration/{stage}/' in path.as_posix():
+    ref = next(p for p in path.parents if p.name == "exploration").parent / "reference"
+    (ref / "initial/report.lyrdb").write_bytes(b"substituted")
+""")
+    out = tmp_path / "integrity"
+    with pytest.raises(ValueError, match="reference"):
+        accept_pair(profile, out)
+    events = [json.loads(row) for row in (out / "exploration/events.jsonl").read_bytes().splitlines()]
+    if stage == "initial":
+        result = json.loads((out / "exploration/result.json").read_bytes())
+        assert (result["g1"], result["g2"]) == ("UNVERIFIED", "NOT_RUN")
+        assert not any(row["event_id"] == "g1" and row["status"] == "ADMITTED" for row in events)
+        assert all(event["event_id"] != "action" for event in events)
+        assert not (out / "exploration/candidate").exists()
+    assert not (out / "repair").exists()
+    assert not (out / "acceptance.json").exists()
+
+
+def test_accepted_pair_fee_capture_on_python310(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(sys, "exception", raising=False)
+    run = accept_pair(_write_profile(tmp_path), tmp_path / "legacy-python")
+    assert run.replay.evidence_complete
+
+
+@pytest.mark.parametrize("what", ["fixed_action", "reference_result", "outer", "repair"])
+def test_accepted_pair_locks_registered_profiles_and_results(tmp_path: Path, what: str) -> None:
+    profile = _write_profile(tmp_path)
+    tool = tmp_path / "tool.py"
+    tool.write_text(tool.read_text() + f"""
+from pathlib import Path
+import json
+src = Path(source)
+if "/reference/candidate/" in source and "{what}" == "fixed_action":
+    out = next(p for p in src.parents if p.name == "reference").parent
+    fixed = out / "exploration-profile.json"
+    content = json.loads((out / "profile.json").read_bytes())["exploration"]
+    content.pop("reference")
+    content["move"]["dx"] = 6
+    fixed.write_text(json.dumps(content, sort_keys=True))
+if "/exploration/initial/" in source and "{what}" == "reference_result":
+    out = next(p for p in src.parents if p.name == "exploration").parent
+    (out / "reference/result.json").write_bytes(b"{{}}")
+if "checks-candidate-b" in source and "{what}" in ("outer", "repair"):
+    out = next(p for p in src.parents if p.name == "checks-candidate-b").parent
+    f = out / ("profile.json" if "{what}" == "outer" else "repair-profile.json")
+    f.write_bytes(b"{{}}")
+""")
+    out = tmp_path / "tamper"
+    with pytest.raises(ValueError):
+        accept_pair(profile, out)
+    if what == "reference_result":
+        result = json.loads((out / "exploration/result.json").read_bytes())
+        assert result["g1"] == "UNVERIFIED" and result["g2"] == "NOT_RUN"
+    if what in ("fixed_action", "reference_result"):
+        assert not (out / "exploration/candidate").exists()
+        assert not (out / "repair").exists()
+    assert not (out / "acceptance.json").exists()
+
+
+def test_refuse_and_retain_zero_marker_deletion(tmp_path: Path) -> None:
+    import klayout.db as db
+    import klayout.rdb as rdb
+
+    out = tmp_path / "zero"
+    run = accept_pair(_write_profile(tmp_path), out)
+    row = json.loads((out / "acceptance.json").read_bytes())["evidence"]["A08"]["delete"]
+    layout = db.Layout()
+    layout.read(row["gds"])
+    shapes = {layout.properties(shape.prop_id)[0][1]: shape.bbox().left
+              for shape in layout.top_cell().each_shape(layout.layer_indexes()[0])}
+    assert shapes == {"left_a": 0, "right_a": 19, "left_b": 0}
+    assert row["status"] == row["objects"] == "REJECTED"
+    assert row["sha256"] == row["run"]["gds_sha256"] == sha256(Path(row["gds"]).read_bytes()).hexdigest()
+    report = rdb.ReportDatabase("zero")
+    report.load(row["run"]["report_path"])
+    assert report.num_items() == row["marker_count"] == 0
+    assert row["balance"]["charged"] == row["balance"]["completed"] == row["balance"]["limit"] == 1
+    assert row["run"]["request"]["attempt_id"] == 4
+    assert [e["state"] for e in row["charges"]] == ["reserved", "charged", "started", "completed"]
+    assert len(run.fixture.ledger.events) == 12
+    assert run.replay.ok and run.replay.evidence_complete and run.replay.accepted == 1
+    assert run.delivery.accepted_event_id == "accept-a"
+
+
+@pytest.mark.parametrize("fault", ["missing", "limit", "attempt"])
+def test_refuse_and_retain_requires_deletion_budget(tmp_path: Path, fault: str) -> None:
+    profile = _write_profile(tmp_path)
+    data = json.loads(profile.read_bytes())
+    if fault == "missing":
+        del data["deletion_probe"]
+    elif fault == "limit":
+        data["deletion_probe"]["max_drc"] = True
+    else:
+        data["deletion_probe"]["attempt_id"] = data["repair"]["attempt_id"]
+    profile.write_text(json.dumps(data))
+    out = tmp_path / "missing"
+    with pytest.raises(ValueError, match="deletion"):
+        accept_pair(profile, out)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("damage", ["unfinished", "nonzero"])
+def test_refuse_and_retain_deletion_is_not_assumed_clean(tmp_path: Path, damage: str) -> None:
+    profile = _write_profile(tmp_path)
+    tool = tmp_path / "tool.py"
+    tool.write_text(tool.read_text().replace(
+        "database.save(target)", f"""
+if 'checks-delete' in source:
+    if '{damage}' == 'unfinished':
+        sys.exit(6)
+    database.create_item(report_cell, category).add_value(db.DEdgePair(
+        db.DEdge(0.010, 0.032, 0.010, 0.022), db.DEdge(0.014, 0.022, 0.014, 0.032)))
+database.save(target)""",
+    ))
+    out = tmp_path / "abnormal"
+    result = accept_pair(profile, out)
+    assert not next(row for row in result.results if row.code == "A08").ok
+    fault = json.loads((out / "acceptance.json").read_bytes())["evidence"]["A08"]["delete"]
+    assert fault["marker_count"] == (None if damage == "unfinished" else 1)
+    assert fault["balance"]["charged"] == 1
+    assert fault["charges"][-1]["state"] == ("failed" if damage == "unfinished" else "completed")
+    assert result.delivery.accepted_event_id == "accept-a"
+
+
+def test_refuse_and_retain_replays_after_last_external_check(tmp_path: Path) -> None:
+    profile = _write_profile(tmp_path)
+    tool = tmp_path / "tool.py"
+    tool.write_text(tool.read_text() + """
+from pathlib import Path
+if 'checks-delete' in source:
+    folder = next(p for p in Path(source).parents if p.name == 'faults')
+    (folder.parent / 'repair/candidate-b.gds').write_bytes(b'changed')
+""")
+    run = accept_pair(profile, tmp_path / "late-change")
+    assert not run.replay.ok and not run.replay.evidence_complete
+    assert not next(row for row in run.results if row.code == "A10").ok

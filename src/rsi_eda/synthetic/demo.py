@@ -33,6 +33,7 @@ from rsi_eda.runtime.draft import Move, translate
 from rsi_eda.synthetic.pair import (
     Budget, Grant, Grid, Pair, PairCase, PairProfile, PairSpec, Task, resolve,
 )
+from rsi_eda.synthetic.reference import Qualification
 from rsi_eda.synthetic.signature import Generation, GridPolicy, SceneRegistry
 
 _T = TypeVar("_T")
@@ -126,6 +127,15 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     data = dict(pairs)
     if len(data) != len(pairs):
         raise ValueError("duplicate profile field")
+    return data
+
+
+def parse_pair_json(raw: bytes) -> dict[str, Any]:
+    """Decode the entire registration before passing any nested profile on."""
+    data = json.loads(raw, object_pairs_hook=_unique, parse_float=_finite_float,
+                      parse_constant=_finite_float)
+    if not isinstance(data, dict):
+        raise ValueError("profile must be an object")
     return data
 
 
@@ -223,6 +233,20 @@ class Trial:
     fees: dict[str, Balance] = field(default_factory=dict)
     charges: tuple[Event, ...] = ()
 
+    def verify_result(self, out: Path) -> None:
+        """Check the settled trial and the inputs it binds."""
+        self.verify_artifacts(out)
+        path = out / "result.json"
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != _json(self).encode():
+            raise _Invalid(f"result mismatch: {out.name}")
+
+    def verify_artifacts(self, out: Path) -> None:
+        """Confirm all material previously bound by this trial is intact."""
+        for name, digest in self.artifacts.items():
+            path = out / name
+            if path.is_symlink() or not path.is_file() or sha256(path.read_bytes()).hexdigest() != digest:
+                raise _Invalid(f"evidence mismatch: {out.name}/{name}")
+
 
 def _positions(markers: tuple[Marker, ...]) -> Counter[Location]:
     counts: Counter[Location] = Counter()
@@ -268,10 +292,7 @@ class _Run:
         self.bind(path, sha256(raw).hexdigest())
 
     def verify(self) -> None:
-        for name, digest in self.trial.artifacts.items():
-            path = self.out / name
-            if path.is_symlink() or not path.is_file() or sha256(path.read_bytes()).hexdigest() != digest:
-                raise _Invalid(f"evidence mismatch: {name}")
+        self.trial.verify_artifacts(self.out)
 
     def event(self, kind: str, event_id: str, **facts: object) -> None:
         task = self.case.task
@@ -377,7 +398,9 @@ class _Run:
         self.trial.generation_cost = generation.generation_cost
         self.event("generation", "generation", status=generation.status, record=generation)
 
-    def execute(self, registry: SceneRegistry) -> None:
+    def execute(
+        self, registry: SceneRegistry, before_action: Callable[[Trial, Scenario], Qualification] | None,
+    ) -> None:
         case, trial = self.case, self.trial
         self.config.validate()
         try:
@@ -418,6 +441,17 @@ class _Run:
         marker_key = admission.goals[0].marker_keys[0]
         trial.admission = admission
         trial.marker_keys = (marker_key,)
+        if before_action is not None:
+            decision = before_action(trial, scenario)
+            self.event("gate", "qualification", status=decision.status, actor_view=decision.actor_view)
+            if decision.status == "REJECTED":
+                raise _Rejected(decision.reason)
+            if decision.status == "INVALID":
+                raise _Invalid(decision.reason)
+            if (decision.status != "ADMITTED" or not decision.solvable or decision.verdict is None
+                    or not decision.verdict.advance or not decision.verdict.task_complete):
+                raise ValueError(f"reference qualification failed: {decision.reason}")
+            self.verify()
         trial.g1 = "ADMITTED"
         trial.g1_reason = "unique_target"
         match = Match(case.target.target_id, (marker_key,))
@@ -518,7 +552,10 @@ def _settle(run: _Run | None, trial: Trial, out: Path, start: float) -> None:
         stream.write(_json(trial))
 
 
-def run_pair(spec: Path, out: Path, *, registry: SceneRegistry | None = None) -> Trial:
+def run_pair(
+    spec: Path, out: Path, *, registry: SceneRegistry | None = None,
+    before_action: Callable[[Trial, Scenario], Qualification] | None = None,
+) -> Trial:
     """Read a trusted single-task profile. Pass the same registry for one stream."""
     start = monotonic()
     out = out.absolute()
@@ -532,8 +569,7 @@ def run_pair(spec: Path, out: Path, *, registry: SceneRegistry | None = None) ->
         (out / "profile.json").write_bytes(raw)
         trial.profile_sha256 = sha256(raw).hexdigest()
         try:
-            data = json.loads(raw, object_pairs_hook=_unique, parse_float=_finite_float,
-                              parse_constant=_finite_float)
+            data = parse_pair_json(raw)
             trial.registration = data["registration"]
             trial.task = Task(**data["pair"].pop("task"))
             trial.attempt_id = data["attempt_id"]
@@ -542,7 +578,7 @@ def run_pair(spec: Path, out: Path, *, registry: SceneRegistry | None = None) ->
             raise ValueError(f"incomplete profile: {exc}") from exc
         run = _Run(config, out, trial)
         run.bind(out / "profile.json", trial.profile_sha256)
-        run.execute(registry or SceneRegistry())
+        run.execute(registry or SceneRegistry(), before_action)
     except BaseException as exc:
         # M04 settles even on interruption. Persist that ledger before re-raising.
         trial.outcome = "REJECTED" if isinstance(exc, _Rejected) else "UNVERIFIED"
