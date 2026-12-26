@@ -370,7 +370,11 @@ def _formal_fixture(
             task_id="task-1",
             revision=1,
             attempt_id=1,
-            event_id="task-1.r1.sanity" if resource == "sanity" else "e-drc",
+            event_id=(
+                "task-1.r1.p" + "p" * 64 + ".sanity"
+                if resource == "sanity"
+                else "e-drc"
+            ),
             purpose=resource,
             input_digest=gds_sha,
         )
@@ -905,7 +909,11 @@ def test_identical_gds_does_not_transfer_sanity_across_drafts_or_attempts(
     assert candidate.gds_sha256
     booked_sanity(
         context.ledger, replace(_charge(), attempt_id=2 if other_attempt else 1),
-        event_id="task-1.r1.sanity" if other_attempt else "task-1.r2.sanity",
+        event_id=(
+            "task-1.r1.p" + "p" * 64 + ".sanity"
+            if other_attempt
+            else "task-1.r2.p" + "p" * 64 + ".sanity"
+        ),
         input_digest=candidate.gds_sha256,
         call=lambda start: start(lambda timeout: _sanity),
     )
@@ -945,3 +953,74 @@ def test_cancelled_request_does_not_authorize_another_ledgers_permit(tmp_path: P
         backend.check_with_permit(candidate, reserve(other, request))
     assert tools.calls == ["render", "sanity"]
     assert other.balance("drc").charged == other.balance("drc").reserved == 0
+
+
+class MovingTwice(LocalTools):
+    def render(self, script: Path, gds: Path) -> tuple[int, str]:
+        self.calls.append("render")
+        layout = db.Layout()
+        layout.dbu = 0.00025
+        cell = layout.create_cell("Block5")
+        x = 4 * self.calls.count("render")
+        cell.shapes(layout.layer(30, 0)).insert(db.Box(x, 0, x + 20, 20))
+        layout.write(str(gds))
+        return 0, ""
+
+
+def test_parent_revision(tmp_path: Path) -> None:
+    tools = MovingTwice()
+    backend, first = _block_case(
+        tmp_path, tools, Ledger("task", {"drc": 2, "sanity": 2})
+    )
+    verification = backend.check(first)
+    assert verification.status == "VERIFIED"
+    parent = backend.read_back(first, verification).parent
+    moved = replace(parent.objects["p893"], bounds=Rect(8, 0, 28, 20))
+    draft = Draft(parent.digest, "1", {"p893": moved})
+    again = Candidate(parent, draft, preview(parent, draft, Limits(8, 8)))
+    second = backend.check(again)
+    assert second.status == "VERIFIED", (second.reason, tools.calls)
+    assert second.parent_verification_id == verification.verification_id
+    events = [
+        ev.request.event_id
+        for ev in backend.ledger.events
+        if ev.state == "completed"
+    ]
+    assert len(events) == len(set(events)) == 4
+
+
+def test_diagnose_after_partial(tmp_path: Path) -> None:
+    def item(key: str) -> str:
+        return (
+            "<item><category>S.1</category><values>"
+            f"<value>{key}</value></values></item>"
+        )
+
+    class Improving(MovingTwice):
+        def drc(self, gds: Path, out_dir: Path) -> tuple[Path, int]:
+            path, status = super().drc(gds, out_dir)
+            if self.calls.count("drc") == 1:
+                path.write_text(_raw_report(item("left")))
+            return path, status
+
+    tools = Improving()
+    ledger = Ledger("task", {"drc": 2, "sanity": 2, "preview": 2, "api": 2, "program": 2})
+    b, _ = _block_case(tmp_path, tools, ledger)
+    raw = tmp_path / "two.lyrpt"
+    raw.write_text(_raw_report(item("left") + item("right")))
+    official = normalize_block(
+        raw, b.assets.entries["layout_script"].path, "Block5", b.parser
+    )
+    assert official.total == 2
+    start = replace(b.opening(), report=block_backend.initial_report(official, "baseline"))
+    backend = BlockBackend(
+        assets=b.assets, index=b.index, script_text=b.script_text,
+        parser=b.parser, opening=start, official_open=official,
+        catalog=b.catalog, ledger=ledger, charge=b.charge, orig_gds=b.orig_gds,
+        orig_gds_sha=b.orig_gds_sha, deck_sha=b.deck_sha, policy=b.policy,
+        installs=b.installs, routes=BLOCK5_ROUTES, runtime=tools,
+        work_root=b.work_root,
+    )
+    trace = _exercise(backend, ledger)
+    assert trace.accepted == trace.formal_checks == 2
+    assert trace.outcome == "COMPLETED"
