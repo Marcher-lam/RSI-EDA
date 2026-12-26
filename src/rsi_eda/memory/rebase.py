@@ -223,30 +223,43 @@ def _scope_overlap(left: Revision, right: Revision) -> str:
     return compare_scopes(left_scope, right_scope, registry).outcome
 
 
+def _conflicts_with(
+    peer: Revision, candidate: Revision, evidence: EvidenceReview
+) -> bool:
+    if peer.experience_id == candidate.experience_id:
+        return False
+    if peer.guidance == candidate.guidance and peer.status == candidate.status:
+        return False
+    if peer.match == candidate.match:
+        return True
+    if (
+        peer.match.rule_bundle != candidate.match.rule_bundle
+        or peer.match.physical_relation != candidate.match.physical_relation
+        or peer.match.topology != candidate.match.topology
+    ):
+        return False
+    if _scope_overlap(peer, candidate) == "disjoint":
+        return False
+    cand_pos, cand_neg = _polarity(candidate.evidence_refs, evidence)
+    peer_pos, peer_neg = _polarity(peer.evidence_refs, evidence)
+    return bool((cand_pos and peer_neg) or (cand_neg and peer_pos))
+
+
+def conflicting_peers(
+    current: Snapshot, candidate: Revision, evidence: EvidenceReview
+) -> tuple[Revision, ...]:
+    return tuple(
+        entry.value
+        for entry in current.entries
+        if _conflicts_with(entry.value, candidate, evidence)
+    )
+
+
 def _peer_conflict(
     current: Snapshot, candidate: Revision, evidence: EvidenceReview
 ) -> str | None:
-    cand_pos, cand_neg = _polarity(candidate.evidence_refs, evidence)
-    for entry in current.entries:
-        peer = entry.value
-        if peer.experience_id == candidate.experience_id:
-            continue
-        if peer.guidance == candidate.guidance and peer.status == candidate.status:
-            continue
-        if peer.match == candidate.match:
-            return peer.experience_id
-        if (
-            peer.match.rule_bundle != candidate.match.rule_bundle
-            or peer.match.physical_relation != candidate.match.physical_relation
-            or peer.match.topology != candidate.match.topology
-        ):
-            continue
-        if _scope_overlap(peer, candidate) == "disjoint":
-            continue
-        peer_pos, peer_neg = _polarity(peer.evidence_refs, evidence)
-        if (cand_pos and peer_neg) or (cand_neg and peer_pos):
-            return peer.experience_id
-    return None
+    peers = conflicting_peers(current, candidate, evidence)
+    return peers[0].experience_id if peers else None
 
 
 def _apply(

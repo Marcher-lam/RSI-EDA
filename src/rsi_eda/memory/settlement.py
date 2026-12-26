@@ -378,7 +378,14 @@ def settle_one(
             event_id, request, sealed_task, evidence, decision, revision, policy
         ),
     )
-    return coordinate(store, request, decision, policy.coordinator)
+    return coordinate(
+        store,
+        request,
+        decision,
+        policy.coordinator,
+        archive=policy.archive,
+        permits=policy.permits,
+    )
 
 
 def _str(data: dict[str, object], key: str) -> str:
