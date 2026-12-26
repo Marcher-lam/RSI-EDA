@@ -391,3 +391,163 @@ def test_mismatched(tmp_path: Path, fault: str, status: str, reason: str) -> Non
         ]
     else:
         assert not verification.issued
+
+
+@pytest.mark.parametrize("inputs", [
+    '{"dx": -5}', '{"dx": 5.0}', '{"dx": -5, "dx": 5}', '{"dx": 5, "role": "left_route"}',
+    '{"role": "right_route", "action": "delete", "dx": 5}', 'not-json',
+])
+def test_action_must_explain_readback(tmp_path: Path, inputs: str) -> None:
+    candidate, evidence, *_ = _coherent(tmp_path)
+    action = replace(candidate.action, inputs=inputs)
+    altered = Candidate(candidate.parent_digest, candidate.revision, action, candidate.gds)
+
+    denied = bind(altered, evidence)
+
+    assert denied.status == "INVALID" and not denied.issued
+    assert "read-back geometry" in denied.reason
+
+
+def test_mismatched_independently_approved_decks(tmp_path: Path) -> None:
+    candidate, evidence, parent, original, _ = _coherent(tmp_path)
+    other = tmp_path / "deck-b.lydrc"
+    other.write_bytes(b"offline deck variant\n")
+    digest = sha256(other.read_bytes()).hexdigest()
+    observed = replace(original.env.actual, deck_path=str(other), deck_sha256=digest)
+    approved = probe(replace(original.env.profile, observed=observed, deck_sha256=digest))
+    assert isinstance(candidate.gds, BoundGds)
+    report = _check(candidate.gds, approved, tmp_path, Ledger("task", {"drc": 1}, seconds=30), "other")
+    assert report.status == parent.status == "VERIFIED"
+    assert report.categories == parent.categories
+    assert report.env.actual.deck_sha256 != parent.env.actual.deck_sha256
+
+    denied = bind(candidate, replace(evidence, report=report))
+
+    assert denied.status == "INVALID" and not denied.issued
+    assert "deck" in denied.reason
+
+
+def test_replacing_a_locked_action_even_with_same_displacement(tmp_path: Path) -> None:
+    candidate, evidence, *_ = _coherent(tmp_path)
+    changed = replace(candidate.action, inputs=json.dumps({
+        "role": "right_route", "action": "translate_x", "dx": 5,
+    }))
+    assert bind(Candidate(candidate.parent_digest, candidate.revision, changed, candidate.gds),
+                evidence).issued
+    swapped = bind(replace(candidate, action=changed), evidence)
+    assert swapped.status == "INVALID" and "action" in swapped.reason
+
+
+def test_script_digest_alone_does_not_prove_block_output(tmp_path: Path) -> None:
+    candidate, evidence, *_ = _coherent(tmp_path)
+    script = tmp_path / "other.py"
+    script.write_text("translate(6)\n")
+    action = replace(candidate.action, kind="block", inputs="", script_path=str(script),
+                     script_sha256=sha256(script.read_bytes()).hexdigest())
+    claimed = Candidate(candidate.parent_digest, candidate.revision, action, candidate.gds)
+
+    result = bind(claimed, evidence)
+
+    assert result.status == "UNVERIFIED" and "script" in result.reason
+    assert not result.issued
+
+
+@pytest.mark.parametrize("fault", ["borrowed", "copied", "cache", "run", "input"])
+def test_report_and_marker_cache_belong_to_the_same_run(tmp_path: Path, fault: str) -> None:
+    candidate, evidence, parent, report, _ = _coherent(tmp_path)
+    assert parent.markers and report.markers == ()
+    if fault == "borrowed":
+        report = replace(report, report=parent.report, report_sha256=parent.report_sha256)
+    elif fault == "copied":
+        report.report.write_bytes(parent.report.read_bytes())
+        report = replace(report, report_sha256=parent.report_sha256)
+    elif fault == "cache":
+        report = replace(report, markers=parent.markers)
+    elif fault == "run":
+        report = replace(report, verification_id="other")
+    else:
+        (report.directory / "input.gds").chmod(0o600)
+        (report.directory / "input.gds").write_bytes(parent.gds.path.read_bytes())
+
+    denied = bind(candidate, replace(evidence, report=report))
+
+    assert denied.status == "INVALID" and not denied.issued
+    assert "candidate report" in denied.reason
+
+
+@pytest.mark.parametrize("adapter", ["controlled", "local klayout.db"])
+def test_adapter_cannot_replace_cached_markers(tmp_path: Path, adapter: str) -> None:
+    candidate, evidence, parent, report, _ = _coherent(tmp_path)
+    actual = replace(report.env.actual, source=adapter)
+    env = probe(replace(report.env.profile, observed=actual))
+    assert env.runnable and report.markers == () and parent.markers
+    cmd: tuple[str, ...]
+    if adapter == "controlled":
+        cmd = ("controlled-replay",)
+        path = tmp_path / "controlled-report.json"
+        event = {"gds_digest": report.gds.sha256, "stage": "final"}
+        key = sha256(json.dumps(event, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps({"controlled": True, "event": event, "markers": []},
+                                   sort_keys=True, separators=(",", ":")))
+    else:
+        cmd = ("klayout.db.Region.space_check", "8")
+        path = tmp_path / "report.json"
+        path.write_text(json.dumps({"scope": "full", "exit_code": 0, "gds": report.gds.sha256,
+                                    "after_sha256": report.gds.sha256, "markers": []}))
+        key = sha256(path.read_bytes()).hexdigest()
+    changed = replace(report, env=env, command=cmd, verification_id=key, report=path,
+                      report_sha256=sha256(path.read_bytes()).hexdigest(), markers=parent.markers)
+    denied = bind(candidate, replace(evidence, report=changed))
+    assert denied.status == "INVALID" and "candidate report" in denied.reason
+
+
+def test_batch_command_must_name_its_staged_inputs(tmp_path: Path) -> None:
+    candidate, evidence, parent, report, _ = _coherent(tmp_path)
+    assert report.command != parent.command
+    denied = bind(candidate, replace(evidence, report=replace(report, command=parent.command)))
+    assert denied.status == "INVALID" and "candidate report" in denied.reason
+
+
+def test_recording_cannot_substitute_for_a_batch_run(tmp_path: Path) -> None:
+    candidate, evidence, _, report, _ = _coherent(tmp_path)
+    actual = replace(report.env.actual, source="controlled")
+    env = probe(replace(report.env.profile, observed=actual))
+    event = {"gds_digest": report.gds.sha256, "stage": "final"}
+    key = sha256(json.dumps(event, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    path = tmp_path / "controlled-report.json"
+    path.write_text(json.dumps({"controlled": True, "event": event, "markers": []},
+                               sort_keys=True, separators=(",", ":")))
+    recording = replace(report, env=env, command=("controlled-replay",), verification_id=key,
+                        report=path, report_sha256=sha256(path.read_bytes()).hexdigest())
+
+    denied = bind(candidate, replace(evidence, report=recording))
+
+    assert denied.status == "INVALID" and "source" in denied.reason
+
+
+def test_wide_command_must_match_registered_spacing(tmp_path: Path) -> None:
+    candidate, evidence, parent, report, _ = _coherent(tmp_path)
+
+    rule = {"name": "TEST.S.1", "spacing_dbu": 8}
+    deck = tmp_path / "rule.json"
+    deck.write_text(json.dumps(rule, sort_keys=True, separators=(",", ":")))
+    digest = sha256(deck.read_bytes()).hexdigest()
+
+    def wide(run: DrcEvidence) -> DrcEvidence:
+        path = run.directory / "report.json"
+        path.write_text(json.dumps({"scope": "full", "exit_code": 0, "gds": run.gds.sha256,
+                                    "after_sha256": run.gds.sha256, "markers": [], "rules": [rule]}))
+        actual = replace(run.env.actual, source="local klayout.db",
+                         deck_path=str(deck), deck_sha256=digest)
+        env = probe(replace(run.env.profile, observed=actual, deck_sha256=digest))
+        key = sha256(path.read_bytes()).hexdigest()
+        return replace(run, env=env, command=("klayout.db.Region.space_check", "8"),
+                       verification_id=key, report=path, report_sha256=key, markers=(),
+                       categories=("TEST.S.1",))
+
+    current = wide(report)
+    aligned = replace(evidence, report=current, parent_report=wide(parent), catalog=current.categories)
+    assert bind(candidate, aligned).issued
+    wrong = replace(current, command=("klayout.db.Region.space_check", "9"))
+    denied = bind(candidate, replace(aligned, report=wrong))
+    assert denied.status == "INVALID" and "candidate report" in denied.reason

@@ -2,10 +2,14 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal, Protocol
+from xml.etree import ElementTree as ET
+
+import klayout.rdb as rdb
 
 from rsi_eda.physical.full_drc import BoundData, DrcEvidence, LayoutData
 
@@ -101,6 +105,12 @@ class Candidate:
     revision: str
     action: ActionRecord
     gds: BoundData
+    locked_action_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        # Replacing the action on a locked version must not silently re-seal it.
+        if self.locked_action_sha256 is None and isinstance(self.action, ActionRecord):
+            object.__setattr__(self, "locked_action_sha256", self.action.sha256)
 
 
 @dataclass(frozen=True)
@@ -229,12 +239,71 @@ def _script_gap(action: ActionRecord) -> tuple[Status, str] | None:
             return "UNVERIFIED", "missing script"
         if digest != action.script_sha256:
             return "INVALID", "script digest mismatch"
-        return None
+        # The generic evidence set contains no script-to-GDS materialization
+        # witness. Block callers need D06 read-back and D10 verify_block.
+        return "UNVERIFIED", "missing script-to-GDS evidence"
     if action.script_sha256 is not None or action.script_path is not None:
         return "INVALID", "synthetic sample must bind construction inputs"
     if not isinstance(action.inputs, str) or not action.inputs.strip():
         return "INVALID", "missing construction inputs"
     return None
+
+
+def _unique_fields(items: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate action field")
+    return result
+
+
+def _matches_action(action: ActionRecord, before: LayoutData, after: LayoutData) -> bool:
+    """Check the registered synthetic edit against the two read-back layouts."""
+    try:
+        data = json.loads(action.inputs, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict) or before.objects.keys() != after.objects.keys():
+        return False
+    if (before.top_cell, before.dbu, before.layer, before.datatype) != (
+        after.top_cell, after.dbu, after.layer, after.datatype
+    ):
+        return False
+    changes = {
+        role: (new.x0 - old.x0, new.y0 - old.y0, new.x1 - old.x1, new.y1 - old.y1)
+        for role, old in before.objects.items()
+        if (new := after.objects[role]) != old
+    }
+    if not changes:
+        return False
+    if data.keys() == {"dx"}:
+        # A multi-target repair can translate several objects by the same dx.
+        dx = data["dx"]
+        return type(dx) is int and all(diff == (dx, 0, dx, 0) for diff in changes.values())
+    role = data.get("role")
+    if not isinstance(role, str) or role not in changes:
+        return False
+    if data.keys() == {"role", "action", "dx"}:
+        kind, delta = data["action"], data["dx"]
+        if kind != "translate_x":
+            return False
+    elif data.keys() == {"role", "kind", "delta", "parent", "number"}:
+        kind, delta = data["kind"], data["delta"]
+        if (data["parent"] != action.parent_digest or type(data["number"]) is not int
+                or data["number"] < 1 or sha256(action.inputs.encode()).hexdigest() != action.revision):
+            return False
+    else:
+        return False
+    if type(delta) is not int or not delta:
+        return False
+    if kind == "translate_x":
+        return len(changes) == 1 and changes[role] == (delta, 0, delta, 0)
+    # A shared source edge may have rotated or mirrored placements. The
+    # hierarchy backend checks their identities and transforms before binding.
+    if kind == "move_left":
+        return changes[role] == (delta, 0, 0, 0)
+    if kind == "move_right":
+        return changes[role] == (0, 0, delta, 0)
+    return False
 
 
 @dataclass(frozen=True)
@@ -247,6 +316,130 @@ class _ReportOutcome:
     facts: tuple[MarkerFact, ...] | None = None
     gds_sha256: str | None = None
     deck_sha256: str | None = None
+
+
+def _canonical(data: object) -> bytes:
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode()
+
+
+def _matches_json(report: DrcEvidence, *, controlled: bool) -> bool:
+    if report.markers is None:
+        return False
+    try:
+        raw = report.report.read_bytes()
+        body = json.loads(raw, object_pairs_hook=_unique_fields)
+        if not isinstance(body, dict) or sha256(raw).hexdigest() != report.report_sha256:
+            return False
+        if controlled:
+            event = body.get("event")
+            return (report.report.name == "controlled-report.json" and isinstance(event, dict)
+                    and event.get("gds_digest") == report.gds.sha256
+                    and sha256(_canonical(event)).hexdigest() == report.verification_id
+                    and raw == _canonical(dict(controlled=True, event=event,
+                                               markers=[asdict(m) for m in report.markers])))
+        if (report.report.name != "report.json" or report.verification_id != report.report_sha256
+                or body.get("scope") != "full" or body.get("exit_code") != 0
+                or body.get("gds") != report.gds.sha256 or body.get("after_sha256") != report.gds.sha256
+                or body.get("markers") != [m.position for m in report.markers]):
+            return False
+        rules = body.get("rules")
+        if not isinstance(rules, list) or len(rules) != 1 or not isinstance(rules[0], dict):
+            return False
+        rule = rules[0]
+        spacing = rule.get("spacing_dbu")
+        if (type(spacing) is not int or spacing < 1
+                or report.command != ("klayout.db.Region.space_check", str(spacing))
+                or sha256(_canonical(rule)).hexdigest() != report.env.actual.deck_sha256
+                or report.categories != (rule.get("name"),)):
+            return False
+        for marker in report.markers:
+            edges = re.findall(r"\((-?\d+),(-?\d+);(-?\d+),(-?\d+)\)", marker.position)
+            key = sorted(tuple(sorted(((int(x), int(y)), (int(u), int(v)))))
+                         for x, y, u, v in edges)
+            if (len(key) != 2 or repr(key) != marker.key or report.categories != (marker.rule,)
+                    or marker.multiplicity != 1):
+                return False
+        return True
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def _matches_batch(report: DrcEvidence) -> bool:
+    """Compare each M04 location and count to the original batch output."""
+    try:
+        raw = report.report.read_bytes()
+        if (report.markers is None or report.report.stat().st_nlink != 1
+                or sha256(raw).hexdigest() != report.report_sha256):
+            return False
+        root = ET.fromstring(raw)
+        db = rdb.ReportDatabase("binding")
+        db.load(str(report.report))
+        layout = report.gds.layout
+        rules = {c.path(): c.name() for c in db.each_category()}
+        items = root.findall("./items/item")
+        if (db.top_cell_name != layout.top_cell or root.tag != "report-database"
+                or len(root.findall("items")) != 1 or root.findall(".//item") != items
+                or tuple(c.text for c in root.findall("./categories/category/name")) != report.categories
+                or set(rules.values()) != set(report.categories)
+                or len(items) != db.num_items() or len(items) != len(report.markers)):
+            return False
+        original = root.findtext("original-file")
+        inputs = Path("/inputs") if report.docker else report.directory
+        if original and inputs / original != inputs / "input.gds":
+            return False
+        for item, marker in zip(items, report.markers, strict=True):
+            if (item.findtext("cell") != layout.top_cell
+                    or rules.get(item.findtext("category") or "") != marker.rule
+                    or item.findtext("multiplicity") != str(marker.multiplicity)
+                    or marker.multiplicity < 1 or len(item.findall(".//value")) != 1
+                    or item.findtext("values/value") != marker.position
+                    or (marker.rule, marker.layer, marker.datatype) not in report.env.actual.spacing_rules
+                    or (marker.layer, marker.datatype) != (layout.layer, layout.datatype)):
+                return False
+            # G2 consumes the normalized key, so checking raw position alone
+            # would let a substituted key change whether a location is new.
+            # Use the original decimal text. Binary floats can change 0.026
+            # to 0.026000000000000002 and reject an exact 26 DBU coordinate.
+            positions = marker.position.removeprefix("edge-pair: ").split("/")
+            if len(positions) != 2:
+                return False
+            edges = []
+            for position in positions:
+                if not position.startswith("(") or not position.endswith(")"):
+                    return False
+                x, y, u, v = (Fraction(n) / Fraction(str(layout.dbu))
+                              for n in re.split("[,;]", position[1:-1]))
+                if x != u or any(n.denominator != 1 for n in (x, y, v)):
+                    return False
+                edges.append((int(x), int(min(y, v)), int(max(y, v))))
+            if repr(tuple(sorted(edges))) != marker.key:
+                return False
+        return _file_digest(report.report) == report.report_sha256
+    except (OSError, ET.ParseError, RuntimeError, ValueError, ArithmeticError, LookupError):
+        return False
+
+
+def _matches_run(report: DrcEvidence) -> bool:
+    # W16 and the controlled replay adapter supply their own JSON evidence.
+    # Neither uses the M04 batch directory or its .lyrdb representation.
+    source = report.env.actual.source
+    if source == "controlled" and report.command == ("controlled-replay",):
+        return _matches_json(report, controlled=True)
+    if source == "local klayout.db" and report.command[:1] == ("klayout.db.Region.space_check",):
+        return _matches_json(report, controlled=False)
+
+    directory = report.directory
+    output = directory / "output" if report.docker else directory
+    inputs = Path("/inputs") if report.docker else directory
+    destination = Path("/out/report.lyrdb") if report.docker else report.report
+    expected = (report.env.actual.klayout_path, "-b", "-r", str(inputs / "deck.lydrc"),
+                "-rd", f"in_gds={inputs / 'input.gds'}", "-rd", f"report_file={destination}")
+    return (report.command == expected and directory.name == report.verification_id
+            and report.report == output / "report.lyrdb" and report.exit_code == 0
+            and _file_digest(directory / "input.gds") == report.gds.sha256
+            and _file_digest(directory / "deck.lydrc") == report.env.actual.deck_sha256
+            and _matches_batch(report))
 
 
 def _verify_report(
@@ -313,6 +506,8 @@ def _verify_report(
         return _ReportOutcome("INVALID", f"{role} deck changed")
     if sorted(report.categories) != sorted(catalog):
         return _ReportOutcome("UNVERIFIED", f"incomplete or unexpected full catalog for {role}")
+    if not _matches_run(report):
+        return _ReportOutcome("INVALID", f"{role} report does not match recorded run")
     facts = tuple(
         MarkerFact(marker.rule, marker.key, marker.multiplicity) for marker in report.markers
     )
@@ -351,7 +546,7 @@ def bind(candidate: Candidate, evidence: EvidenceSet) -> Verification:
             parent_digest=candidate.parent_digest,
             candidate_digest=candidate.gds.sha256,
             revision=candidate.revision,
-            action_sha256=candidate.action.sha256,
+            action_sha256=candidate.action.sha256 if isinstance(candidate.action, ActionRecord) else "",
             verification_id=verification_id,
             report_sha256=report_sha256,
             candidate_path=str(candidate.gds.path),
@@ -384,6 +579,9 @@ def bind(candidate: Candidate, evidence: EvidenceSet) -> Verification:
     gap = _script_gap(action)
     if gap is not None:
         return refuse(gap[0], gap[1])
+
+    if action.sha256 != candidate.locked_action_sha256:
+        return refuse("INVALID", "action record changed after locking")
 
     gds_digest = _file_digest(Path(candidate.gds.path))
     if gds_digest is None:
@@ -433,8 +631,20 @@ def bind(candidate: Candidate, evidence: EvidenceSet) -> Verification:
     parent_deck_sha256 = parent.deck_sha256
     if parent.status != "VERIFIED":
         return refuse(parent.status, parent.reason)
+    if parent.deck_sha256 != cand.deck_sha256:
+        return refuse("INVALID", "parent and candidate decks differ")
+    if evidence.parent_report is None or evidence.report is None:
+        return refuse("UNVERIFIED", "missing report")
+    if (evidence.report.env.actual.source != evidence.parent_report.env.actual.source
+            or evidence.report.command[:1] != evidence.parent_report.command[:1]
+            or evidence.report.env.actual.klayout_version != evidence.parent_report.env.actual.klayout_version):
+        return refuse("INVALID", "parent and candidate report sources differ")
     if parent.verification_id == cand.verification_id:
         return refuse("INVALID", "verification id reused across reports")
+
+    if action.kind == "synthetic":
+        if not _matches_action(action, evidence.parent_report.gds.layout, candidate.gds.layout):
+            return refuse("INVALID", "action does not match read-back geometry")
 
     hard = evidence.hard_checks
     if hard is None:
