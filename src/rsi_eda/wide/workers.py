@@ -357,6 +357,71 @@ def visible_edge_index(features: tuple[Feature, ...]) -> dict[str, dict[str, lis
     return index
 
 
+def _edge_identities(features: tuple[Feature, ...], semantics: str,
+                     connection: ConnectionBinding | None) -> dict[str, dict[str, object]]:
+    """Join visible roles to verified intent, never infer a net from a placement or source."""
+    sources: dict[str, list[str]] = {}
+    nets: dict[str, list[str]] = {}
+    for feature in features:
+        sources.setdefault(feature.source, []).append(feature.role)
+        if semantics == "electrical" and feature.net.strip():
+            nets.setdefault(feature.net, []).append(feature.role)
+    for table in (sources, nets):
+        for cohort in table.values():
+            cohort.sort()
+    groups: dict[str, list[str]] = {}
+    if connection is not None:
+        for component in connection.intent.components:
+            members = sorted(component)
+            groups.update(dict.fromkeys(component, members))
+        for role in connection.intent.nonconductive:
+            groups[role] = []
+
+    result: dict[str, dict[str, object]] = {}
+    for feature in features:
+        role = feature.role
+        if role in result:
+            raise ValueError("conflicting feature role")
+        state = "unknown"
+        members = []
+        if feature.net in nets:
+            state, members = "named", nets[feature.net]
+        elif role in groups:
+            members = groups[role]
+            state = "declared" if members else "nonconductive"
+        result[role] = {
+            "role": role, "source": feature.source, "same_source": sources[feature.source],
+            "path": [asdict(instance) for instance in feature.path],
+            "net_label": feature.net, "semantics": semantics, "state": state, "members": members,
+        }
+    return result
+
+
+def _target_edge_facts(target: Location, rule: mechanism.DevelopmentRule,
+                       index: dict[str, dict[str, list[str]]],
+                       identities: dict[str, dict[str, object]]) -> dict[str, object]:
+    """Decode only the bounded, exact repr of a pair of integer DBU segments."""
+    label = f"{target.rule}@{target.key}"
+    unknown: dict[str, object] = {"target": label, "status": "unknown", "edges": []}
+    if target.rule != rule.name or len(target.key) > 2048:
+        return unknown
+    coords = re.findall(r"-?[0-9]+", target.key)
+    if len(coords) != 8:
+        return unknown
+    a, b, c, d, e, f, g, h = map(int, coords)
+    pair = [((a, b), (c, d)), ((e, f), (g, h))]
+    if repr(pair) != target.key or any(start == end for start, end in pair):
+        return unknown
+    layer = index.get(f"{rule.layer}/{rule.datatype}", {})
+    edges = []
+    for start, end in pair:
+        roles = layer.get(str(tuple(sorted((start, end)))), [])
+        status = "multiple" if len(roles) > 1 else "unique" if roles else "unknown"
+        edges.append({"edge": (start, end), "roles": roles, "status": status,
+                      "identities": [identities[role] for role in roles]})
+    return {"target": label, "layer": rule.layer, "datatype": rule.datatype, "edges": edges}
+
+
 def connections_by_task(plan: BatchPlan, connections: tuple[ConnectionBinding, ...]) -> dict[str, ConnectionBinding]:
     """Reject ambiguous or foreign assignment before dispatch. Each worker checks its own pin."""
     eligible = {p.seed.task_id for p in plan.selected if p.seed.purpose == "transfer"}
@@ -414,13 +479,18 @@ def visible_task(slot: Slot, parent: AdmittedParent, found: Retrieval, locked: B
             or target.parent_digest != report.gds_sha256 or target.report_digest != report.report_sha256
             or target.revision != charge.revision):
         raise ValueError("connection context differs from admission")
+    connectivity = _connectivity(slot, parent, connection)
+    index = visible_edge_index(parent.scene.features)
+    identities = _edge_identities(parent.scene.features, str(connectivity["net_semantics"]), connection)
     return json.dumps({
-        "connectivity": _connectivity(slot, parent, connection),
+        "connectivity": connectivity,
         "mode": "wide", "task_id": slot.pick.seed.task_id, "parent": parent.report.gds_sha256,
         "targets": [f"{t.rule}@{t.key}" for t in parent.policy.targets],
         "rule": asdict(slot.binding.rule), "dbu_pm": parent.scene.dbu_pm,
         "objects": [asdict(f) for f in parent.scene.features],
-        "edge_index": visible_edge_index(parent.scene.features),
+        "edge_index": index,
+        "target_edge_facts": [_target_edge_facts(t, slot.binding.rule, index, identities)
+                              for t in parent.policy.targets],
         "max_delta": slot.max_delta, "bounds": asdict(slot.bounds),
         "guidance": _guidance(found, locked),
     }, sort_keys=True)

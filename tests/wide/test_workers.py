@@ -1589,3 +1589,104 @@ def test_deepseek_overlimit_edit_never_runs(
         assert row["spent"]["api"] == row["online_calls"] == row["spent"]["drc"] == 1
         assert row["spent"]["program"] == row["spent"]["preview"] == 0
         assert row["submission"] == "NOT_REQUESTED" and "candidate" not in row
+
+
+def test_target_edge_owners_only_from_current_contours(tmp_path: Path) -> None:
+    _, flat, shared = cases(tmp_path)
+    for slot, height, roles, sibling in (
+        (flat, 16, ["left", "right"], shared),
+        (shared, 12, ["wall", "i0001_pad"], flat),
+    ):
+        parent, found, view = connection_inputs(slot)
+        pair = [((12, 0), (12, height)), ((26, 0), (26, height))]
+        parent = replace(parent, policy=Policy("target_strict", (Location(slot.binding.rule.name, repr(pair)),)))
+        shown = workers.visible_task(slot, parent, found, view)
+        assert sibling.pick.seed.task_id not in shown and str(tmp_path) not in shown
+        data = json.loads(shown)
+        row, = data["target_edge_facts"]
+        assert row["target"] == data["targets"][0]
+        assert (row["layer"], row["datatype"]) == (20, 0)
+        for i, edge in enumerate(row["edges"]):
+            assert edge["edge"] == [[pair[i][0][0], 0], [pair[i][1][0], height]]
+            assert edge["roles"] == [roles[i]] and edge["status"] == "unique"
+        assert len(row["edges"]) == 2  # Right closes the contour, pad runs in reverse.
+
+
+def test_target_edge_occurrences_and_unresolved_keys(tmp_path: Path) -> None:
+    _, slot, _ = cases(tmp_path)
+    parent, found, view = connection_inputs(slot)
+    left = parent.scene.features[0]
+    other = replace(left, role="peer", points=tuple(reversed(left.points)))
+    twice = replace(left, role="fold", points=((12, 0), (12, 16), (12, 0), (10, 7)))
+    objects = (other, twice, left, replace(left, datatype=2, role="mark"), replace(left, layer=21, role="pad"))
+    key = "[((12, 0), (12, 16)), ((26, 0), (26, 9))]"
+    invalid = ["edge", key + " # extra", key.replace("12", "012"), key.replace("12", "True"),
+               key.replace("(12, 16)", "(12, 0)"), key.replace("12", "12.0")]
+    targets = tuple(Location(slot.binding.rule.name, k) for k in (key, *invalid)) + (Location("foreign", key),)
+    parent = replace(parent, scene=replace(parent.scene, features=objects), policy=Policy("target_strict", targets))
+    data = json.loads(workers.visible_task(slot, parent, found, view))
+    facts = data["target_edge_facts"]
+    assert [entry["target"] for entry in facts] == data["targets"]
+    first, missing = facts[0]["edges"]
+    assert first["status"] == "multiple" and first["roles"] == ["fold", "fold", "left", "peer"]
+    assert [owner["role"] for owner in first["identities"]] == first["roles"]
+    assert missing["status"] == "unknown" and missing["roles"] == [] and missing["identities"] == []
+    assert all(item["status"] == "unknown" and item["edges"] == [] for item in facts[1:])
+
+
+def test_target_identity_uses_electrical_or_declared_members(tmp_path: Path) -> None:
+    _, flat, shared = cases(tmp_path)
+    for slot, height in ((flat, 16), (shared, 12)):
+        parent, found, view = connection_inputs(slot)
+        key = repr([((12, 0), (12, height)), ((26, 0), (26, height))])
+        parent = replace(parent, policy=Policy("target_strict", (Location(slot.binding.rule.name, key),)))
+        before = asdict(parent)
+        data = json.loads(workers.visible_task(slot, parent, found, view))
+        first, second = data["target_edge_facts"][0]["edges"]
+        if slot is flat:
+            assert first["identities"] == [dict(role="left", source="left", path=[], same_source=["left"],
+                                               semantics="electrical", net_label="a", state="named",
+                                               members=["left", "via"])]
+            assert second["identities"][0]["members"] == ["right"]
+        else:
+            assert second["identities"][0]["state"] == "unknown"
+            assert second["identities"][0]["members"] == []
+            intent = transfer_declaration(slot)
+            binding = workers.ConnectionBinding(intent, canonical_digest(intent))
+            declared = json.loads(workers.visible_task(slot, parent, found, view, connection=binding))
+            left, right = declared.pop("target_edge_facts")[0]["edges"]
+            assert left["identities"][0]["members"] == ["wall"]
+            assert right["identities"] == [dict(
+                role="i0001_pad", source="VIA_dev/pad", same_source=["i0001_pad", "i0002_pad"],
+                path=[dict(placement="i0001", definition="VIA_dev", rotation=1, mirror=False)],
+                semantics="placement", net_label="i0001/pad", state="declared",
+                members=["i0001_cut", "i0001_pad"],
+            )]
+            data.pop("target_edge_facts")
+            data.pop("connectivity")
+            declared.pop("connectivity")
+            assert declared == data
+        assert asdict(parent) == before
+
+
+def test_target_identity_preserves_exclusions_and_rejects_conflicts(tmp_path: Path) -> None:
+    _, flat, shared = cases(tmp_path)
+    parent, found, view = connection_inputs(shared)
+    key = "[((12, 0), (12, 12)), ((26, 0), (26, 12))]"
+    parent = replace(parent, policy=Policy("target_strict", (Location(shared.binding.rule.name, key),)))
+    intent = transfer_declaration(shared)
+    excluded = replace(intent, components=intent.components[1:], nonconductive=("wall", "pin"))
+    binding = workers.ConnectionBinding(excluded, canonical_digest(excluded))
+    shown = json.loads(workers.visible_task(shared, parent, found, view, connection=binding))
+    owner, = shown["target_edge_facts"][0]["edges"][0]["identities"]
+    assert owner["state"] == "nonconductive" and owner["members"] == []
+    for bad in (replace(intent, task_id=flat.pick.seed.task_id), replace(intent, nonconductive=("wall", "pin"))):
+        with pytest.raises(ValueError, match="connection"):
+            workers.visible_task(shared, parent, found, view,
+                                 connection=workers.ConnectionBinding(bad, canonical_digest(bad)))
+    parent, found, view = connection_inputs(flat)
+    left = parent.scene.features[0]
+    collision = replace(left, source="other", net="unrelated")
+    scene = replace(parent.scene, features=(*parent.scene.features, collision))
+    with pytest.raises(ValueError, match="role"):
+        workers.visible_task(flat, replace(parent, scene=scene), found, view)
