@@ -15,7 +15,7 @@ from rsi_eda.gates.g1 import (
     admit_initial,
 )
 from rsi_eda.physical.full_drc import DrcEvidence, check
-from rsi_eda.physical.pair_gds import PairLayout, round_trip
+from rsi_eda.physical.pair_gds import BoundGds, PairLayout, round_trip
 from rsi_eda.physical.preflight import ProbeRecord, ProcessProfile, probe
 from rsi_eda.runtime.budget import Charge, Ledger, reserve
 from rsi_eda.synthetic.pair import Incidental, Target
@@ -103,14 +103,21 @@ def _environment(base: Path) -> ProcessProfile:
     )
 
 
-def _evidence(base: Path, rows: list[tuple[str, int, int, int, int]]) -> DrcEvidence:
+def _evidence(
+    base: Path, rows: list[tuple[str, int, int, int, int]], *, multiplicity: int = 1
+) -> DrcEvidence:
     base.mkdir(mode=0o700)
     layout = PairLayout(
         "PAIR", 0.001, 71, 3,
         {"left_route": Rect(0, 0, 10, 12), "right_route": Rect(14, 2, 26, 14)},
     )
     gds = round_trip(layout, base / "layout.gds")
-    _write_report(base / "current.lyrdb", rows)
+    raw = base / "current.lyrdb"
+    _write_report(raw, rows)
+    if multiplicity != 1:
+        raw.write_text(raw.read_text().replace(
+            "<multiplicity>1</multiplicity>", f"<multiplicity>{multiplicity}</multiplicity>"
+        ))
     env = probe(_environment(base))
     ledger = Ledger("task", {"drc": 1}, seconds=30)
     permit = reserve(
@@ -198,9 +205,10 @@ def test_double_credit(tmp_path: Path) -> None:
     assert admission.reason == "double_credit: TEST.S.1 ((10, 2, 6), (14, 2, 6))"
 
     grouped = Scenario(targets=(TARGET_A, same_window), groups=(("t-a", "t-b"),))
-    admitted = admit_initial(grouped, initial)
-    assert admitted.status == "ADMITTED"
-    assert [goal.count for goal in admitted.goals] == [1, 1]
+    refused = admit_initial(grouped, initial)
+    assert refused.status == "REJECTED"
+    assert refused.reason == admission.reason
+    assert [goal.count for goal in refused.goals] == [1, 1]
 
     extras = [
         ("TEST.S.1", 10, 14, 2, 6),
@@ -296,3 +304,102 @@ def test_double_credit(tmp_path: Path) -> None:
     )
     assert uncovered.status == "UNVERIFIED"
     assert uncovered.reason == "rule not covered: TEST.S.1"
+
+
+def test_clean_side_counts_every_occurrence(tmp_path: Path) -> None:
+    initial = _evidence(tmp_path / "dirty", [("TEST.S.1", 30, 34, 2, 6)], multiplicity=3)
+    assert initial.markers is not None and initial.markers[0].multiplicity == 3
+    decision = admit_initial(Scenario(targets=(CLEAN,)), initial)
+    assert decision.status == "REJECTED" and decision.reason == "t-clean: unexpected_marker"
+    assert decision.goals[0].count == 3
+
+
+def test_clean_contract_must_allow_zero(tmp_path: Path) -> None:
+    initial = _evidence(tmp_path / "clean", [])
+    assert admit_initial(Scenario(targets=(CLEAN,)), initial).status == "ADMITTED"
+    contradictory = replace(CLEAN, min_count=1, max_count=1)
+    decision = admit_initial(Scenario(targets=(contradictory,)), initial)
+    assert decision.status == "REJECTED" and "invalid count bounds" in decision.reason
+
+
+def test_group_uses_disjoint_locations_and_retains_multiplicity(tmp_path: Path) -> None:
+    initial = _evidence(tmp_path / "group", ROWS[:2], multiplicity=2)
+    targets = tuple(replace(t, min_count=2, max_count=2) for t in (TARGET_A, TARGET_B))
+    result = admit_initial(Scenario(targets=targets, groups=(("t-a", "t-b"),)), initial)
+    assert result.status == "ADMITTED"
+    a, b = result.goals
+    assert a.count == b.count == 2
+    assert a.marker_keys == ("((10, 2, 6), (14, 2, 6))",) * 2
+    assert b.marker_keys == ("((10, 7, 11), (14, 7, 11))",) * 2
+
+
+def test_clean_side_needs_an_identified_readable_input(tmp_path: Path) -> None:
+    case = Scenario(targets=(CLEAN,))
+    initial = _evidence(tmp_path / "source", [])
+    assert admit_initial(case, initial).status == "ADMITTED"
+    unidentified = admit_initial(case, replace(initial, verification_id=""))
+    assert unidentified.status == "UNVERIFIED" and "verification id" in unidentified.reason
+
+
+def test_changed_gds_is_not_evidence_of_a_clean_side(tmp_path: Path) -> None:
+    case = Scenario(targets=(CLEAN,))
+    initial = _evidence(tmp_path / "source", [])
+    initial.gds.path.write_bytes(initial.gds.path.read_bytes() + b"changed")
+    mismatch = admit_initial(case, initial)
+    assert mismatch.status == "UNVERIFIED" and "GDS" in mismatch.reason
+
+
+def test_missing_cached_marker_cannot_turn_a_dirty_report_clean(tmp_path: Path) -> None:
+    initial = _evidence(tmp_path / "dirty", [("TEST.S.1", 30, 34, 2, 6)])
+    assert initial.markers
+    result = admit_initial(Scenario(targets=(CLEAN,)), replace(initial, markers=()))
+    assert result.status == "UNVERIFIED" and "report" in result.reason
+
+
+def test_clean_side_requires_rule_coverage_on_its_own_layer(tmp_path: Path) -> None:
+    initial = _evidence(tmp_path / "empty", [])
+    for target in (replace(CLEAN, layer=72), replace(CLEAN, datatype=4)):
+        result = admit_initial(Scenario(targets=(target,)), initial)
+        assert result.status == "UNVERIFIED" and "coverage" in result.reason
+
+
+def test_report_cannot_be_moved_to_another_run(tmp_path: Path) -> None:
+    dirty = _evidence(tmp_path / "dirty", [("TEST.S.1", 30, 34, 2, 6)])
+    clean = _evidence(tmp_path / "clean", [])
+    borrowed = replace(dirty, markers=(), report=clean.report, report_sha256=clean.report_sha256)
+    decision = admit_initial(Scenario(targets=(CLEAN,)), borrowed)
+    assert decision.status == "UNVERIFIED" and "report" in decision.reason
+
+
+def test_a_lost_row_is_not_a_missing_target(tmp_path: Path) -> None:
+    initial = _evidence(tmp_path / "a", ROWS[:1])
+    result = admit_initial(Scenario(targets=(TARGET_A,)), replace(initial, markers=()))
+    assert result.status == "UNVERIFIED" and "report" in result.reason
+
+
+def test_cached_position_must_match_the_original_row(tmp_path: Path) -> None:
+    initial = _evidence(tmp_path / "a", ROWS[:1])
+    assert initial.markers
+    moved = replace(initial.markers[0], bounds=TARGET_B.window, projection=TARGET_B.interval,
+                    key="((10, 7, 11), (14, 7, 11))")
+    result = admit_initial(Scenario(targets=(TARGET_B,)), replace(initial, markers=(moved,)))
+    assert result.status == "UNVERIFIED" and "report" in result.reason
+
+
+def test_rehashed_gds_still_must_match_the_checked_input(tmp_path: Path) -> None:
+    initial = _evidence(tmp_path / "source", [])
+    path = initial.gds.path
+    path.write_bytes(path.read_bytes() + b"changed")
+    assert isinstance(initial.gds, BoundGds)
+    rehashed = replace(initial.gds, sha256=sha256(path.read_bytes()).hexdigest())
+    result = admit_initial(Scenario(targets=(CLEAN,)), replace(initial, gds=rehashed))
+    assert result.status == "UNVERIFIED" and "GDS" in result.reason
+
+
+def test_checked_deck_must_still_match_the_registered_digest(tmp_path: Path) -> None:
+    initial = _evidence(tmp_path / "source", [])
+    checked = initial.directory / "deck.lydrc"
+    checked.chmod(0o600)
+    checked.write_bytes(b"different deck")
+    result = admit_initial(Scenario(targets=(CLEAN,)), initial)
+    assert result.status == "UNVERIFIED" and "deck" in result.reason
