@@ -237,6 +237,12 @@ def review_claims(
     verdicts: list[ClaimVerdict] = []
     g2_decisions: tuple[tuple[str, str], ...] = ()
     claims = proposal.claims
+    cited = set(proposal.citations)
+    scoped = EvidenceReview(
+        facts=tuple(fact for fact in evidence.facts if fact.evidence_id in cited),
+        problems=tuple(item for item in evidence.problems if item.ref in cited),
+        publishable=evidence.publishable,
+    )
     if not claims:
         claims = (
             Claim(
@@ -246,7 +252,7 @@ def review_claims(
             ),
         )
     for claim in claims:
-        verdict = _review_claim(claim, evidence, protocol)
+        verdict = _review_claim(claim, scoped, protocol)
         if verdict.status == "verified_counterexample" and protocol is not None:
             g2_decisions = tuple((arm.arm, arm.g2_decision) for arm in protocol.arms)
         verdicts.append(verdict)
