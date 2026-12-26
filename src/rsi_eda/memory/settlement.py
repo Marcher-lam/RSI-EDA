@@ -287,6 +287,22 @@ def _proposal_binding_problem(
     return None
 
 
+def _evidence_binding_problem(
+    sealed_task: SealedTask, evidence: EvidenceReview
+) -> str | None:
+    for fact in evidence.facts:
+        if (
+            fact.task_id != sealed_task.task_id
+            or fact.run_id != sealed_task.run_id
+            or fact.revision != sealed_task.revision
+        ):
+            return (
+                f"evidence {fact.evidence_id} is not bound to sealed task "
+                f"{sealed_task.task_id}"
+            )
+    return None
+
+
 def settle_one(
     binding: Binding,
     sealed_task: SealedTask,
@@ -357,6 +373,20 @@ def settle_one(
             attempt=1,
         )
     evidence = resolve_evidence(sealed_task.evidence, policy.archive, policy.permits)
+    evidence_problem = _evidence_binding_problem(sealed_task, evidence)
+    if evidence_problem is not None:
+        return Settlement(
+            status="REJECTED",
+            event_id=event_id,
+            request_digest="",
+            commit_id=None,
+            snapshot_id=None,
+            replayed=False,
+            reason=evidence_problem,
+            base_commit=binding.commit_id,
+            candidate_digest=candidate_digest,
+            attempt=1,
+        )
     decision = review_claims(learn_proposal, evidence, policy.protocol)
     identity = identify_request(
         event_id, learn_proposal, binding.commit_id, evidence
@@ -378,7 +408,14 @@ def settle_one(
             event_id, request, sealed_task, evidence, decision, revision, policy
         ),
     )
-    return coordinate(store, request, decision, policy.coordinator)
+    return coordinate(
+        store,
+        request,
+        decision,
+        policy.coordinator,
+        archive=policy.archive,
+        permits=policy.permits,
+    )
 
 
 def _str(data: dict[str, object], key: str) -> str:
@@ -586,12 +623,18 @@ def replay_settlement(
         return _mismatch(event_id, f"settlement record is malformed: {exc}", checked)
 
     checked.append("source")
+    task_id = ""
+    task_run_id = ""
+    task_revision = 0
     try:
         sealed_raw = task_data.get("sealed")
         if type(sealed_raw) is not bool:
             raise ValueError("sealed must be boolean")
+        task_id = _str(task_data, "task_id")
+        task_run_id = _str(task_data, "run_id")
+        task_revision = _int(task_data, "revision")
         source = SealedSource(
-            seal_id=_str(task_data, "task_id"),
+            seal_id=task_id,
             origin=_str(task_data, "origin"),
             split=_str(task_data, "split"),
             sealed=sealed_raw,
@@ -616,6 +659,17 @@ def replay_settlement(
     recomputed_review = resolve_evidence(
         evidence_refs, context.archive, context.permits
     )
+    for fact in recomputed_review.facts:
+        if (
+            fact.task_id != task_id
+            or fact.run_id != task_run_id
+            or fact.revision != task_revision
+        ):
+            return _mismatch(
+                event_id,
+                f"evidence {fact.evidence_id} is not bound to the recorded task",
+                checked,
+            )
     recomputed_plain = _review_json(recomputed_review)
     recorded_plain = _review_json(recorded_review)
     if recomputed_plain != recorded_plain:
@@ -685,6 +739,13 @@ def replay_settlement(
             != record.get("revision_digest")
         ):
             return _mismatch(event_id, "revision digest differs", checked)
+        review_ids = {fact.evidence_id for fact in recomputed_review.facts}
+        if not set(revision.evidence_refs) <= review_ids:
+            return _mismatch(
+                event_id,
+                "revision cites evidence outside the recorded review",
+                checked,
+            )
 
     checked.append("request")
     original_base = record.get("original_base")

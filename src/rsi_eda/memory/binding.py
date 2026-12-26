@@ -169,6 +169,42 @@ def _verify_snapshot(
         raise _BindingError(str(exc)) from exc
 
 
+def _check_view_members(view: FrozenView, snapshot: Snapshot) -> None:
+    by_key = {
+        (entry.experience_id, entry.revision): entry.value
+        for entry in snapshot.entries
+    }
+    if len(by_key) != len(snapshot.entries):
+        raise _BindingError("source snapshot has duplicate entries")
+    visible: set[tuple[str, int]] = set()
+    for entry in view.entries:
+        key = (entry.experience_id, entry.revision)
+        if key in visible:
+            raise _BindingError("view lists a member more than once")
+        visible.add(key)
+        source = by_key.get(key)
+        if source is None:
+            raise _BindingError(
+                "view entry is not a member of the source snapshot"
+            )
+        if source != entry:
+            raise _BindingError(
+                "view entry does not match the source snapshot"
+            )
+    excluded: set[tuple[str, int]] = set()
+    for item in view.excluded:
+        key = (item.experience_id, item.revision)
+        if key in excluded or key in visible:
+            raise _BindingError("view excluded audit overlaps its entries")
+        excluded.add(key)
+        if key not in by_key:
+            raise _BindingError(
+                "view excluded entry is not a member of the source snapshot"
+            )
+    if visible | excluded != set(by_key):
+        raise _BindingError("view does not cover the source snapshot entries")
+
+
 def _check_commit(
     store: ObjectStore,
     commit_id: str | None,
@@ -227,7 +263,8 @@ def _load_frozen(request: BindingRequest, store: ObjectStore) -> Binding:
         raise _BindingError(
             "view source snapshot does not match the expected manifest"
         )
-    _verify_snapshot(store, request.snapshot_ref, request.registry)
+    snapshot = _verify_snapshot(store, request.snapshot_ref, request.registry)
+    _check_view_members(view, snapshot)
     commit_id = _check_commit(
         store,
         request.expected_commit,
@@ -311,11 +348,12 @@ def _restore(
             or previous.snapshot_sha256 != view.source_snapshot_sha256
         ):
             raise _BindingError("view source snapshot does not match the binding")
-        _verify_snapshot(
+        snapshot = _verify_snapshot(
             store,
             SnapshotRef(view.source_snapshot_id, view.source_snapshot_sha256),
             request.registry,
         )
+        _check_view_members(view, snapshot)
         _check_commit(
             store,
             previous.commit_id,

@@ -144,6 +144,13 @@ def _hard_filter_reasons(
         reasons.append("physical relation differs from the experience scope")
     if revision.match.topology != facts.topology:
         reasons.append("local topology differs from the experience scope")
+    if revision.match.interval is not None:
+        scope_low, scope_high = revision.match.interval
+        target_low, target_high = target.interval
+        if not (scope_low <= target_low and target_high <= scope_high):
+            reasons.append(
+                "target interval is outside the experience scope"
+            )
     if facts.protected:
         reasons.append("target object is protected")
     if facts.via_protected:

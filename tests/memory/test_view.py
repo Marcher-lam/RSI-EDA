@@ -226,6 +226,19 @@ def test_text_only_export(tmp_path: Path) -> None:
     with pytest.raises(ViewError):
         verify_frozen_view(rewritten_audit)
 
+    swapped_entry = replace(
+        snapshot.entries[0],
+        value=replace(
+            snapshot.entries[0].value,
+            guidance=replace(
+                snapshot.entries[0].value.guidance, claim="不在快照中"
+            ),
+        ),
+    )
+    swapped = replace(snapshot, entries=(swapped_entry,) + snapshot.entries[1:])
+    with pytest.raises(ViewError):
+        export_view(swapped, policy, evidence)
+
 
 @pytest.mark.parametrize(
     ("evidence", "policy", "keyword"),

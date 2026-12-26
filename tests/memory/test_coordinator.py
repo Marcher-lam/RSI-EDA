@@ -46,6 +46,7 @@ from rsi_eda.memory.revision import (
 )
 from rsi_eda.memory.rollback import RollbackPolicy, rollback
 from rsi_eda.memory.snapshot import SnapshotRef, verify_snapshot
+from rsi_eda.memory.view import ViewPolicy, export_view
 from rsi_eda.memory.writer import WriterPolicy
 
 PUBLISHER = "runtime-publisher"
@@ -434,3 +435,82 @@ def test_bounded_retry(tmp_path: Path) -> None:
     chain = read_history(base_store, read_pointer(base_store))
     assert all(commit.event_id != "event-moving" for commit in chain.commits)
     assert lookup_event(chain, audit, request.identity).outcome == "RETRYABLE"
+
+
+def test_conflict_registers_pause(tmp_path: Path) -> None:
+    _, binding, store = _library(tmp_path)
+    positive = _evidence(tmp_path, evidence_id="evidence-00001")
+    negative = _evidence(
+        tmp_path,
+        evidence_id="evidence-00002",
+        outcome="failed",
+        hard_status="REJECTED",
+    )
+    combined = EvidenceReview(
+        facts=positive.facts + negative.facts,
+        problems=(),
+        publishable=True,
+    )
+    first = _publish(
+        store,
+        positive,
+        "exp-000001",
+        "同网重叠多贡献者时先核对有效边",
+        parent=binding.genesis_commit_id,
+        event_id="event-first",
+        task_id="task-1",
+        min_gap=4,
+    )
+    assert first.status == "PUBLISHED"
+    revision = _revision(
+        "exp-000002",
+        evidence_id="evidence-00002",
+        claim="在相同动作和区间内本次尝试失败",
+        min_gap=4,
+    )
+    proposal = _proposal(
+        task_id="task-2",
+        claim=Claim(
+            text="在相同动作和区间内本次尝试失败",
+            kind="negative",
+            scope="same_net_overlapping_metal",
+        ),
+        evidence_id="evidence-00002",
+    )
+    decision = review_claims(proposal, combined, None)
+    assert decision.outcome == "publish"
+    stale_base = binding.genesis_commit_id
+    request = _request(
+        proposal,
+        combined,
+        revision,
+        stale_base,
+        event_id="event-conflict",
+    )
+
+    settlement = coordinate(
+        store,
+        request,
+        decision,
+        CoordinatorPolicy(max_rebases=2, retry_budget_ms=5000),
+    )
+
+    assert settlement.status == "CONFLICT"
+    pointer = read_pointer(store)
+    snapshot = verify_snapshot(
+        store, SnapshotRef(pointer.snapshot_id, pointer.sha256), _registry()
+    )
+    assert [entry.experience_id for entry in snapshot.entries] == ["exp-000001"]
+    paused = snapshot.entries[0].value
+    assert paused.status == "pending"
+    assert paused.revision == 2
+    assert paused.previous_revision == 1
+    view = export_view(
+        snapshot,
+        ViewPolicy(kind="text", permitted_statuses=("recommended",)),
+        combined,
+    )
+    assert view.entries == ()
+    assert [item.experience_id for item in view.excluded] == ["exp-000001"]
+    records = AuditLog(store.root).for_event("event-conflict")
+    assert any(record.status == "CONFLICT" for record in records)

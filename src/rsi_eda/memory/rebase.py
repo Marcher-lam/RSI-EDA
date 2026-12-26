@@ -3,8 +3,16 @@
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from rsi_eda.memory.evidence import EvidenceReview
-from rsi_eda.memory.revision import Match, Observation, Revision
+from rsi_eda.memory.evidence import EvidenceFact, EvidenceReview
+from rsi_eda.memory.overlap import Scope, compare_scopes
+from rsi_eda.memory.revision import (
+    FactRegistry,
+    FactSpec,
+    Match,
+    Observation,
+    Revision,
+    ValueKind,
+)
 from rsi_eda.memory.snapshot import Snapshot
 
 MergeOutcome = Literal["apply", "merge_evidence", "no_update", "coordinate", "reject"]
@@ -128,21 +136,139 @@ def _same_core(left: Revision, right: Revision) -> bool:
     )
 
 
-def _peer_conflict(current: Snapshot, candidate: Revision) -> str | None:
-    for entry in current.entries:
-        peer = entry.value
-        if peer.experience_id == candidate.experience_id:
+def _fact_negative(fact: EvidenceFact) -> bool:
+    return fact.outcome == "failed" or fact.hard_status == "REJECTED"
+
+
+def _fact_positive(fact: EvidenceFact) -> bool:
+    return fact.hard_status == "PASSED" and fact.outcome != "failed"
+
+
+def _polarity(
+    refs: tuple[str, ...], evidence: EvidenceReview
+) -> tuple[bool, bool]:
+    by_id = {fact.evidence_id: fact for fact in evidence.facts}
+    positive = False
+    negative = False
+    for ref in refs:
+        fact = by_id.get(ref)
+        if fact is None:
             continue
-        if peer.match == candidate.match and (
-            peer.guidance != candidate.guidance
-            or peer.status != candidate.status
-        ):
-            return peer.experience_id
-    return None
+        if _fact_positive(fact):
+            positive = True
+        if _fact_negative(fact):
+            negative = True
+    return positive, negative
 
 
-def _apply(current: Snapshot, intent: Revision, reason: str) -> MergeDecision:
-    peer = _peer_conflict(current, intent)
+def _evidence_conflict(
+    current: Revision, intent: Revision, evidence: EvidenceReview
+) -> bool:
+    cur_pos, cur_neg = _polarity(current.evidence_refs, evidence)
+    in_pos, in_neg = _polarity(intent.evidence_refs, evidence)
+    if in_pos and in_neg:
+        return True
+    if cur_pos and in_neg:
+        return True
+    if cur_neg and in_pos:
+        return True
+    return False
+
+
+def _overlap_registry(left: Revision, right: Revision) -> FactRegistry:
+    facts: dict[str, FactSpec] = {}
+    for revision in (left, right):
+        for observation in revision.match.required_observations:
+            value_type: ValueKind = (
+                "bool" if type(observation.value) is bool else "int"
+            )
+            existing = facts.get(observation.fact)
+            operators = (
+                (observation.operator,)
+                if existing is None
+                else tuple(dict.fromkeys((*existing.operators, observation.operator)))
+            )
+            facts[observation.fact] = FactSpec(
+                fact=observation.fact,
+                value_type=value_type,
+                unit=observation.unit,
+                operators=operators,
+                source="memory",
+                scope="interval",
+            )
+    return FactRegistry(
+        facts=facts,
+        rule_bundles=frozenset(
+            {left.match.rule_bundle, right.match.rule_bundle}
+        ),
+    )
+
+
+def _scope_overlap(left: Revision, right: Revision) -> str:
+    registry = _overlap_registry(left, right)
+    left_scope = Scope(
+        revision=left,
+        action="",
+        action_object="",
+        interval=(0, 1),
+        protections=(),
+    )
+    right_scope = Scope(
+        revision=right,
+        action="",
+        action_object="",
+        interval=(0, 1),
+        protections=(),
+    )
+    return compare_scopes(left_scope, right_scope, registry).outcome
+
+
+def _conflicts_with(
+    peer: Revision, candidate: Revision, evidence: EvidenceReview
+) -> bool:
+    if peer.experience_id == candidate.experience_id:
+        return False
+    if peer.guidance == candidate.guidance and peer.status == candidate.status:
+        return False
+    if peer.match == candidate.match:
+        return True
+    if (
+        peer.match.rule_bundle != candidate.match.rule_bundle
+        or peer.match.physical_relation != candidate.match.physical_relation
+        or peer.match.topology != candidate.match.topology
+    ):
+        return False
+    if _scope_overlap(peer, candidate) == "disjoint":
+        return False
+    cand_pos, cand_neg = _polarity(candidate.evidence_refs, evidence)
+    peer_pos, peer_neg = _polarity(peer.evidence_refs, evidence)
+    return bool((cand_pos and peer_neg) or (cand_neg and peer_pos))
+
+
+def conflicting_peers(
+    current: Snapshot, candidate: Revision, evidence: EvidenceReview
+) -> tuple[Revision, ...]:
+    return tuple(
+        entry.value
+        for entry in current.entries
+        if _conflicts_with(entry.value, candidate, evidence)
+    )
+
+
+def _peer_conflict(
+    current: Snapshot, candidate: Revision, evidence: EvidenceReview
+) -> str | None:
+    peers = conflicting_peers(current, candidate, evidence)
+    return peers[0].experience_id if peers else None
+
+
+def _apply(
+    current: Snapshot,
+    intent: Revision,
+    reason: str,
+    evidence: EvidenceReview,
+) -> MergeDecision:
+    peer = _peer_conflict(current, intent, evidence)
     if peer is not None:
         return MergeDecision(
             "coordinate",
@@ -181,7 +307,12 @@ def rebase(
             )
         if intent.revision != 1 or intent.previous_revision is not None:
             return MergeDecision("reject", "new experience must start at revision 1")
-        return _apply(current, intent, "applied new experience on the current set")
+        return _apply(
+            current,
+            intent,
+            "applied new experience on the current set",
+            evidence,
+        )
 
     if old is not None and cur == old:
         if intent.previous_revision != cur.revision or intent.revision != cur.revision + 1:
@@ -192,6 +323,7 @@ def rebase(
             current,
             intent,
             "baseline unchanged for this experience; revalidated against the current set",
+            evidence,
         )
 
     same_core = _same_core(intent, cur)
@@ -203,6 +335,12 @@ def rebase(
         and intent.status == cur.status
     )
     if same_core or narrowed_evidence_only:
+        if _evidence_conflict(cur, intent, evidence):
+            return MergeDecision(
+                "coordinate",
+                "cited evidence conflicts with the current conclusion; "
+                "coordination required",
+            )
         merged, added = _merge_refs(cur.evidence_refs, intent.evidence_refs)
         if not added:
             detail = (
@@ -212,7 +350,7 @@ def rebase(
             )
             return MergeDecision("no_update", detail)
         candidate = _candidate(cur, intent, merged)
-        peer = _peer_conflict(current, candidate)
+        peer = _peer_conflict(current, candidate, evidence)
         if peer is not None:
             return MergeDecision(
                 "coordinate",

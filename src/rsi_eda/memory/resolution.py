@@ -176,6 +176,7 @@ def _pause(
         revision=source.revision + 1,
         previous_revision=source.revision,
         status="pending",
+        match=replace(source.match, interval=interval),
         change_reason=f"pause disputed range: {reason}",
     )
     entry = PlannedEntry(
@@ -195,7 +196,11 @@ def _pause(
 
 
 def _clone(
-    source: Revision, new_id: str, status: Status, reason: str
+    source: Revision,
+    new_id: str,
+    status: Status,
+    interval: tuple[int, int] | None,
+    reason: str,
 ) -> Revision:
     return replace(
         source,
@@ -203,6 +208,7 @@ def _clone(
         revision=1,
         previous_revision=None,
         status=status,
+        match=replace(source.match, interval=interval),
         change_reason=(
             f"split from {source.experience_id}@{source.revision}: {reason}"
         ),
@@ -218,7 +224,7 @@ def _entry(
 ) -> PlannedEntry:
     return PlannedEntry(
         experience_id=entry_id,
-        revision=_clone(source, entry_id, status, reason),
+        revision=_clone(source, entry_id, status, interval, reason),
         status=status,
         interval=interval,
         source_experience_id=source.experience_id,
