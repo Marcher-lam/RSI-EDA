@@ -5,6 +5,7 @@ import pickle
 import subprocess
 import sys
 import textwrap
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -533,6 +534,23 @@ def test_ordered_text_loop(tmp_path: Path) -> None:
     assert report2.ok is True
     assert report2 == replay_settlement(store, settlement2.event_id, context)
 
+    (tmp_path / "cross").mkdir()
+    c_root, c_store, _, _, c_policy, c_binding = _world(tmp_path / "cross")
+    foreign_task = _sealed_task("task-1", "evidence-00002")
+    foreign_proposal = _propose(foreign_task)
+    foreign_revision = _revision(evidence_refs=("evidence-00002",))
+    commits_before = len(list((c_root / "commits").glob("*.json")))
+    foreign = settle_one(
+        c_binding,
+        foreign_task,
+        SettlementProposal(foreign_proposal, foreign_revision),
+        c_store,
+        c_policy,
+    )
+    assert foreign.status == "REJECTED"
+    assert "bound" in foreign.reason or "task" in foreign.reason
+    assert len(list((c_root / "commits").glob("*.json"))) == commits_before
+
 
 @pytest.mark.parametrize(
     ("origin", "operation"),
@@ -636,6 +654,37 @@ def test_tampered_fixture_replay(tmp_path: Path) -> None:
         archive=archive, permits=permits, registry=_registry(), protocol=None
     )
     assert replay_settlement(store, settlement.event_id, context).ok is True
+
+    record = archive.load_record("evidence-00001")
+    assert record is not None
+    assert record.report is not None
+    input_bytes = archive.read_artifact(record, record.input)
+    candidate_bytes = archive.read_artifact(record, record.candidate)
+    assert input_bytes is not None and candidate_bytes is not None
+    alternate_bytes = b"alternate self-consistent report"
+    forged_record = replace(
+        record,
+        report=ArtifactRef(
+            path=record.report.path,
+            sha256=sha256(alternate_bytes).hexdigest(),
+        ),
+    )
+    alternate = EvidenceArchive(tmp_path / "alternate")
+    alternate.seal(
+        forged_record,
+        {
+            record.input.path: input_bytes,
+            record.candidate.path: candidate_bytes,
+            record.report.path: alternate_bytes,
+        },
+    )
+    alternate_context = ReplayContext(
+        archive=alternate, permits=permits, registry=_registry(), protocol=None
+    )
+    forged = replay_settlement(store, settlement.event_id, alternate_context)
+    assert forged.ok is False
+    assert forged.first_mismatch.startswith("evidence")
+    assert "evidence-00001" in forged.first_mismatch
 
     report_path = archive.root / "evidence-00001" / "report.bin"
     report_path.write_bytes(b"tampered report bytes")
