@@ -13,11 +13,12 @@ from rsi_eda.drs.protocol import Design, Ledger, Policy, register_pair
 from rsi_eda.drs.selection import Branch, Budget, Claim, select_claim
 from rsi_eda.drs.settlement import Experiment, fork_controlled, next_binding, settle_experiment
 from rsi_eda.drs.validation import Independent, RevisionCheck, check_scope
-from rsi_eda.memory.binding import bind
+from rsi_eda.memory.binding import Binding, bind
+from rsi_eda.memory.eligibility import admit_learning
 from rsi_eda.memory.request import canonical_bytes
 from rsi_eda.gates.pair_checks import Endpoint
 from rsi_eda.memory.commit import Settlement
-from rsi_eda.memory.revision import Revision
+from rsi_eda.memory.revision import Match, Observation, Revision
 from rsi_eda.memory.settlement import SettlementPolicy
 from rsi_eda.physical.full_drc import Marker
 from rsi_eda.wide.prefix import Prefix
@@ -80,6 +81,21 @@ def _seal(result: DrsResult, prefix: Prefix, **details: object) -> DrsResult:
     return result
 
 
+def _validate_opening(opening: Binding, trial: Trial, policy: SettlementPolicy) -> None:
+    claim, design = trial.claim, trial.design
+    scope = Match(design.bundle, "spacing", "via", (
+        Observation("margin", "gte", design.scope.lo, "dbu"),
+        Observation("margin", "lte", design.scope.hi, "dbu"),
+    ))
+    original = next((r for r in opening.entries if r.experience_id == claim.experience), None)
+    if (opening.status != "LOADED" or opening.mode != "repair"
+            or not admit_learning(claim.source, "selection", policy.permits).admitted
+            or original is None or original.revision != claim.revision or original.status == "retired"
+            or original.guidance.claim != claim.proposition or original.match != scope
+            or "translate_x" not in original.guidance.procedure):
+        raise ValueError("opening permission, revision, action or scope mismatch")
+
+
 def run_drs(prefix: Prefix, branch: Branch, budget: Budget, trial: Trial,
             output: Path, policy: SettlementPolicy) -> DrsResult:
     selection = select_claim(prefix, branch, budget)
@@ -109,6 +125,7 @@ def run_drs(prefix: Prefix, branch: Branch, budget: Budget, trial: Trial,
         return select_claim(prefix, rest, replace(budget, drc=balance)).missing
 
     try:
+        _validate_opening(opening, trial, policy)
         arms = derive_arms(plan, trial.baseline)
         admission = admit_pair(plan, arms, runtime, ledger)
         if admission.admitted:

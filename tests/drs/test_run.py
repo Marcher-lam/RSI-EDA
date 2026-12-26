@@ -100,3 +100,24 @@ def test_rejected_construction_stays_in_plan(tmp_path: Path) -> None:
     result = run_drs(prefix, branch, Budget(6), trial, tmp_path / "denied", policy)
     assert result.planned == result.invalid == 1 and result.spent == 0 and result.remaining == 6
     assert result.stalled and result.reasons and result.index.is_file()
+
+
+def test_opening_revision_scope_and_permit_before_charging(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from rsi_eda.core.geometry import Interval
+    from .test_derive import design
+    from .test_settlement import seeded
+
+    prefix, branch, policy, _ = seeded(tmp_path)
+    claim, = branch.candidates
+    wide = replace(design(), scope=Interval(2, 9), margins=(9, 2))
+    attempts = ((replace(claim, revision=2), design(), policy),
+                (replace(claim, proposition="unrelated"), design(), policy),
+                (claim, wide, policy), (claim, design(), replace(policy, permits=())))
+    for i, (wrong, proposed, rules) in enumerate(attempts):
+        trial = Trial(wrong, proposed, BASE, POINTS, recorded, cases())
+        output = tmp_path / f"stale-{i}"
+        result = run_drs(prefix, replace(branch, candidates=(wrong,)), Budget(4), trial, output, rules)
+        assert result.planned == result.invalid == 1 and result.valid == result.spent == 0
+        assert result.remaining == 4 and not (output / "pair").exists()
+        assert result.stalled and "opening" in result.reasons[0]
