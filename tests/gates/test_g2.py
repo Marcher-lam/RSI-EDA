@@ -171,3 +171,73 @@ def test_new_location() -> None:
     assert absent_target.decision == "REJECTED"
     assert absent_target.reason == "target_not_in_parent: TEST.S.1 S"
 
+
+
+def _chain(end: tuple[MarkerFact, ...]) -> tuple[Verification, Verification]:
+    middle = (PARENT[0],)
+    first = replace(
+        _verification(PARENT, middle), parent_verification_id="initial", verification_id="a",
+        parent_gds_sha256="0" * 64, candidate_digest="1" * 64,
+        parent_report_sha256="a" * 64, report_sha256="b" * 64,
+        parent_deck_sha256="d" * 64, deck_sha256="d" * 64, catalog=("TEST.S.1",),
+    )
+    second = replace(
+        _verification(middle, end), parent_verification_id="a", verification_id="b",
+        parent_gds_sha256="1" * 64, candidate_digest="2" * 64,
+        parent_report_sha256="b" * 64, report_sha256="c" * 64,
+        parent_deck_sha256="d" * 64, deck_sha256="d" * 64, catalog=("TEST.S.1",),
+    )
+    return first, second
+
+
+def test_other_only_chain_compares_original_targets() -> None:
+    from rsi_eda.gates import g2
+
+    first, second = _chain((PARENT[0],))
+    before = first.lock_digest, second.lock_digest
+    # In isolation, the second transition removes nothing.
+    assert judge(second, BLOCK).reason == "count_not_decreased"
+    strict = g2.compare_chain(first, second, STRICT)
+    block = g2.compare_chain(first, second, BLOCK)
+    assert isinstance(block, g2.Verdict)
+    assert (strict.decision, strict.reason) == ("REJECTED", "target_retained")
+    assert block.advance and not block.task_complete and block.removed == 1
+    assert block.delta and block.delta.removed == Counter({S: 1})
+    assert (first.lock_digest, second.lock_digest) == before
+
+
+@pytest.mark.parametrize("policy", [STRICT, BLOCK])
+def test_new_location_chain_checks_both_bindings(policy: Policy) -> None:
+    from rsi_eda.gates import g2
+
+    first, second = _chain((MarkerFact("TEST.S.1", "R2", 1),))
+    verdict = g2.compare_chain(first, second, policy)
+    assert verdict.decision == "REJECTED" and verdict.reason == "new_location"
+    assert (verdict.removed, verdict.added, verdict.retained) == (2, 1, 0)
+    assert verdict.delta and verdict.delta.removed == Counter({R: 1, S: 1})
+    assert verdict.delta.added == Counter({Location("TEST.S.1", "R2"): 1})
+    for left, right in (
+        (replace(first, hard_status="UNVERIFIED"), second),
+        (first, replace(second, hard_status=None)),
+        (replace(first, status="UNVERIFIED"), second),
+        (first, replace(second, parent_gds_sha256=None)),
+        (replace(first, report_sha256=None), replace(second, parent_report_sha256=None)),
+        (first, replace(second, parent_facts=None)),
+        (first, replace(second, verification_id="")),
+        (first, replace(second, catalog=None)),
+    ):
+        failure = g2.compare_chain(left, right, policy)
+        assert failure.decision == "UNVERIFIED" and failure.delta is None
+    for altered in (
+        replace(second, parent_gds_sha256="f" * 64),
+        replace(second, parent_report_sha256="e" * 64),
+        replace(second, parent_deck_sha256="e" * 64),
+        replace(second, deck_sha256="e" * 64),
+        replace(second, catalog=("T.S.2",)),
+        replace(second, verification_id="initial"),
+        replace(second, parent_verification_id="another"),
+        replace(second, parent_facts=PARENT),
+        replace(second, status="INVALID"),
+    ):
+        assert g2.compare_chain(first, altered, policy).decision == "INVALID"
+    assert g2.compare_chain(replace(first, hard_status="REJECTED"), second, policy).reason == "hard_checks"

@@ -1,5 +1,6 @@
 """G2 judgment after bound hard conditions: strict target vs block progress."""
 
+import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import Literal
@@ -90,6 +91,19 @@ def _counts(facts: tuple[MarkerFact, ...]) -> Counter[Location] | None:
 def judge(verification: Verification, policy: Policy) -> Verdict:
     """Judge one bound candidate. Never moves the parent pointer itself."""
 
+    failure = _guard(verification, policy)
+    if failure is not None:
+        return failure
+    if verification.candidate_facts is None or verification.parent_facts is None:
+        return Verdict("UNVERIFIED", "missing marker facts", policy.strategy, False)
+    parent = _counts(verification.parent_facts)
+    candidate = _counts(verification.candidate_facts)
+    if parent is None or candidate is None:
+        return Verdict("INVALID", "invalid marker facts", policy.strategy, False)
+    return _compare(parent, candidate, policy)
+
+
+def _guard(verification: Verification, policy: Policy) -> Verdict | None:
     def stop(decision: Decision, reason: str) -> Verdict:
         return Verdict(
             decision=decision,
@@ -116,12 +130,51 @@ def judge(verification: Verification, policy: Policy) -> Verdict:
         return stop("REJECTED", reason)
     if verification.hard_status != "PASSED":
         return stop("UNVERIFIED", "unknown hard status")
-    if verification.candidate_facts is None or verification.parent_facts is None:
+    return None
+
+
+def compare_chain(first: Verification, second: Verification, policy: Policy) -> Verdict:
+    """Audit two successive M11 results. Never issue a new verification.
+
+    The caller supplies the two original bindings. A comparison is a policy
+    diagnostic, not authority to submit a candidate or change a frozen parent.
+    """
+    def stop(decision: Decision, reason: str) -> Verdict:
+        return Verdict(decision, reason, policy.strategy, False)
+
+    for proof in (first, second):
+        failure = _guard(proof, policy)
+        if failure is not None:
+            return failure
+        if not proof.issued:
+            return stop("INVALID", "unknown verification status")
+        digests = (proof.parent_gds_sha256, proof.candidate_digest,
+                   proof.parent_report_sha256, proof.report_sha256,
+                   proof.parent_deck_sha256, proof.deck_sha256)
+        ids = (proof.parent_verification_id, proof.verification_id)
+        if (not proof.catalog or not all(isinstance(key, str) and key.strip() for key in ids)
+                or not all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d) for d in digests)):
+            return stop("UNVERIFIED", "incomplete chain identity")
+        if proof.parent_deck_sha256 != proof.deck_sha256:
+            return stop("INVALID", "different rule deck")
+    if (first.parent_facts is None or first.candidate_facts is None
+            or second.parent_facts is None or second.candidate_facts is None):
         return stop("UNVERIFIED", "missing marker facts")
-    parent = _counts(verification.parent_facts)
-    candidate = _counts(verification.candidate_facts)
-    if parent is None or candidate is None:
+    parent, candidate = _counts(first.parent_facts), _counts(second.candidate_facts)
+    after_a, before_b = _counts(first.candidate_facts), _counts(second.parent_facts)
+    if parent is None or candidate is None or after_a is None or before_b is None:
         return stop("INVALID", "invalid marker facts")
+    if (len({first.parent_verification_id, first.verification_id, second.verification_id}) != 3
+            or first.verification_id != second.parent_verification_id
+            or first.candidate_digest != second.parent_gds_sha256
+            or first.report_sha256 != second.parent_report_sha256
+            or first.deck_sha256 != second.parent_deck_sha256
+            or first.catalog != second.catalog or after_a != before_b):
+        return stop("INVALID", "disconnected verification chain")
+    return _compare(parent, candidate, policy)
+
+
+def _compare(parent: Counter[Location], candidate: Counter[Location], policy: Policy) -> Verdict:
     delta = diff(parent, candidate)
     removed = sum(delta.removed.values())
     added = sum(delta.added.values())

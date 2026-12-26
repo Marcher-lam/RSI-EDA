@@ -7,10 +7,10 @@ from dataclasses import replace
 from typing import Any, Literal
 
 from rsi_eda.core.geometry import Interval, Rect
-from rsi_eda.gates.g1 import Admission, GoalResult, Scenario
+from rsi_eda.gates.g1 import Admission, GoalResult, IncidentalObligation, Scenario
 from rsi_eda.gates.locations import Location
-from rsi_eda.runtime.binding import CheckStatus, MarkerFact, Verification
-from rsi_eda.synthetic.pair import Grant, Target
+from rsi_eda.runtime.binding import ActionRecord, CheckStatus, MarkerFact, Verification
+from rsi_eda.synthetic.pair import Grant, Incidental, Target
 from rsi_eda.synthetic.reference import Action, ActorView, qualify
 
 KEY = "((10, 2, 6), (14, 2, 6))"
@@ -63,10 +63,19 @@ def _verification(
     parent_gds_sha256: str | None = "c" * 64,
     hard_status: CheckStatus | None = "PASSED",
 ) -> Verification:
+    measured = ActionRecord("a" * 64, "rev-1",
+                            '{"action": "translate_x", "dx": 5, "role": "right_route"}')
     return Verification(
         status=status,
         reason=reason,
-        parent_digest="p" * 64,
+        parent_digest=measured.parent_digest,
+        action_sha256=measured.sha256,
+        verification_id="2" * 32,
+        parent_verification_id="3" * 32,
+        report_sha256="f" * 64,
+        deck_sha256="0" * 64,
+        parent_deck_sha256="0" * 64,
+        catalog=("TEST.S.1", "TEST.S.2"),
         revision="rev-1",
         candidate_digest="d" * 64,
         parent_report_sha256=parent_report_sha256,
@@ -178,11 +187,11 @@ def test_bad_reference() -> None:
         good, verification=_verification((), parent_report_sha256="e" * 64)
     )
     mismatch = qualify(SCENARIO, ADMISSION, other_initial)
-    assert mismatch.status == "REJECTED" and "initial state mismatch" in mismatch.reason
+    assert mismatch.status == "UNVERIFIED" and "initial state mismatch" in mismatch.reason
     other_gds = replace(
         good, verification=_verification((), parent_gds_sha256="e" * 64)
     )
-    assert qualify(SCENARIO, ADMISSION, other_gds).status == "REJECTED"
+    assert qualify(SCENARIO, ADMISSION, other_gds).status == "UNVERIFIED"
 
     fixed_grant = Grant(
         owner="PAIR", definition="rect", layer=71, datatype=3,
@@ -236,3 +245,135 @@ def test_bad_reference() -> None:
     )
     assert qualify(SCENARIO, ADMISSION, invalid).status == "INVALID"
 
+
+
+def test_reference_must_be_the_verified_move() -> None:
+    actual = Action("right_route", "translate_x", 5, _verification(()), 3)
+    assert qualify(SCENARIO, ADMISSION, actual).solvable
+    claimed = replace(actual, dx=1)
+    result = qualify(replace(SCENARIO, max_dx=1), ADMISSION, claimed)
+    assert result.status == "UNVERIFIED" and "action" in result.reason
+    assert result.reference_cost == 3 and not result.solvable and result.verdict is None
+
+
+def test_reference_requires_its_own_complete_candidate_binding() -> None:
+    verified = _verification(())
+    for unbound in (
+        replace(verified, action_sha256=None),
+        replace(verified, report_sha256=None),
+        replace(verified, report_sha256="not a digest"),
+        replace(verified, candidate_digest=""),
+        replace(verified, verification_id=None),
+        replace(verified, parent_verification_id=None),
+        replace(verified, verification_id=verified.parent_verification_id),
+        replace(verified, verification_id=ADMISSION.verification_id),
+        replace(verified, deck_sha256="4" * 64),
+        replace(verified, deck_sha256=None, parent_deck_sha256=None),
+    ):
+        action = Action("right_route", "translate_x", 5, unbound, 3)
+        result = qualify(SCENARIO, ADMISSION, action)
+        assert result.status == "UNVERIFIED" and not result.solvable, unbound
+        assert result.reference_cost == 3 and result.verdict is None
+
+
+def test_open_only_waives_the_reference() -> None:
+    opened = replace(SCENARIO, solvability="open")
+    for incomplete in (
+        replace(opened, grant=None),
+        replace(opened, max_dx=None),
+        replace(opened, max_dx=True),
+        replace(opened, grant=replace(GRANT, placements=())),
+    ):
+        result = qualify(incomplete, ADMISSION, None)
+        assert result.status == "UNVERIFIED" and not result.solvable
+    for missing in (
+        replace(ADMISSION, gds_sha256=None),
+        replace(ADMISSION, report_sha256=""),
+        replace(ADMISSION, verification_id=" "),
+        replace(ADMISSION, goals=()),
+    ):
+        result = qualify(opened, missing, None)
+        assert result.status == "UNVERIFIED" and not result.solvable
+    assert qualify(replace(opened, solvability="other"), ADMISSION, None).status == "REJECTED"
+
+
+def test_reference_cannot_drop_a_goal_or_change_its_count() -> None:
+    b = replace(TARGET, target_id="b", window=Rect(10, 7, 14, 11), interval=Interval(7, 11))
+    key_b = "((10, 7, 11), (14, 7, 11))"
+    fact_b = MarkerFact(b.rule, key_b, 1)
+    goal_b = GoalResult(b.target_id, b.expect, (key_b,), 1)
+    case = replace(SCENARIO, targets=(TARGET, b))
+    admitted = replace(ADMISSION, goals=(*ADMISSION.goals, goal_b))
+    verification = replace(_verification((fact_b,)), parent_facts=(MarkerFact(TARGET.rule, KEY, 1), fact_b))
+    action = Action("right_route", "translate_x", 5, verification, 3)
+    assert qualify(case, admitted, action).status == "REJECTED"
+    for statement, initial in (
+        (SCENARIO, admitted),
+        (case, ADMISSION),
+        (case, replace(admitted, goals=ADMISSION.goals * 2)),
+        (case, replace(admitted, goals=(*ADMISSION.goals, replace(goal_b, count=2)))),
+        (case, replace(admitted, goals=(*ADMISSION.goals, replace(goal_b, expect="clean")))),
+        (SCENARIO, ADMISSION),
+    ):
+        result = qualify(statement, initial, action)
+        assert result.status == "UNVERIFIED" and not result.solvable
+
+
+def test_must_clear_is_checked_in_the_same_g2_as_the_reference() -> None:
+    region = Rect(20, 7, 26, 11)
+    old = MarkerFact("TEST.S.2", "extra", 2)
+    proof = replace(_verification((old,)), parent_facts=(MarkerFact(TARGET.rule, KEY, 1), old))
+    action = Action("right_route", "translate_x", 5, proof, 3)
+    extra = Incidental(rule=old.rule, region=region, min_count=1, max_count=2, must_clear=False)
+    obligation = IncidentalObligation(old.rule, region, 2, (old.key, old.key), False)
+
+    def statement(item: Incidental) -> Scenario:
+        return replace(SCENARIO, targets=(replace(TARGET, allowed_incidental=(item,)),))
+
+    retain = replace(ADMISSION, incidental=(obligation,))
+    assert qualify(statement(extra), retain, action).solvable
+    strict = statement(replace(extra, must_clear=True))
+    clear = replace(ADMISSION, incidental=(replace(obligation, must_clear=True),))
+    failed = qualify(strict, clear, action)
+    assert failed.status == "REJECTED" and failed.verdict is not None
+    assert failed.verdict.reason == "target_retained"
+    assert qualify(strict, retain, action).status == "UNVERIFIED"
+    assert qualify(strict, ADMISSION, action).status == "UNVERIFIED"
+    removed = replace(action, verification=replace(proof, candidate_facts=()))
+    assert qualify(strict, clear, removed).solvable
+
+
+def test_permission_must_cover_the_registered_layer_and_placement() -> None:
+    action = Action("right_route", "translate_x", 5, _verification(()), 3)
+    for grant in (
+        replace(GRANT, layer=72),
+        replace(GRANT, datatype=4),
+        replace(GRANT, action="translate_y"),
+        replace(GRANT, definition="other"),
+        replace(GRANT, placements=("unrelated",)),
+    ):
+        case = replace(SCENARIO, grant=grant)
+        assert qualify(case, ADMISSION, action).status == "REJECTED"
+        assert qualify(replace(case, solvability="open"), ADMISSION, None).status == "REJECTED"
+
+
+def test_open_with_a_reference_keeps_the_open_classification() -> None:
+    action = Action("right_route", "translate_x", 5, _verification(()), 3)
+    result = qualify(replace(SCENARIO, solvability="open"), ADMISSION, action)
+    assert result.status == "ADMITTED" and not result.solvable
+    assert result.reference_cost == action.fee
+
+
+def test_hard_failures_and_missing_checks_never_prove_a_solution() -> None:
+    for status, expected in (("REJECTED", "REJECTED"), ("UNVERIFIED", "UNVERIFIED")):
+        proof = replace(_verification(()), hard_status="REJECTED" if status == "REJECTED" else "UNVERIFIED")
+        result = qualify(SCENARIO, ADMISSION, Action("right_route", "translate_x", 5, proof, 3))
+        assert result.status == expected and not result.solvable
+        assert result.verdict is not None and result.verdict.decision == expected
+        assert result.reference_cost == 3
+
+
+def test_reference_cannot_claim_the_wrong_catalog() -> None:
+    proof = replace(_verification(()), catalog=("OTHER",))
+    result = qualify(SCENARIO, ADMISSION, Action("right_route", "translate_x", 5, proof, 3))
+    assert result.status == "UNVERIFIED" and "catalog" in result.reason

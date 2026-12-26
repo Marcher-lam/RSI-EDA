@@ -1,12 +1,16 @@
 """G1 admission for declared targets, allowed groups, clean sides and incidentals."""
 
+import json
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from fractions import Fraction
 from hashlib import sha256
+from pathlib import Path
 from typing import Literal
+from xml.etree import ElementTree as ET
 
-from rsi_eda.core.geometry import Rect
+from rsi_eda.core.geometry import Interval, Rect
 from rsi_eda.gates.target import Marker as TargetMarker
 from rsi_eda.gates.target import locate
 from rsi_eda.physical.full_drc import DrcEvidence
@@ -24,8 +28,8 @@ class Scenario:
 
     Targets carry their own window, roles, projection interval, count bounds
     and allowed incidental list. ``expect`` is ``violation`` or ``clean``. A
-    declared group lists target ids that may share marker attribution; every
-    other pair of targets must own disjoint markers. The remaining fields are
+    group collects targets, each with its own distinct locations. Repeated
+    markers at one location count only for its owner. The remaining fields are
     the public permissions and authorization facts checked by M14.
     """
 
@@ -124,10 +128,6 @@ def _whitelist(scenario: Scenario) -> tuple[Incidental, ...]:
     return tuple(entries)
 
 
-def _shared_group(target_ids: set[str], groups: tuple[tuple[str, ...], ...]) -> bool:
-    return any(target_ids <= set(group) for group in groups)
-
-
 def admit_markers(scenario: Scenario, markers: Sequence[TargetMarker]) -> Admission:
     """Evaluate declarations against normalized markers from a complete report."""
     if not scenario.targets:
@@ -144,6 +144,7 @@ def admit_markers(scenario: Scenario, markers: Sequence[TargetMarker]) -> Admiss
             type(target.min_count) is not int
             or type(target.max_count) is not int
             or target.min_count < 0
+            or (target.expect == "clean" and target.min_count != 0)
             or target.max_count < target.min_count
             or type(target.tolerance_dbu) is not int
             or target.tolerance_dbu < 0
@@ -170,7 +171,7 @@ def admit_markers(scenario: Scenario, markers: Sequence[TargetMarker]) -> Admiss
             return Admission("REJECTED", "invalid_count")
 
     goals: list[GoalResult] = []
-    matched: dict[str, set[_LocationKey]] = {}
+    used: set[_LocationKey] = set()
     for target in scenario.targets:
         if target.expect == "clean":
             present = [
@@ -179,7 +180,8 @@ def admit_markers(scenario: Scenario, markers: Sequence[TargetMarker]) -> Admiss
             if present:
                 goals.append(
                     GoalResult(
-                        target.target_id, "clean", (), len(present), "unexpected_marker"
+                        target.target_id, "clean", (),
+                        sum(m.multiplicity for m in present), "unexpected_marker",
                     )
                 )
                 return Admission(
@@ -200,22 +202,14 @@ def admit_markers(scenario: Scenario, markers: Sequence[TargetMarker]) -> Admiss
                 target.target_id, "violation", match.marker_keys, len(match.marker_keys)
             )
         )
-        matched.setdefault(target.target_id, set()).update(
-            (target.rule, key) for key in match.marker_keys
-        )
-
-    owners: dict[_LocationKey, list[str]] = {}
-    for target_id, locations in matched.items():
-        for location in locations:
-            if target_id not in owners.setdefault(location, []):
-                owners[location].append(target_id)
-    for location, target_ids in owners.items():
-        if len(target_ids) > 1 and not _shared_group(set(target_ids), scenario.groups):
+        locations = {(target.rule, key) for key in match.marker_keys}
+        shared = used.intersection(locations)
+        if shared:
+            rule, key = min(shared)
             return Admission(
-                "REJECTED",
-                f"double_credit: {location[0]} {location[1]}",
-                goals=tuple(goals),
+                "REJECTED", f"double_credit: {rule} {key}", goals=tuple(goals)
             )
+        used.update(locations)
 
     for target in scenario.targets:
         if target.expect == "clean":
@@ -228,7 +222,6 @@ def admit_markers(scenario: Scenario, markers: Sequence[TargetMarker]) -> Admiss
                     goals=tuple(goals),
                 )
 
-    used = {location for locations in matched.values() for location in locations}
     extras = [
         marker for marker in markers if (marker.rule, marker.key) not in used
     ]
@@ -279,6 +272,89 @@ def admit_markers(scenario: Scenario, markers: Sequence[TargetMarker]) -> Admiss
     )
 
 
+def _placement_matches(initial: DrcEvidence, marker: ReportMarker) -> bool:
+    """Check the normalized G1 window against M04's original spacing edges."""
+    layout = initial.gds.layout
+    if (marker.layer, marker.datatype) != (layout.layer, layout.datatype):
+        return False
+    dbu = Fraction(str(layout.dbu))
+    edges = []
+    for edge in marker.position.removeprefix("edge-pair: ").split("/"):
+        if not edge.startswith("(") or not edge.endswith(")"):
+            return False
+        x, y, u, v = (Fraction(n) / dbu for n in re.split("[,;]", edge[1:-1]))
+        if x != u or any(n.denominator != 1 for n in (x, y, v)):
+            return False
+        edges.append((int(x), int(min(y, v)), int(max(y, v))))
+    left, right = sorted(edges)
+    x0, lo, hi = left
+    x1, bottom, top = right
+    roles = tuple(
+        (a, b) for a, first in layout.objects.items() for b, second in layout.objects.items()
+        if a != b and first.x1 == x0 and second.x0 == x1
+        and first.y0 <= lo and hi <= first.y1 and second.y0 <= bottom and top <= second.y1
+    )
+    return (marker.key == repr((left, right)) and marker.role_pairs == roles
+            and marker.bounds == Rect(x0, min(lo, bottom), x1, max(hi, top))
+            and marker.projection == Interval(max(lo, bottom), min(hi, top)))
+
+
+def _staged_inputs_match(initial: DrcEvidence) -> bool:
+    if initial.request is not None and initial.request.input_digest not in (None, initial.gds.sha256):
+        return False
+    directory = initial.directory
+    inputs = Path("/inputs") if initial.docker else directory
+    output = Path("/out/report.lyrdb") if initial.docker else initial.report
+    expected = (initial.env.actual.klayout_path, "-b", "-r", str(inputs / "deck.lydrc"),
+                "-rd", f"in_gds={inputs / 'input.gds'}", "-rd", f"report_file={output}")
+    if initial.command != expected or initial.report.name != "report.lyrdb":
+        return False
+    try:
+        for name, digest in (("input.gds", initial.gds.sha256),
+                             ("deck.lydrc", initial.env.actual.deck_sha256)):
+            path = directory / name
+            if path.is_symlink() or not path.is_file() or sha256(path.read_bytes()).hexdigest() != digest:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _reported_rows_match(initial: DrcEvidence, raw: bytes) -> bool:
+    """A lost marker during handoff must never establish a clean side."""
+    markers = initial.markers
+    if markers is None:
+        return False
+    try:
+        if initial.command == ("controlled-replay",) or initial.command[:1] == (
+            "klayout.db.Region.space_check",
+        ):
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not isinstance(data.get("markers"), list):
+                return False
+            if initial.command == ("controlled-replay",):
+                expected = json.dumps([asdict(m) for m in markers], sort_keys=True)
+                return json.dumps(data["markers"], sort_keys=True) == expected
+            return [m.position for m in markers] == list(data["markers"])
+        if initial.directory.name != initial.verification_id or initial.exit_code != 0:
+            return False
+        root = ET.fromstring(raw)
+        rows = root.findall("items/item")
+        if (len(root.findall("items")) != 1 or len(rows) != len(markers)
+                or rows != root.findall(".//item")):
+            return False
+        return all(
+            row.findtext("multiplicity") == str(marker.multiplicity)
+            and row.findtext("values/value") == marker.position
+            and len(row.findall(".//value")) == 1
+            and row.findtext("category") in (marker.rule, f"'{marker.rule}'")
+            and _placement_matches(initial, marker)
+            for row, marker in zip(rows, markers, strict=True)
+        )
+    except (ET.ParseError, ValueError, LookupError, RecursionError, ArithmeticError):
+        return False
+
+
 def admit_initial(case: Scenario, initial: DrcEvidence) -> Admission:
     """Admit a task only from a complete, readable full-image report."""
 
@@ -299,6 +375,15 @@ def admit_initial(case: Scenario, initial: DrcEvidence) -> Admission:
         return refuse("scope insufficient")
     if not initial.env.runnable:
         return refuse(f"preflight incomplete: {initial.env.gaps}")
+    if not isinstance(initial.verification_id, str) or not initial.verification_id.strip():
+        return refuse("missing verification id")
+    try:
+        gds = initial.gds.path
+        if (gds.is_symlink() or not gds.is_file()
+                or sha256(gds.read_bytes()).hexdigest() != initial.gds.sha256):
+            return refuse("missing or changed GDS")
+    except OSError:
+        return refuse("missing or changed GDS")
     report_sha256 = initial.report_sha256
     if not isinstance(report_sha256, str) or not _DIGEST.fullmatch(report_sha256):
         return refuse("missing complete report: missing report digest")
@@ -315,9 +400,20 @@ def admit_initial(case: Scenario, initial: DrcEvidence) -> Admission:
     for rule in required_rules:
         if rule not in initial.categories:
             return refuse(f"rule not covered: {rule}")
+    for target in case.targets:
+        if (target.rule, target.layer, target.datatype) not in initial.env.actual.spacing_rules:
+            return refuse(f"missing rule coverage for {target.target_id}")
+    if initial.command[:1] not in (("controlled-replay",), ("klayout.db.Region.space_check",)):
+        if not _staged_inputs_match(initial):
+            return refuse("report command, GDS or deck differs from checked input")
     result = admit_markers(
         case, tuple(_target_marker(marker) for marker in initial.markers)
     )
+    # Explicit ambiguity is already a hard G1 rejection. A missing row,
+    # however, cannot be interpreted as either a missing target or a clean side.
+    ambiguous = result.reason.endswith((": ambiguous_roles", ": ambiguous_position"))
+    if not ambiguous and not _reported_rows_match(initial, raw):
+        return refuse("inconsistent complete report and marker evidence")
     return replace(
         result,
         verification_id=initial.verification_id,

@@ -4,7 +4,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -14,13 +14,15 @@ from typing import Any, Literal, cast
 from rsi_eda.core.geometry import Interval, Rect
 from rsi_eda.gates.g2 import Policy, judge
 from rsi_eda.gates.locations import Location
-from rsi_eda.runtime.binding import MarkerFact, Verification
+from rsi_eda.physical.full_drc import DrcEvidence
+from rsi_eda.runtime.binding import ActionRecord, Candidate, EvidenceSet, MarkerFact, Verification, bind
 from rsi_eda.runtime.draft import Move
 from rsi_eda.runtime.history import (
     DraftState,
     EditOperation,
     EditRejected,
     revise as revise_draft,
+    start,
 )
 from rsi_eda.synthetic.pair import (
     Budget,
@@ -495,6 +497,37 @@ def marker_fact_from_json(value: object) -> MarkerFact:
     return MarkerFact(rule, key, multiplicity)
 
 
+def run_to_json(report: DrcEvidence) -> dict[str, object]:
+    """Persist the actual execution inputs and measurements, separate from G2."""
+    profile = asdict(report.env.profile)
+    profile["observed"]["spacing_rules"] = [
+        list(rule) for rule in sorted(report.env.actual.spacing_rules)
+    ]
+    if report.env.profile.dbu_nm is not None:
+        profile["dbu_nm"] = str(report.env.profile.dbu_nm)
+    if report.env.profile.grid_origin_dbu is not None:
+        profile["grid_origin_dbu"] = list(report.env.profile.grid_origin_dbu)
+    docker = None
+    if report.docker is not None:
+        docker = {**asdict(report.docker), "deck": str(report.docker.deck)}
+    return {
+        "verification_id": report.verification_id,
+        "gds_path": str(report.gds.path),
+        "gds_sha256": report.gds.sha256,
+        "report_path": str(report.report),
+        "report_sha256": report.report_sha256,
+        "profile": profile,
+        "request": None if report.request is None else asdict(report.request),
+        "command": list(report.command),
+        "docker": docker,
+        "container_id": report.container_id,
+        "client_exit_code": report.client_exit_code,
+        "exit_code": report.exit_code,
+        "elapsed_seconds": report.elapsed_seconds,
+        "reason": report.reason,
+    }
+
+
 def verification_to_json(value: Verification) -> dict[str, object]:
     return {
         "status": value.status,
@@ -772,6 +805,17 @@ def request_digest(request: SubmitRequest) -> str:
     return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
+def submit_data(request: SubmitRequest, digest: str) -> dict[str, object]:
+    """Archive exactly the request evaluated by runtime and replay."""
+    return {
+        "event_id": request.event_id,
+        "submit": request.submit,
+        "source": request.source,
+        "request_digest": digest,
+        "verification": verification_to_json(request.verification),
+    }
+
+
 def artifact_problem(verification: Verification) -> tuple[ReceiptStatus, str] | None:
     pairs = (
         (verification.candidate_path, verification.candidate_digest, "candidate"),
@@ -792,6 +836,58 @@ def artifact_problem(verification: Verification) -> tuple[ReceiptStatus, str] | 
 
 
 @dataclass(frozen=True)
+class RepairStep:
+    """One registered target and the two physical roles projected into its draft."""
+
+    case: PairCase
+    location: Location
+    roles: tuple[str, str]
+
+
+def step_action(step: RepairStep, draft: DraftState) -> ActionRecord:
+    """Describe the actual physical role, not the projected pair's placeholder."""
+    dx = draft.geometry.right.x0 - draft.accepted_parent.right.x0
+    inputs = json.dumps({"role": step.roles[1], "action": "translate_x", "dx": dx},
+                        sort_keys=True)
+    return ActionRecord(draft.accepted_digest, draft.revision, inputs)
+
+
+def validate_steps(steps: tuple[RepairStep, ...], draft: DraftState, policy: Policy) -> None:
+    """Freeze the two independent M20 pairs in their preassigned order."""
+    if not isinstance(steps, tuple) or len(steps) != 2:
+        raise ValueError("invalid repair plan size")
+    first, second = steps
+    if (first.case != draft.origin or first.case.task != second.case.task
+            or first.case.target.target_id == second.case.target.target_id
+            or first.location == second.location
+            or any(step.case.target.rule != step.location.rule for step in steps)
+            or any(not isinstance(step.roles, tuple) or len(step.roles) != 2 for step in steps)):
+        raise ValueError("invalid repair plan identity")
+    roles = [role for step in steps for role in step.roles]
+    if not all(isinstance(r, str) and r.strip() for r in roles) or len(set(roles)) != 4:
+        raise ValueError("repair plan needs four distinct roles")
+    if policy.strategy == "target_strict" and (
+        set(policy.targets) != {first.location, second.location}
+        or policy.assigned != (first.location,)
+    ):
+        raise ValueError("strict policy does not match repair plan")
+
+
+def step_to_json(step: RepairStep) -> dict[str, object]:
+    return {"case": case_to_json(step.case), "location": location_to_json(step.location),
+            "roles": list(step.roles)}
+
+
+def step_from_json(value: object) -> RepairStep:
+    data = _dict(value, "step")
+    roles = _list(data, "roles")
+    if len(roles) != 2 or not all(isinstance(role, str) for role in roles):
+        raise ValueError("invalid repair plan roles")
+    return RepairStep(case_from_json(data["case"]), location_from_json(data["location"]),
+                      (roles[0], roles[1]))
+
+
+@dataclass(frozen=True)
 class SubmitOutcome:
     """Pure submit decision shared by the runtime and offline replay."""
 
@@ -800,6 +896,30 @@ class SubmitOutcome:
     failed: bool
     new_draft: DraftState | None = None
     accepted: Accepted | None = None
+    next_policy: Policy | None = None
+
+
+def _parent_problem(parent: Original | Accepted, proof: Verification) -> tuple[ReceiptStatus, str] | None:
+    if isinstance(parent, Original):
+        path, digest = parent.gds_path, parent.gds_sha256
+    else:
+        path, digest = parent.candidate_path, parent.candidate_digest
+        if proof.parent_verification_id != parent.verification_id:
+            return "INVALID", "wrong parent verification"
+    if proof.parent_verification_id is not None and proof.parent_verification_id == proof.verification_id:
+        return "INVALID", "reused parent verification"
+    for label, expected, declared, filename in (
+        ("GDS", digest, proof.parent_gds_sha256, path),
+        ("report", parent.report_sha256, proof.parent_report_sha256, parent.report_path),
+    ):
+        if not filename or not expected:
+            return "UNVERIFIED", f"missing parent {label} binding"
+        actual = file_digest(Path(filename))
+        if actual is None:
+            return "UNVERIFIED", f"missing parent {label}"
+        if actual != expected or (declared is not None and declared != expected):
+            return "INVALID", f"parent {label} mismatch"
+    return None
 
 
 def evaluate_submit(
@@ -809,8 +929,20 @@ def evaluate_submit(
     request: SubmitRequest,
     digest: str,
     existing: Receipt | None,
+    *,
+    accepted_parent: Original | Accepted | None = None,
+    steps: tuple[RepairStep, ...] = (),
+    binding_digest: str | None = None,
+    event_conflict: bool = False,
+    require_binding: bool = False,
 ) -> SubmitOutcome:
-    """Decide one submit request without touching storage or the parent pointer."""
+    """Decide one submit request without touching storage or the parent pointer.
+
+    ``require_binding`` is set by live runtime writes so every VERIFIED request,
+    planned or single-pair, must carry evidence re-issued by this state. Leaving
+    it unset keeps read-only replay of historical archives that predate runtime
+    bindings; those archives report incomplete evidence.
+    """
     parent = draft.accepted_digest
     verification = request.verification
 
@@ -846,6 +978,8 @@ def evaluate_submit(
     ) -> SubmitOutcome:
         return SubmitOutcome(receipt, keep, failed, new_draft, accepted)
 
+    if event_conflict:
+        return outcome(make("REJECTED", "event id reused with different kind"), keep=False, failed=True)
     if existing is not None:
         if existing.request_digest == digest:
             return outcome(existing, keep=False)
@@ -880,16 +1014,23 @@ def evaluate_submit(
     problem = artifact_problem(verification)
     if problem is not None:
         return outcome(make(problem[0], problem[1]), failed=True)
+
+    def decline(code: ReceiptStatus, reason: str) -> SubmitOutcome:
+        if mode == "exploration":
+            return outcome(make("SIMULATED", f"simulated {code}: {reason}"))
+        return outcome(make(code, reason), failed=True)
+
+    require_checks = bool(steps) or require_binding
+    if require_checks:
+        if accepted_parent is None:
+            return decline("UNVERIFIED", "missing parent binding")
+        problem = _parent_problem(accepted_parent, verification)
+        if problem is not None:
+            return decline(*problem)
+        if binding_digest != verification.lock_digest:
+            reason = "missing runtime binding" if binding_digest is None else "changed runtime binding"
+            return decline("UNVERIFIED", reason)
     verdict = judge(verification, policy)
-    if mode == "exploration":
-        return outcome(
-            make(
-                "SIMULATED",
-                f"simulated {verdict.decision}: {verdict.reason}",
-                exploration=True,
-            ),
-            failed=False,
-        )
     if verdict.decision != "ADVANCE":
         status = (
             "UNVERIFIED"
@@ -898,13 +1039,30 @@ def evaluate_submit(
             if verdict.decision == "INVALID"
             else "REJECTED"
         )
-        return outcome(make(status, verdict.reason), failed=True)
+        return decline(status, verdict.reason)
+    if not require_checks and not steps and accepted_parent is not None:
+        problem = _parent_problem(accepted_parent, verification)
+        if problem is not None:
+            return decline(*problem)
     try:
         new_draft = revise_draft(
             draft, EditOperation(kind="reparent", geometry=draft.geometry)
         )
     except EditRejected as exc:
-        return outcome(make("REJECTED", f"reparent rejected: {exc}"), failed=True)
+        return decline("REJECTED", f"reparent rejected: {exc}")
+    next_policy = None
+    if steps and not verdict.task_complete and draft.origin == steps[0].case:
+        following = steps[1]
+        retained = sum(f.multiplicity for f in verification.candidate_facts or ()
+                       if (f.rule, f.key) == (following.location.rule, following.location.key))
+        if retained != 1:
+            return decline("INVALID", "next target is not uniquely retained")
+        new_draft = start(following.case, parent_digest=new_draft.accepted_digest,
+                          xor_limit_dbu2=draft.xor_limit_dbu2)
+        if policy.strategy == "target_strict":
+            next_policy = replace(policy, assigned=(following.location,))
+    if mode == "exploration":
+        return outcome(make("SIMULATED", f"simulated ADVANCE: {verdict.reason}"))
     receipt = make(
         "ACCEPTED",
         verdict.reason,
@@ -928,7 +1086,26 @@ def evaluate_submit(
         verdict_reason=verdict.reason,
         task_complete=verdict.task_complete,
     )
-    return outcome(receipt, keep=True, new_draft=new_draft, accepted=record)
+    return SubmitOutcome(receipt, True, False, new_draft, record, next_policy)
+
+
+def _validate_verification(verification: object) -> None:
+    """Refuse records the archive decoder could not read back."""
+    if not isinstance(verification, Verification):
+        raise ValueError("expected a Verification record")
+    if verification.status not in ("VERIFIED", "UNVERIFIED", "INVALID"):
+        raise ValueError("unknown verification status")
+    try:
+        verification_from_json(verification_to_json(verification))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"invalid verification record: {exc}") from exc
+
+
+def revise_external(draft: DraftState, operation: EditOperation) -> DraftState:
+    """Only a successful submit may replace the accepted parent."""
+    if operation.kind == "reparent":
+        raise EditRejected("reparent requires submit", draft)
+    return revise_draft(draft, operation)
 
 
 class LayoutState:
@@ -943,6 +1120,7 @@ class LayoutState:
         draft: DraftState,
         original: Original,
         metadata: Mapping[str, object] | None = None,
+        steps: tuple[RepairStep, ...] = (),
     ) -> None:
         if mode not in ("repair", "exploration"):
             raise ValueError("unknown layout mode")
@@ -950,6 +1128,10 @@ class LayoutState:
             raise ValueError("root must be a Path")
         if not isinstance(draft, DraftState) or not isinstance(policy, Policy):
             raise ValueError("expected draft state and policy")
+        if steps:
+            validate_steps(steps, draft, policy)
+        self._steps = steps
+        self._bindings: dict[str, tuple[Candidate, EvidenceSet]] = {}
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if (root / "manifest.json").exists():
             raise FileExistsError("archive already initialized")
@@ -966,6 +1148,7 @@ class LayoutState:
         self._failures: list[Failure] = []
         self._receipts: dict[str, Receipt] = {}
         self._seq = 0
+        self._event_kinds: dict[str, str] = {}
         manifest = {
             "schema": _ARCHIVE_SCHEMA,
             "mode": mode,
@@ -986,6 +1169,8 @@ class LayoutState:
             },
             "metadata": self._metadata,
         }
+        if steps:
+            manifest["steps"] = [step_to_json(step) for step in steps]
         self._atomic(root / "manifest.json", manifest)
         self._write_state(draft, [], [], 0)
 
@@ -1080,6 +1265,10 @@ class LayoutState:
         accepted: list[Accepted],
         failures: list[Failure],
     ) -> int:
+        if not isinstance(event_id, str) or not event_id.strip():
+            raise ValueError("event id must be a nonblank string")
+        if kind != "submit" and event_id in self._event_kinds:
+            raise ValueError("event id already used")
         seq = self._seq + 1
         event = {
             "seq": seq,
@@ -1125,6 +1314,7 @@ class LayoutState:
                     pass
             raise
         self._seq = seq
+        self._event_kinds.setdefault(event_id, kind)
         return seq
 
     def record_event(
@@ -1135,6 +1325,8 @@ class LayoutState:
         recorded: Mapping[str, object],
     ) -> int:
         """Append an orchestrator event (admission, fees, scene) to the archive."""
+        if kind not in ("admission", "scene", "budget"):
+            raise ValueError("unsupported orchestrator event kind")
         with self._lock:
             seq = self._transaction(
                 event_id=event_id,
@@ -1153,7 +1345,7 @@ class LayoutState:
         """Apply one tool-level draft operation and record it in the archive."""
         with self._lock:
             try:
-                new_draft = revise_draft(self._draft, operation)
+                new_draft = revise_external(self._draft, operation)
             except EditRejected as exc:
                 failure = Failure(
                     event_id=event_id,
@@ -1171,21 +1363,18 @@ class LayoutState:
                     "accepted_digest": self._draft.accepted_digest,
                     "sequence": self._draft.sequence,
                 }
-                try:
-                    self._transaction(
-                        event_id=event_id,
-                        kind="draft",
-                        data={
-                            "operation": edit_operation_to_json(operation),
-                            "before_revision": self._draft.revision,
-                        },
-                        recorded=recorded,
-                        draft=self._draft,
-                        accepted=list(self._accepted),
-                        failures=failures,
-                    )
-                except OSError:
-                    pass
+                self._transaction(
+                    event_id=event_id,
+                    kind="draft",
+                    data={
+                        "operation": edit_operation_to_json(operation),
+                        "before_revision": self._draft.revision,
+                    },
+                    recorded=recorded,
+                    draft=self._draft,
+                    accepted=list(self._accepted),
+                    failures=failures,
+                )
                 self._failures = failures
                 raise EditRejected(str(exc), exc.state) from exc
             recorded = {
@@ -1208,7 +1397,92 @@ class LayoutState:
                 failures=list(self._failures),
             )
             self._draft = new_draft
+            self._bindings.clear()
             return new_draft
+
+    def verify(self, candidate: Candidate, evidence: EvidenceSet) -> Verification:
+        """Bind this draft and retain its inputs for the submit-time recheck."""
+        with self._lock:
+            result = bind(candidate, evidence)
+            if not result.issued:
+                return result
+            if not self._draft.permits(result):
+                return replace(result, status="INVALID", reason="wrong draft or parent")
+            if self._steps:
+                if not self._matches_step(candidate, evidence):
+                    return replace(result, status="INVALID", reason="wrong repair step")
+            elif not self._matches_draft(candidate, evidence):
+                return replace(result, status="INVALID", reason="wrong draft geometry")
+            if result.lock_digest in self._bindings:
+                return result
+            parent, report = evidence.parent_report, evidence.report
+            if parent is None or report is None:
+                return replace(result, status="UNVERIFIED", reason="missing binding reports")
+            self._transaction(
+                event_id=f"verify-{result.lock_digest}",
+                kind="verify",
+                data={
+                    "target_id": self._draft.origin.target.target_id,
+                    "action_inputs": candidate.action.inputs,
+                    "parent_gds": str(parent.gds.path),
+                    "parent_report": str(parent.report),
+                    "parent_command": list(parent.command),
+                    "parent_run": run_to_json(parent),
+                    "run": run_to_json(report),
+                    "command": list(report.command),
+                    "verification": verification_to_json(result),
+                },
+                recorded={"lock_digest": result.lock_digest},
+                draft=self._draft,
+                accepted=list(self._accepted),
+                failures=list(self._failures),
+            )
+            self._bindings[result.lock_digest] = (candidate, evidence)
+            return result
+
+    def _matches_step(self, candidate: Candidate, evidence: EvidenceSet) -> bool:
+        draft = self._draft
+        if not draft.history or evidence.parent_report is None:
+            return False
+        current, other = self._steps
+        if draft.origin != current.case:
+            current, other = other, current
+        if draft.origin != current.case:
+            return False
+        before = evidence.parent_report.gds.layout.objects
+        after = candidate.gds.layout.objects
+        left, right = current.roles
+        if (set(before) != set(current.roles + other.roles) or set(before) != set(after)
+                or (before[left], before[right]) != (draft.accepted_parent.left, draft.accepted_parent.right)
+                or (after[left], after[right]) != (draft.geometry.left, draft.geometry.right)):
+            return False
+        if current == self._steps[0]:
+            if (after[other.roles[0]], after[other.roles[1]]) != (
+                other.case.initial.left, other.case.initial.right
+            ):
+                return False
+        return candidate.action == step_action(current, draft)
+
+    def _matches_draft(self, candidate: Candidate, evidence: EvidenceSet) -> bool:
+        """Single-pair verification must describe the actual edited draft."""
+        draft = self._draft
+        if not draft.history or evidence.parent_report is None:
+            return False
+        left_role, right_role = draft.origin.target.object_roles
+        if left_role == right_role:
+            return False
+        before = evidence.parent_report.gds.layout.objects
+        after = candidate.gds.layout.objects
+        if (set(before) != set(after) or left_role not in before or right_role not in before
+                or (before[left_role], before[right_role])
+                != (draft.accepted_parent.left, draft.accepted_parent.right)
+                or (after[left_role], after[right_role])
+                != (draft.geometry.left, draft.geometry.right)):
+            return False
+        return all(
+            before[role] == after[role]
+            for role in set(before) - {left_role, right_role}
+        )
 
     # -- submission ----------------------------------------------------------
 
@@ -1245,18 +1519,11 @@ class LayoutState:
         receipts = dict(self._receipts)
         if keep_receipt:
             receipts[request.event_id] = receipt
-        data = {
-            "event_id": request.event_id,
-            "submit": request.submit,
-            "source": request.source,
-            "request_digest": receipt.request_digest,
-            "verification": verification_to_json(request.verification),
-        }
         try:
             self._transaction(
                 event_id=request.event_id,
                 kind="submit",
-                data=data,
+                data=submit_data(request, receipt.request_digest),
                 recorded=receipt_to_json(receipt),
                 draft=self._draft,
                 accepted=list(self._accepted),
@@ -1276,10 +1543,25 @@ class LayoutState:
                 raise ValueError("submit must be a boolean")
             if request.source not in ("runtime", "program"):
                 raise ValueError("unknown submit source")
+            _validate_verification(request.verification)
             digest = request_digest(request)
             existing = self._receipts.get(request.event_id)
+            binding_digest = None
+            if existing is None:
+                binding = self._bindings.get(request.verification.lock_digest)
+                if binding is not None:
+                    matches = (
+                        self._matches_step(*binding)
+                        if self._steps
+                        else self._matches_draft(*binding)
+                    )
+                    binding_digest = bind(*binding).lock_digest if matches else ""
             outcome = evaluate_submit(
-                self._draft, self._policy, self._mode, request, digest, existing
+                self._draft, self._policy, self._mode, request, digest, existing,
+                accepted_parent=self._accepted[-1] if self._accepted else self._original,
+                steps=self._steps, binding_digest=binding_digest,
+                event_conflict=self._event_kinds.get(request.event_id, "submit") != "submit",
+                require_binding=True,
             )
             receipt = outcome.receipt
             verification = request.verification
@@ -1288,18 +1570,11 @@ class LayoutState:
             if outcome.new_draft is not None and outcome.accepted is not None:
                 new_draft = outcome.new_draft
                 accepted_so_far = [*self._accepted, outcome.accepted]
-                data = {
-                    "event_id": request.event_id,
-                    "submit": True,
-                    "source": request.source,
-                    "request_digest": digest,
-                    "verification": verification_to_json(verification),
-                }
                 try:
                     self._transaction(
                         event_id=request.event_id,
                         kind="submit",
-                        data=data,
+                        data=submit_data(request, digest),
                         recorded=receipt_to_json(receipt),
                         draft=new_draft,
                         accepted=accepted_so_far,
@@ -1308,6 +1583,9 @@ class LayoutState:
                 except OSError as exc:
                     return self._interrupted(request, digest, exc)
                 self._draft = new_draft
+                if outcome.next_policy is not None:
+                    self._policy = outcome.next_policy
+                self._bindings.clear()
                 self._accepted = accepted_so_far
                 self._receipts = {**self._receipts, request.event_id: receipt}
                 return receipt
