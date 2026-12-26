@@ -84,6 +84,19 @@ def _digest(path: Path) -> str:
     return sha256(path.read_bytes()).hexdigest()
 
 
+def _action_rows(actions: tuple[FixedAction, ...]) -> list[dict[str, object]]:
+    return [
+        {
+            "name": action.name,
+            "op": action.op,
+            "target": action.target,
+            "axis": action.axis,
+            "delta": action.delta,
+        }
+        for action in actions
+    ]
+
+
 def replay_b(
     assets: AssetSet,
     actions: tuple[FixedAction, ...],
@@ -99,6 +112,60 @@ def replay_b(
 
     source_before = dict(profile.backend.source_digests())
     history_before = dict(profile.backend.history_digests())
+    asset_problem: str | None = None
+    if assets.case != profile.case:
+        asset_problem = f"assets case mismatch: {assets.case} != {profile.case}"
+    elif not assets.runnable:
+        asset_problem = "missing assets: " + ", ".join(assets.missing)
+    if asset_problem is not None:
+        asset_gaps = ("assets",)
+        early_payload: dict[str, object] = {
+            "format_version": 1,
+            "case": profile.case,
+            "status": "INVALID",
+            "reason": asset_problem,
+            "actions": _action_rows(actions),
+            "model_calls": 0,
+            "source_digests": source_before,
+            "history_digests": history_before,
+            "source_unchanged": True,
+            "history_unchanged": True,
+            "memory_path": str(memory_path),
+            "memory_sha256": memory_sha,
+            "candidate_script": None,
+            "candidate_gds": None,
+            "checks": None,
+            "costs": {},
+            "conclusion": None,
+            "raw_conclusion": None,
+            "gaps": list(asset_gaps),
+        }
+        early_path = out_path / "trace.json"
+        early_bytes = (
+            json.dumps(early_payload, sort_keys=True, indent=2) + "\n"
+        ).encode()
+        early_path.write_bytes(early_bytes)
+        return CalibrationTrace(
+            "INVALID",
+            asset_problem,
+            profile.case,
+            tuple(actions),
+            0,
+            True,
+            True,
+            None,
+            None,
+            None,
+            None,
+            None,
+            {},
+            None,
+            asset_gaps,
+            str(memory_path),
+            memory_sha,
+            str(early_path),
+            sha256(early_bytes).hexdigest(),
+        )
     run = profile.backend.run(profile.case, actions, memory_path, out_path)
     source_after = dict(profile.backend.source_digests())
     history_after = dict(profile.backend.history_digests())
@@ -148,16 +215,7 @@ def replay_b(
         "case": profile.case,
         "status": status,
         "reason": reason,
-        "actions": [
-            {
-                "name": action.name,
-                "op": action.op,
-                "target": action.target,
-                "axis": action.axis,
-                "delta": action.delta,
-            }
-            for action in actions
-        ],
+        "actions": _action_rows(actions),
         "model_calls": run.model_calls,
         "source_digests": source_before,
         "history_digests": history_before,
