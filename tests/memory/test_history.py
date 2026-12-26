@@ -1,5 +1,6 @@
 """L09: pointer and commit chain verification."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -188,5 +189,37 @@ def test_broken_history(tmp_path: Path) -> None:
         )
     assert any(
         "pointer" in problem.reason or "snapshot" in problem.reason
+        for problem in info.value.problems
+    )
+
+    child = _store_commit(
+        store,
+        build_commit(
+            parent_commit_id=genesis.commit_id,
+            operation="publish",
+            snapshot_id=s1.snapshot_id,
+            snapshot_sha256=s1.sha256,
+            event_id="event-0006",
+            request_digest="8" * 64,
+            timestamp="2026-12-25T00:07:00+00:00",
+            reason="publish",
+        ),
+    )
+    pointer = Pointer(
+        format_version=1,
+        commit_id=child.commit_id,
+        snapshot_id=s1.snapshot_id,
+        sha256=s1.sha256,
+    )
+    assert len(read_history(store, pointer).commits) == 2
+
+    commit_path = store.root / "commits" / f"{child.commit_id}.json"
+    record = json.loads(commit_path.read_bytes())
+    record["parent_commit_id"] = None
+    commit_path.write_text(json.dumps(record))
+    with pytest.raises(HistoryError) as info:
+        read_history(store, pointer)
+    assert any(
+        "content" in problem.reason or "id" in problem.reason
         for problem in info.value.problems
     )

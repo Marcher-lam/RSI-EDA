@@ -106,6 +106,28 @@ def rollback(
                 base_commit=chain.head.commit_id,
             )
         head = chain.head
+        effective = {
+            (item.snapshot_id, item.snapshot_sha256) for item in chain.commits
+        }
+        if (target_ref.snapshot_id, target_ref.sha256) not in effective:
+            reason = "target snapshot is not part of the effective history"
+            audit.append(
+                AuditRecord(
+                    event_id=identity.event_id,
+                    request_digest=identity.request_digest,
+                    status="REJECTED",
+                    reason=reason,
+                    base_commit=head.commit_id,
+                    candidate_digest=None,
+                    attempt=1,
+                )
+            )
+            return _settlement(
+                "REJECTED",
+                identity,
+                reason=reason,
+                base_commit=head.commit_id,
+            )
         try:
             verify_snapshot(store, target_ref, policy.registry)
         except SnapshotError as exc:

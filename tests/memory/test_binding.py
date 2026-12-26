@@ -12,7 +12,7 @@ from rsi_eda.memory.evidence import EvidenceFact, EvidenceReview
 from rsi_eda.memory.g3 import review_claims
 from rsi_eda.memory.genesis import initialize
 from rsi_eda.memory.history import read_pointer
-from rsi_eda.memory.learn import Proposal
+from rsi_eda.memory.learn import Claim, Proposal
 from rsi_eda.memory.objects import ObjectStore
 from rsi_eda.memory.request import canonical_bytes, identify_request
 from rsi_eda.memory.revision import (
@@ -119,7 +119,13 @@ def _publish(
         prohibitions=(),
         recheck=("目标间距",),
         citations=("evidence-00001",),
-        claims=(),
+        claims=(
+            Claim(
+                text=claim,
+                kind="positive",
+                scope="same_net_overlapping_metal",
+            ),
+        ),
         calls=1,
         budget=1,
         view_id="view-001",

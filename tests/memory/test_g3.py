@@ -31,7 +31,12 @@ from rsi_eda.memory.learn import (
 FIXED = ("rule_bundle=asap7-config-a", "interval=(3,11)")
 
 
-def _proposal(claim: Claim, operation: Operation = "add") -> Proposal:
+def _proposal(
+    claim: Claim,
+    operation: Operation = "add",
+    *,
+    citations: tuple[str, ...] = ("evidence-00001",),
+) -> Proposal:
     binding = LearnBinding(
         task_id="task-1",
         revision=1,
@@ -50,7 +55,7 @@ def _proposal(claim: Claim, operation: Operation = "add") -> Proposal:
         terminal="failed",
         inputs=("input:gap_dbu=4",),
         actions=("action:translate_x",),
-        evidence=("evidence-00001",),
+        evidence=citations,
         scope="same_net_overlapping_metal",
         prohibitions=("禁止整对象删除",),
         recheck=("目标间距", "通孔覆盖"),
@@ -60,7 +65,7 @@ def _proposal(claim: Claim, operation: Operation = "add") -> Proposal:
         return ProposerDecision(
             operation=operation,
             reason="提案理由",
-            citations=("evidence-00001",),
+            citations=citations,
             claims=(claim,),
         )
 
@@ -194,7 +199,8 @@ def test_no_broad_claim(tmp_path: Path) -> None:
                 text="退让同网金属即可清零违例，可推广为通用修法",
                 kind="general_fix",
                 scope="所有场景",
-            )
+            ),
+            citations=("evidence-00021",),
         ),
         failure,
         None,
@@ -205,7 +211,10 @@ def test_no_broad_claim(tmp_path: Path) -> None:
     assert "negative" in broad_verdict.reason or "general" in broad_verdict.reason
 
     positive = review_claims(
-        _proposal(Claim(text="该动作在所有场景有效", kind="positive", scope="所有场景")),
+        _proposal(
+            Claim(text="该动作在所有场景有效", kind="positive", scope="所有场景"),
+            citations=("evidence-00021",),
+        ),
         failure,
         None,
     )
@@ -221,7 +230,12 @@ def test_no_broad_claim(tmp_path: Path) -> None:
     )
     assert missing.facts == () and missing.problems
     audit = review_claims(
-        _proposal(Claim(text="删除后清零即可", kind="negative")), missing, None
+        _proposal(
+            Claim(text="删除后清零即可", kind="negative"),
+            citations=("evidence-00022",),
+        ),
+        missing,
+        None,
     )
     assert audit.verdicts[0].status == "audit_only"
     assert "missing_report" in audit.verdicts[0].reason
@@ -233,7 +247,8 @@ def test_no_broad_claim(tmp_path: Path) -> None:
                 text="删除目标图形使 DRC 清零，可作为通用修法",
                 kind="general_fix",
                 uses_deletion=True,
-            )
+            ),
+            citations=("evidence-00021",),
         ),
         failure,
         None,
@@ -248,7 +263,8 @@ def test_no_broad_claim(tmp_path: Path) -> None:
                 text="在 (120,40) 固定平移 8 DBU 即可修复",
                 kind="general_fix",
                 uses_fixed_coordinate=True,
-            )
+            ),
+            citations=("evidence-00021",),
         ),
         failure,
         None,
@@ -263,7 +279,8 @@ def test_no_broad_claim(tmp_path: Path) -> None:
                 text="因为覆盖余量小，所以必然新增 VIA 违例",
                 kind="causal",
                 causal_without_control=True,
-            )
+            ),
+            citations=("evidence-00021",),
         ),
         failure,
         None,
@@ -271,3 +288,31 @@ def test_no_broad_claim(tmp_path: Path) -> None:
     assert causal.verdicts[0].status == "rejected"
     assert "causal" in causal.verdicts[0].reason
     assert causal.publishable is False and causal.outcome == "reject"
+
+    mixed_root = tmp_path / "mixed"
+    _sealed_evidence(
+        mixed_root, "evidence-00031", outcome="failed", hard_status="REJECTED"
+    )
+    _sealed_evidence(
+        mixed_root, "evidence-00032", outcome="succeeded", hard_status="PASSED"
+    )
+    mixed = resolve_evidence(
+        ["evidence-00031", "evidence-00032"],
+        EvidenceArchive(mixed_root),
+        (
+            LearningPermit("evidence-00031", ("learn",), True),
+            LearningPermit("evidence-00032", ("learn",), True),
+        ),
+    )
+    assert mixed.publishable is True and len(mixed.facts) == 2
+    cited_only = review_claims(
+        _proposal(
+            Claim(text="只有被引用失败证据支撑的命题", kind="positive"),
+            citations=("evidence-00031",),
+        ),
+        mixed,
+        None,
+    )
+    assert cited_only.publishable is False
+    assert cited_only.outcome == "reject"
+    assert cited_only.verdicts[0].status == "rejected"

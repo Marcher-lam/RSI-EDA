@@ -61,6 +61,9 @@ class EvidenceFact:
     interval: tuple[int, int] | None
     unit: str
     rule_bundle: str
+    input_sha256: str = ""
+    candidate_sha256: str = ""
+    report_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -286,6 +289,9 @@ def _fact(record: EvidenceRecord) -> EvidenceFact:
         interval=record.interval,
         unit=record.unit,
         rule_bundle=record.rule_bundle,
+        input_sha256=record.input.sha256,
+        candidate_sha256=record.candidate.sha256,
+        report_sha256=None if record.report is None else record.report.sha256,
     )
 
 
@@ -324,6 +330,14 @@ def resolve_evidence(
         if record is None:
             problems.append(
                 EvidenceProblem(ref, "missing", "evidence not found in sealed archive")
+            )
+            continue
+        if record.evidence_id != ref:
+            problems.append(
+                EvidenceProblem(
+                    ref, "misbound_record",
+                    "record identity does not match the requested evidence",
+                )
             )
             continue
         record_problems = _check_artifacts(record, archive, ref)

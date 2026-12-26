@@ -132,3 +132,29 @@ def test_blocked_writer(tmp_path: Path) -> None:
         proc.wait(timeout=10)
     assert rest == "RELEASED"
     assert (root / "current.json").read_bytes() == formal
+
+
+def test_library_owner_policy(tmp_path: Path) -> None:
+    from rsi_eda.memory.genesis import initialize
+    from rsi_eda.memory.revision import FactRegistry
+
+    root = tmp_path / "library"
+    initialize(
+        root,
+        "runtime-publisher",
+        FactRegistry(facts={}, rule_bundles=frozenset({"asap7-config-a"})),
+    )
+    other_policy = WriterPolicy(
+        registered=("other-publisher",), lock_timeout_ms=100
+    )
+    denied = acquire_writer(root, "other-publisher", other_policy)
+    assert denied.status == "DENIED"
+    assert denied.held is False
+    assert "binding" in denied.reason or "owner" in denied.reason
+
+    owner_policy = WriterPolicy(
+        registered=("runtime-publisher",), lock_timeout_ms=100
+    )
+    allowed = acquire_writer(root, "runtime-publisher", owner_policy)
+    assert allowed.status == "ACQUIRED"
+    allowed.release()

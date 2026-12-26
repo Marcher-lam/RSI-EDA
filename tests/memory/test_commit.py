@@ -228,7 +228,26 @@ def test_published_once(tmp_path: Path) -> None:
     root, binding, store = _library(tmp_path)
     registry = _registry()
     evidence = _evidence(tmp_path)
-    proposal = _proposal()
+    first_claim = Claim(
+        text="第一条经验命题", kind="positive", scope="same_net_overlapping_metal"
+    )
+    bad_proposal = _proposal(claim=first_claim)
+    bad_revision = _revision("exp-000001", claim="完全不同的修法，未经提案或核准")
+    bad_decision = review_claims(bad_proposal, evidence, None)
+    assert bad_decision.outcome == "publish"
+    bad_request = _request(
+        bad_proposal, evidence, bad_revision, binding.genesis_commit_id,
+        event_id="event-bad-claim",
+    )
+    rejected = commit_decision(
+        store, bad_request, binding.genesis_commit_id, bad_decision
+    )
+    assert rejected.status == "REJECTED"
+    assert "claim" in rejected.reason
+    assert read_pointer(store).commit_id == binding.genesis_commit_id
+    assert not (root / "experiences" / "exp-000001").exists()
+
+    proposal = _proposal(claim=first_claim)
     revision = _revision("exp-000001", claim="第一条经验命题")
     decision = review_claims(proposal, evidence, None)
     assert decision.outcome == "publish"

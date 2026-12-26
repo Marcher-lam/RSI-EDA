@@ -3,7 +3,7 @@
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from rsi_eda.memory.history import (
     Commit,
@@ -13,7 +13,7 @@ from rsi_eda.memory.history import (
     pointer_bytes,
     read_pointer,
 )
-from rsi_eda.memory.objects import ObjectStore
+from rsi_eda.memory.objects import ObjectError, ObjectIdentity, ObjectStore, identity_path
 from rsi_eda.memory.snapshot import (
     SnapshotError,
     SnapshotRef,
@@ -64,6 +64,40 @@ def _pointer_for(commit: Commit) -> Pointer:
         snapshot_id=commit.snapshot_id,
         sha256=commit.snapshot_sha256,
     )
+
+
+def _members_problem(store: ObjectStore, manifest: dict[str, object]) -> str | None:
+    entries = manifest.get("entries")
+    if not isinstance(entries, list):
+        return "prepared snapshot entries are malformed"
+    for index, raw in enumerate(cast(list[object], entries)):
+        if not isinstance(raw, dict):
+            return f"snapshot entry {index} is malformed"
+        data = cast(dict[str, object], raw)
+        experience_id = data.get("experience_id")
+        revision = data.get("revision")
+        path = data.get("path")
+        digest = data.get("sha256")
+        if (
+            not isinstance(experience_id, str)
+            or type(revision) is not int
+            or not isinstance(path, str)
+            or not isinstance(digest, str)
+        ):
+            return f"snapshot entry {index} fields are invalid"
+        try:
+            expected = identity_path(
+                ObjectIdentity("experience", experience_id, revision)
+            )
+        except ObjectError as exc:
+            return f"snapshot entry {experience_id}: {exc}"
+        if path != expected:
+            return f"snapshot entry {experience_id} path does not match its identity"
+        try:
+            store.read_path(path, digest)
+        except ObjectError as exc:
+            return f"snapshot member {experience_id}: {exc}"
+    return None
 
 
 def activate(
@@ -124,7 +158,7 @@ def activate(
             reason="prepared commit does not extend the expected commit",
         )
     try:
-        check_snapshot_ref(
+        manifest = check_snapshot_ref(
             store, SnapshotRef(commit.snapshot_id, commit.snapshot_sha256)
         )
     except SnapshotError as exc:
@@ -135,6 +169,16 @@ def activate(
             snapshot_id=commit.snapshot_id,
             directory_synced=False,
             reason=f"prepared snapshot is invalid: {exc}",
+        )
+    member_problem = _members_problem(store, manifest)
+    if member_problem is not None:
+        return Activation(
+            status="STALE",
+            commit_id=prepared_commit,
+            previous_commit=previous,
+            snapshot_id=commit.snapshot_id,
+            directory_synced=False,
+            reason=member_problem,
         )
     _write_pointer(root, _pointer_for(commit))
     try:

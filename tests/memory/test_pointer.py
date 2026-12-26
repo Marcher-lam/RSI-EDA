@@ -141,6 +141,34 @@ def test_atomic_switch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pointer = read_pointer(store)
     assert pointer.commit_id == c1.commit_id
     assert pointer.snapshot_id == s1.snapshot_id
+
+    bad_manifest = snapshot_manifest(
+        parent_snapshot_id=s1.snapshot_id,
+        entries=[
+            {
+                "experience_id": "exp-000001",
+                "revision": 1,
+                "path": "experiences/exp-000001/rev-1.json",
+                "sha256": "3" * 64,
+            }
+        ],
+    )
+    bad_id = bad_manifest["snapshot_id"]
+    assert isinstance(bad_id, str)
+    bad_ref = store.store(
+        ObjectIdentity("snapshot", bad_id), manifest_bytes(bad_manifest)
+    )
+    bad_commit = _commit(
+        store,
+        parent=c1.commit_id,
+        snapshot=SnapshotRef(bad_id, bad_ref.sha256),
+        event_id="bad-members",
+    )
+    rejected = activate(lease, c1.commit_id, bad_commit.commit_id)
+    assert rejected.status == "STALE"
+    assert "member" in rejected.reason or "missing object" in rejected.reason
+    assert read_pointer(store).commit_id == c1.commit_id
+    assert events == ["replace", "dir_synced"]
     lease.release()
 
 
