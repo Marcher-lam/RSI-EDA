@@ -176,3 +176,69 @@ def test_evidence_id_must_match_directory(tmp_path: Path) -> None:
     pub = replace(pub, evidence=((item.task_id, ("evidence-00002",)),))
     with pytest.raises(ValueError, match="evidence"):
         settlement.settle_batch(plan, archives, pub, settlement.BatchLedger())
+
+
+def test_partial_settlement_cannot_relearn(tmp_path: Path) -> None:
+    import pytest
+
+    seen: list[LearnContext] = []
+    plan, rows, pub = world(tmp_path, seen)
+    done = settlement.settle_batch(plan, rows, pub, settlement.BatchLedger())
+    head = read_pointer(pub.store)
+    path = done.proofs[0].path
+    path.with_suffix("").unlink()
+    path.with_suffix(".started").unlink()
+    with pytest.raises(ValueError, match="incomplete"):
+        settlement.settle_batch(plan, rows, pub, settlement.BatchLedger())
+    assert len(seen) == 2 and head == read_pointer(pub.store)
+
+
+def test_lost_denial_cannot_publish(tmp_path: Path) -> None:
+    import pytest
+
+    seen: list[LearnContext] = []
+    plan, rows, pub = world(tmp_path, seen)
+    blocked = replace(pub, policy=replace(pub.policy, permits=()))
+    done = settlement.settle_batch(plan, rows, blocked, settlement.BatchLedger())
+    head = read_pointer(pub.store)
+    done.proofs[0].path.unlink()
+    with pytest.raises(ValueError, match="incomplete"):
+        settlement.settle_batch(plan, rows, pub, settlement.BatchLedger())
+    assert len(seen) == 2 and head == read_pointer(pub.store)
+
+
+def test_terminal_retains_l99_original(tmp_path: Path) -> None:
+    import json
+    from hashlib import sha256
+    import pytest
+
+    seen: list[LearnContext] = []
+    plan, rows, pub = world(tmp_path, seen)
+    ledger = settlement.BatchLedger()
+    done = settlement.settle_batch(plan, rows, pub, ledger)
+    head = read_pointer(pub.store)
+    audit = pub.store.root / "audit" / "settlements" / (done.receipts[0].event_id + ".json")
+    raw = audit.read_bytes()
+    proof = json.loads(done.proofs[0].path.read_bytes())
+    assert proof["evidence"].get(str(audit)) == sha256(raw).hexdigest()
+    for changed in (raw + b" ", json.dumps(dict(json.loads(raw), sealed_task={})).encode()):
+        audit.write_bytes(changed)
+        for state in (ledger, settlement.BatchLedger()):
+            with pytest.raises(ValueError, match="digest|audit"):
+                settlement.settle_batch(plan, rows, pub, state)
+        assert len(seen) == 2 and read_pointer(pub.store) == head
+
+
+def test_missing_task_directory_blocks_relearning(tmp_path: Path) -> None:
+    import pytest
+
+    seen: list[LearnContext] = []
+    plan, rows, pub = world(tmp_path, seen)
+    done = settlement.settle_batch(plan, rows, pub, settlement.BatchLedger())
+    head = read_pointer(pub.store)
+    path = done.proofs[0].path
+    for item in path.parent.glob(path.stem + "*"):
+        item.unlink()
+    with pytest.raises(ValueError, match="incomplete"):
+        settlement.settle_batch(plan, rows, pub, settlement.BatchLedger())
+    assert len(seen) == 2 and head == read_pointer(pub.store)
