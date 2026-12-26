@@ -1,8 +1,10 @@
-"""Offline Wide batches. Only recorded development tasks enter this module."""
+"""Wide development batches. Keep synthetic replay separate from physical evidence."""
 
 import json
+import os
 import re
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
@@ -11,12 +13,18 @@ from queue import SimpleQueue
 from typing import Any
 
 from rsi_eda.actor.request import decode
-from rsi_eda.actor.session import Message, Request
-from rsi_eda.gates.g1 import Scenario, admit_markers
+from rsi_eda.actor.session import Message, RecordedDecision, Request, Service, unique_fields
+from rsi_eda.core.geometry import Interval, Rect
+from rsi_eda.gates.g1 import Scenario, _target_marker, admit_markers
 from rsi_eda.gates.g2 import Policy as GatePolicy, judge
 from rsi_eda.gates.locations import Location
 from rsi_eda.gates.target import Marker
-from rsi_eda.memory.binding import BindingRequest
+from rsi_eda.memory.binding import BindingRequest, bind
+from rsi_eda.memory.coordinator import CoordinatorPolicy
+from rsi_eda.memory.eligibility import LearningPermit
+from rsi_eda.memory.evidence import ArtifactRef, EvidenceArchive, EvidenceRecord
+from rsi_eda.memory.revision import FactRegistry
+from rsi_eda.memory.writer import WriterPolicy
 from rsi_eda.memory.history import Pointer, load_commit, pointer_bytes, read_history
 from rsi_eda.memory.learn import LearnContext, ProposerDecision
 from rsi_eda.memory.objects import ObjectIdentity, ObjectStore
@@ -27,12 +35,14 @@ from rsi_eda.synthetic.pair import Target
 from rsi_eda.synthetic.signature import GridPolicy
 from rsi_eda.wide.allocation import BatchPlan, Funds, plan_batch
 from rsi_eda.wide.coverage import CoverageReport, read_archive, read_proof, summarize_batch
-from rsi_eda.wide.explore import CellProposals
+from rsi_eda.wide.explore import Audit, CellProposals, Registry, _request, propose_cells
 from rsi_eda.wide.feedback import Policy as FeedbackPolicy, route_feedback
-from rsi_eda.wide.prefix import Prefix, seal_prefix
+from rsi_eda.wide.mechanism import DevelopmentRule
+from rsi_eda.wide.mechanism_backend import _marker
+from rsi_eda.wide.prefix import Prefix, restore_prefix, seal_prefix
 from rsi_eda.wide.seeding import Sample, Slot, assign
 from rsi_eda.wide.settlement import BatchLedger, Publisher, settle_batch
-from rsi_eda.wide.signature import Feature, Scene, scene_signature
+from rsi_eda.wide.signature import Feature, Goal, Instance, Scene, scene_signature
 from rsi_eda.wide.stopping import StopPolicy, WideDecision, next_batch
 from rsi_eda.wide.workers import TaskArchive, WorkerFunds, archive_locations
 
@@ -71,10 +81,10 @@ def _encode(value: object) -> bytes:
     return json.dumps(value, default=str, sort_keys=True, allow_nan=False).encode()
 
 
-def _copy_opening(batch: Recording, source: ObjectStore, policy: SettlementPolicy,
+def _copy_opening(plan: BatchPlan, source: ObjectStore, policy: SettlementPolicy,
                   output: Path) -> tuple[ObjectStore, BindingRequest]:
     """Copy only pinned history, never current.json or a source writer's audit."""
-    opening = batch.plan.previous
+    opening = plan.previous
     head = load_commit(source, opening.commit)
     if head.snapshot_sha256 != opening.snapshot_digest:
         raise ValueError("opening snapshot mismatch")
@@ -421,7 +431,7 @@ def run_wide(recording: Recording, store: ObjectStore, *, policy: SettlementPoli
             future.result()
     archives = tuple(completed.get_nowait() for _ in order)
     report = summarize_batch(plan, archives)
-    private, request = _copy_opening(recording, store, policy, output)
+    private, request = _copy_opening(plan, store, policy, output)
     replies = {t.archive.task_id: t.learn for t in recording.tasks}
 
     def recorded(context: LearnContext) -> ProposerDecision:
@@ -436,3 +446,448 @@ def run_wide(recording: Recording, store: ObjectStore, *, policy: SettlementPoli
     decision = next_batch(settled, report, queues, stop, _remaining(report, settled.calls))
     prefix = seal_prefix(output / "controlled-prefix.json", (decision,), private, policy.registry)
     return Replay(prefix, decision, tuple(a.task_id for a in archives))
+
+
+def joint_plan(base: BatchPlan, cells: CellProposals) -> BatchPlan:
+    """W07 has its own one-call account. W08 holds exactly the two W10 limits."""
+    demand = base.policy.demands
+    if (tuple(d.kind for d in demand) != ("mechanism", "transfer")
+            or cells.pending or Counter(cells.approved) != Counter(d.cell for d in demand)
+            or cells.archive == "b" * 64):
+        raise ValueError("two registered Explore cells required")
+    cap = WorkerFunds(3, 2, 3, 2, 2, 2, preview=2, program=2, measure=4)
+    plan = plan_batch(base.previous, cells, base.policy, cap)
+    if (plan.skipped or plan.reserved != cap or plan.selected != base.selected or len(plan.selected) != 2):
+        raise ValueError("joint reservation differs from frozen slots")
+    return replace(plan, spent=WorkerFunds())
+
+
+def authorized_batch(root: Path, manifest: str) -> dict[str, Any]:
+    """Reconcile both original statements after the operator has verified their provenance."""
+    proposal = _original(root, {"request.json": manifest}, "request.json")
+    refs = json.loads((root / "approvals.json").read_bytes(), object_pairs_hook=unique_fields)
+    if (root.resolve() != root or proposal["exclusive_output"] != str(root)
+            or proposal["run_id"] != root.name or proposal["retry"] is not False
+            or proposal["attempts"] != 1 or proposal.get("approved") is not False
+            or set(refs) != {"user", "s0"} or refs["user"].get("source") == refs["s0"].get("source")):
+        raise ValueError("missing independent approvals")
+    for role, ref in refs.items():
+        required = dict(role=role, scope=proposal["scope"], operator=proposal["operator"],
+                        request_sha256=manifest, budget_sha256=proposal["budget_sha256"],
+                        attempts=1, retries=0, approved=True, original_checked=True, decision="approve_execution")
+        if (not ref.get("source") or not ref.get("grant")
+                or _encode({k: ref.get(k) for k in required}) != _encode(required)
+                or ref != json.loads((root / f"{role}.json").read_bytes(), object_pairs_hook=unique_fields)
+                or ref["grant"] not in read_proof(root / f"{role}.md", ref["statement_sha256"]).decode()):
+            raise ValueError("approval mismatch")
+    return proposal
+
+
+def launch_joint(root: Path, manifest: str, base: BatchPlan, registry: Registry,
+                 audit: Audit, service: Service, dispatch: Callable[[BatchPlan], None]) -> None:
+    """Only the exclusive, already claimed, jointly authorized local driver may dispatch."""
+    proposal = authorized_batch(root, manifest)
+    request = _request(registry.frozen, registry, audit.frozen)
+    charge = audit.budget.charge
+    if (audit.path != root / "explore.json" or audit.replay_sha256 is not None
+            or audit.budget.ledger.events or charge.run_id != root.name
+            or charge.batch_id != base.policy.batch_id or proposal["batch_id"] != charge.batch_id
+            or registry.frozen.snapshot != base.previous.snapshot_digest
+            or _encode(proposal["explore"]) != _encode(dict(frozen=audit.frozen.sealed(),
+                                                          request=asdict(request), digest=request.digest))):
+        raise ValueError("unregistered Explore request")
+    plan = joint_plan(base, propose_cells(registry.frozen, service, registry, audit))
+    _check_plan(plan, proposal, root)
+    dispatch(plan)
+
+
+def _check_plan(plan: BatchPlan, proposal: dict[str, Any], root: Path) -> None:
+    if (_encode(asdict(plan)) != _encode(dict(proposal["plan_template"], archive=plan.archive))
+            or plan.archive == "b" * 64 or not read_proof(root / "explore.json", plan.archive)):
+        raise ValueError("joint plan mismatch")
+
+
+def _formal_inputs(root: Path, manifest: str, plan: BatchPlan, inventory: dict[str, str],
+                   report: CoverageReport) -> tuple[str, ...]:
+    proposal = authorized_batch(root, manifest)
+    _check_plan(plan, proposal, root)
+    audit = _original(root, inventory, "audit.json")
+    completion = _original(root, inventory, "completion.json")
+    order = tuple(completion["finished"])
+    if ([r["task"] for r in completion["seals"]] != list(order)
+            or {s["task"]: s["digest"] for s in completion["seals"]} != {
+                t.task_id: t.archive.digest for t in report.tasks}):
+        raise ValueError("unconfirmed completion order")
+    explore = _original(root, inventory, "explore.json")
+    if ([e["state"] for e in explore["events"]] != ["reserved", "charged", "started", "completed"]
+            or any(e["request"] != explore["charge"] for e in explore["events"])
+            or explore["charge"]["run_id"] != root.name
+            or explore["charge"]["input_digest"] != proposal["explore"]["digest"]
+            or explore["request"] != proposal["explore"]["request"]
+            or explore["frozen"] != proposal["explore"]["frozen"]):
+        raise ValueError("unbound proposal")
+    rows = [read_archive(t.archive) for t in report.tasks]
+    if (inventory["explore.json"] != plan.archive or audit["manifest"] != manifest
+            or audit["ok"] is not True or audit["audit_complete"] is not True or audit["accepted"] is not False
+            or Counter(order) != Counter(t.task_id for t in report.tasks)
+            or [t.archive.status for t in report.tasks] != ["SIMULATED_PASS", "REJECTED"]
+            or rows[1]["verdict"]["reason"] != "new_location"
+            or any(r["manifest"] != manifest or r["route_kind"] != "local-model"
+                   or r["online_calls"] != 1 for r in rows)):
+        raise ValueError("missing joint physical receipts")
+    return order
+
+
+def inventory_of(root: Path) -> dict[str, str]:
+    """Every original, including the rejected revision and the opening store."""
+    if not root.is_dir() or root.resolve() != root:
+        raise ValueError("invalid evidence directory")
+    result = {}
+    for file in sorted(root.rglob("*")):
+        if file.is_symlink():
+            raise ValueError("linked evidence")
+        if file.is_dir():
+            continue
+        if not file.is_file() or file.stat().st_nlink != 1:
+            raise ValueError("invalid evidence file")
+        result[str(file.relative_to(root))] = sha256(file.read_bytes()).hexdigest()
+    return result
+
+
+def _original(root: Path, inventory: dict[str, str], name: str) -> dict[str, Any]:
+    doc = json.loads(read_proof(root / name, inventory.get(name, "")))
+    if not isinstance(doc, dict):
+        raise ValueError("expected original record")
+    return doc
+
+
+def _physical_candidate(row: dict[str, Any], task: TaskArchive) -> None:
+    """Rejudge both W16 and W17 from the original marker and hard-check facts."""
+    trial, parent, lock = row["candidate"], row["parent"], row["lock"]
+    action, raw = row["action"], row["verification"]
+    program, = (e["request"] for e in row["events"] if e["state"] == "completed"
+                and e["request"]["resource"] == "program")
+    expected_lock = {k: program[k] for k in ("run_id", "batch_id", "task_id", "revision", "attempt_id", "event_id")}
+    if lock["binding"] != dict(expected_lock, parent_digest=parent["gds_sha256"], snapshot=row["snapshot"]):
+        raise ValueError("program proof changed")
+    target, = row["policy"]["targets"]
+    gate = GatePolicy("target_strict", (Location(**target),))
+    folder = task.path.parent / ("candidate-1-" + parent["gds_sha256"])
+    report_file = folder / "report.json"
+    report = json.loads(read_proof(report_file, trial["report_sha256"]))
+    proof_file = folder / "verification.json"
+    proof = json.loads(read_proof(proof_file, row["artifacts"].get(str(proof_file), "")))
+    recorded = ActionRecord(**proof["action"])
+    if (proof["verification"] != raw or raw["hard_status"] != "PASSED" or raw["status"] != "VERIFIED"
+            or row["matched_geometry"] is not True or not row["isolation"]["reaped"]
+            or lock["worker_id"] != row["isolation"]["worker_id"] or lock["draft"] != row["preview"]["draft_digest"]
+            or any(action[k] != lock[k] for k in ("kind", "role", "delta"))
+            or action["parent"] != parent["gds_sha256"] or action["number"] != 1
+            or raw["parent_digest"] != action["parent"] or raw["parent_gds_sha256"] != action["parent"]
+            or recorded.parent_digest != action["parent"] or recorded.sha256 != raw["action_sha256"]
+            or recorded.inputs != json.dumps(action, sort_keys=True)
+            or recorded.revision != raw["revision"] or recorded.revision != sha256(recorded.inputs.encode()).hexdigest()
+            or raw["parent_report_sha256"] != parent["report_sha256"]
+            or proof["policy"] != row["policy"] or _encode(row["policy"]) != _encode(asdict(gate))):
+        raise ValueError("candidate not bound to locked program and parent")
+    opened = Path(trial["gds"])
+    events = folder / "events.json"
+    if (opened != folder / "layout.gds" or not read_proof(opened, trial["gds_sha256"]).startswith(b"\x00\x06\x00\x02")
+            or report["gds"] != trial["gds_sha256"] or report["after_sha256"] != report["gds"]
+            or report["scope"] != "full" or report["exit_code"] != 0 or report["charge"] != trial["charge"]
+            or trial["charge"]["input_digest"] != report["gds"] or report["markers"] != trial["markers"]
+            or json.loads(read_proof(events, row["artifacts"].get(str(events), ""))) != [
+                e for e in row["events"] if e["request"] == trial["charge"]]
+            or raw["candidate_path"] != str(opened) or raw["candidate_digest"] != report["gds"]
+            or raw["report_path"] != trial["report"] or trial["report"] != str(report_file)
+            or raw["report_sha256"] != trial["report_sha256"] or raw["verification_id"] != trial["report_sha256"]):
+        raise ValueError("candidate files or charge mismatch")
+    facts = dict(parent_facts=_candidate_facts(target["rule"], parent["markers"]),
+                 candidate_facts=_candidate_facts(target["rule"], trial["markers"]))
+    if any(raw[k] != [asdict(m) for m in values] for k, values in facts.items()):
+        raise ValueError("marker mismatch")
+    verdict = judge(Verification(**{**raw, **facts}), gate)
+    expected = asdict(replace(verdict, delta=None))
+    if verdict.delta:
+        expected["delta"] = {k: archive_locations(v) for k, v in vars(verdict.delta).items()}
+    if (_encode(expected) != _encode(row["verdict"])
+            or task.status != ("SIMULATED_PASS" if verdict.advance else verdict.decision)):
+        raise ValueError("physical G2 verdict mismatch")
+
+
+def _initial_facts(sample: dict[str, Any], binding: dict[str, Any], report: dict[str, Any],
+                   result: dict[str, Any], cell_id: str) -> None:
+    data = sample["initial"]
+    goal, = data["goals"]
+    if goal["allowed_incidental"] or data["bounds"] is not None or goal != binding["goal"]:
+        raise ValueError("unsupported target")
+    features = tuple(Feature(f["role"], f["source"], f["net"], f["layer"], f["datatype"],
+                             tuple((x, y) for x, y in f["points"]), tuple(Instance(**p) for p in f["path"]),
+                             tuple(f["actions"]), f["protected"]) for f in data["features"])
+    typed: dict[str, Any] = dict(goal, roles=tuple(goal["roles"]), allowed_incidental=(),
+                 window=Rect(**goal["window"]), interval=Interval(**goal["interval"]))
+    scene = Scene(data["rule_bundle"], data["dbu_pm"], features, (Goal(**typed),),
+                  None, data["edit_step"], data["max_delta"], data["max_actions"])
+    registry = binding["registry"]
+    key = scene_signature(scene, GridPolicy(**registry["grid"]), registry["version"])
+    if _encode(asdict(key)) != _encode(sample["placement"]["key"]):
+        raise ValueError("different geometry")
+    rule = DevelopmentRule(**binding["rule"])
+    target = Target(target_id=cell_id, object_roles=typed.pop("roles"), **typed)
+    markers = tuple(_target_marker(_marker(m, scene, rule)) for m in report["markers"])
+    actual = asdict(admit_markers(Scenario((target,)), markers))
+    if any(_encode(result[k]) != _encode(actual[k]) for k in ("status", "reason", "goals", "incidental")):
+        raise ValueError("G1 replay mismatch")
+
+
+def _check_physical(root: Path, inventory: dict[str, str], side: str, row: dict[str, Any],
+                    task: TaskArchive) -> None:
+    i = int(side == "second")
+    admission = _original(root, inventory, f"{side}/admission-v{i}-t0.json")
+    ready = admission["ready"]
+    groups: dict[str, list[str]] = {}
+    for event in row["events"]:
+        groups.setdefault(event["request"]["event_id"], []).append(event["state"])
+    if (type(row["query"]["queries_used"]) is not int or row["query"]["queries_used"] != 1
+            or any(g != ["reserved", "charged", "started", "completed"] for g in groups.values())):
+        raise ValueError("unconfirmed query or charge")
+    steps = row["steps"]
+    if (len(steps) != i + 1 or row["parent"] != ready["parent"]["report"]
+            or row["policy"] != ready["parent"]["policy"] or row["rule"] != ready["binding"]["rule"]
+            or (i and (steps[0]["result"]["goals"][0]["reason"] != "wrong_site"
+                        or steps[1]["previous_failure"] != steps[0]["result"]["reason"]
+                        or steps[1]["parent_revision"] != 0))):
+        raise ValueError("wrong revision or changed parent")
+    for n, step in enumerate(steps):
+        base = f"{side}/v{n}"
+        stage = base + "/attempt-0/initial"
+        sample = _original(root, inventory, base + "/sample.json")
+        placement, result = sample["placement"], step["result"]
+        report = _original(root, inventory, stage + "/report.json")
+        if (step["attempt_id"] != 0 or step["revision"] != n
+                or result["status"] != ("ADMITTED" if n == i else "REJECTED")
+                or placement["key"]["digest"] != step["signature"] or not placement["allowed"]
+                or placement["split"] != "development" or sample["initial"] != placement["sample"]["scene"]
+                or placement["sample"]["input_digest"] != step["input_digest"]
+                or inventory.get(stage + "/layout.gds") != result["gds_sha256"]
+                or inventory.get(stage + "/report.json") != result["report_sha256"]
+                or result["verification_id"] != result["report_sha256"] or report["gds"] != result["gds_sha256"]
+                or report["charge"] != step["charges"][-1] or report["exit_code"] or report["scope"] != "full"):
+            raise ValueError("missing or changed G1 evidence")
+        _initial_facts(sample, admission["slot"]["binding"], report, result,
+                       result["goals"][0]["target_id"])
+        baseline = sample["baseline"]
+        for key in ("gds", "report"):
+            if inventory.get(str(Path(baseline[key]).relative_to(root))) != baseline[key + "_sha256"]:
+                raise ValueError("missing baseline")
+    turn = row["decision"]
+    request = turn["request"]
+    original = Request(frozen=turn["frozen"], phase="act", grammar=request.get("grammar"),
+                       messages=tuple(Message(**m) for m in request["messages"]))
+    choice = decode(json.loads(turn["response"], object_pairs_hook=unique_fields), "act")
+    decoded = RecordedDecision(outcome="ANSWERED", state="completed", reason="", frozen=original.frozen,
+                               request=original, response=turn["response"], decision=choice,
+                               usage=turn["usage"], seconds=turn["seconds"], event_id=turn["event_id"]).sealed()
+    if (_encode(turn) != _encode(decoded) or not any(
+            e["request"]["input_digest"] == original.digest and e["request"]["resource"] == "api"
+            and e["request"]["event_id"] == turn["event_id"] and e["state"] == "completed"
+            for e in row["events"])):
+        raise ValueError("unbound original Actor decision")
+    if task.status != "STOPPED":
+        if not choice.program or choice.kind != "edit":
+            raise ValueError("missing Actor program")
+        _physical_candidate(row, task)
+
+
+def _physical_task(root: Path, inventory: dict[str, str], side: str) -> TaskArchive:
+    name = f"{side}/worker/archive.json"
+    row = _original(root, inventory, name)
+    for path, pin in row["artifacts"].items():
+        if inventory.get(str(Path(path).relative_to(root))) != pin:
+            raise ValueError("unbound physical proof")
+    task = TaskArchive(row["task_id"], row["status"], root / name, inventory[name])
+    _check_physical(root, inventory, side, row, task)
+    return task
+
+
+def physical_report(plan: BatchPlan, root: Path, inventory: dict[str, str]) -> CoverageReport:
+    return _read_pair(plan, root, inventory, None)[0]
+
+
+def _read_pair(plan: BatchPlan, root: Path, inventory: dict[str, str],
+               order: tuple[str, ...] | None) -> tuple[CoverageReport, tuple[str, ...]]:
+    if (inventory_of(root) != inventory
+            or _encode(_original(root, inventory, "plan.json")) != _encode(asdict(plan))):
+        raise ValueError("physical inventory or plan mismatch")
+    slots = {p.seed.task_id: side for p, side in zip(plan.selected, ("first", "second"), strict=True)}
+    if order is not None and Counter(order) != Counter(tuple(slots)):
+        raise ValueError("invalid replay order")
+    completed: SimpleQueue[TaskArchive] = SimpleQueue()
+
+    def collect(key: str) -> None:
+        task = _physical_task(root, inventory, slots[key])
+        if task.task_id != key:
+            raise ValueError("foreign slot")
+        completed.put(task)
+
+    with ThreadPoolExecutor(max_workers=1 if order else 2, thread_name_prefix="physical-read") as pool:
+        tuple(pool.map(collect, order or tuple(slots)))
+    archives = tuple(completed.get() for _ in slots)
+    report = summarize_batch(plan, archives)
+    if any(t.run_id != root.name for t in report.tasks):
+        raise ValueError("foreign run")
+    return report, tuple(a.task_id for a in archives)
+
+
+def _evidence(report: CoverageReport, archive: EvidenceArchive,
+              formal: bool) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    refs = []
+    for number, task in enumerate(report.tasks, 1):
+        row = read_archive(task.archive)
+        if task.archive.status == "STOPPED":
+            continue
+        before, after = row["parent"], row["candidate"]
+        original = ArtifactRef("parent.gds", before["gds_sha256"])
+        candidate = ArtifactRef("candidate.gds", after["gds_sha256"])
+        check = ArtifactRef("report.json", after["report_sha256"])
+        name = f"evidence-{number:05d}"
+        lo, hi = row["query"]["target"]["interval"]
+        record = EvidenceRecord(name, task.run_id, task.task_id, task.steps[-1].revision, 0,
+                                "wide", "development", formal, True, original, candidate, check,
+                                after["rule_bundle"], row["action"]["kind"], (lo, hi), "DBU",
+                                row["verification"]["hard_status"], "passed" if task.completed else "failed")
+        archive.seal(record, {original.path: read_proof(Path(before["gds"]), original.sha256),
+                              candidate.path: read_proof(Path(after["gds"]), candidate.sha256),
+                              check.path: read_proof(Path(after["report"]), check.sha256)})
+        refs.append((task.task_id, (name,)))
+    return tuple(refs)
+
+
+def _learn(context: LearnContext, task: TaskArchive) -> ProposerDecision:
+    """One observation cannot establish a rule. Route new-location disputes to review."""
+    row = read_archive(task)
+    if context.inputs[0] != task.digest or context.view_id != row["snapshot"] or context.task_id != task.task_id:
+        raise ValueError("foreign learning context")
+    if context.terminal == "STOPPED" and not context.actions:
+        return ProposerDecision("no_update", "No verified edit was attempted", ())
+    if not context.actions or not context.evidence:
+        raise ValueError("missing task evidence")
+    verdict = row["verdict"]
+    if context.terminal == "REJECTED" and verdict["reason"] == "new_location" and verdict["added"] > 0:
+        return ProposerDecision("dispute", "New location after the recorded edit requires a controlled comparison",
+                                context.evidence)
+    if context.terminal == "SIMULATED_PASS" and verdict["task_complete"] and not verdict["added"]:
+        return ProposerDecision("no_update", "Single simulated success lacks independent confirmation",
+                                context.evidence)
+    raise ValueError("unsupported learning outcome")
+
+
+def close_physical(plan: BatchPlan, root: Path, inventory: dict[str, str], output: Path,
+                   *, manifest: str | None = None) -> Replay:
+    """Process external W09/W10 archives without modifying the read-only opening store."""
+    return _close(plan, root, inventory, output, manifest, None)
+
+
+def _close(plan: BatchPlan, root: Path, inventory: dict[str, str], output: Path, manifest: str | None,
+           prior: dict[str, Any] | None) -> Replay:
+    reverse = tuple(reversed(prior["finished"])) if prior else None
+    report, finished = _read_pair(plan, root, inventory, reverse)
+    if manifest is not None:
+        actual = _formal_inputs(root, manifest, plan, inventory, report)
+        if prior is None:
+            finished = actual
+    if reverse and reverse != finished:
+        raise ValueError("replay order not observed")
+    if output.resolve() != output or output.is_relative_to(root):
+        raise ValueError("output must be independent")
+    evidence = EvidenceArchive(output / "proofs")
+    permits = tuple(LearningPermit(t.task_id, ("learn", "dispute"), True) for t in report.tasks)
+    permits += tuple(LearningPermit(f"evidence-{i:05d}", ("learn",), True) for i in (1, 2))
+    policy = SettlementPolicy("publisher", WriterPolicy(("publisher",), 0), CoordinatorPolicy(),
+                              FactRegistry({}, frozenset()), evidence, permits)
+    private, request = _copy_opening(plan, ObjectStore(root / "memory"), policy, output)
+    archives = {t.task_id: t.archive for t in report.tasks}
+
+    proposals: dict[str, Any] = {}
+    new_learn = 0
+
+    def learn(context: LearnContext) -> ProposerDecision:
+        nonlocal new_learn
+        key = context.task_id
+        if prior is None:
+            new_learn += 1
+            choice = _learn(context, archives[key])
+        else:
+            raw = prior["proposals"][key]
+            choice = ProposerDecision(raw["operation"], raw["reason"], tuple(raw["citations"]))
+        proposals[key] = asdict(choice)
+        return choice
+
+    publisher = Publisher(private, request, policy, learn, _evidence(report, evidence, manifest is not None))
+    settled = settle_batch(plan, tuple(archives[k] for k in finished), publisher, BatchLedger())
+    if not settled.settled or settled.calls != (1, 1):
+        raise ValueError("incomplete joint settlement")
+    queues = route_feedback(report, (), FeedbackPolicy(1, 2))
+    stop = StopPolicy(2, 1, 1, Funds(1, 0, 1, 1, 1, 1))
+    decision = next_batch(settled, report, queues, stop, _remaining(report, settled.calls))
+    prefix = seal_prefix(output / "prefix.json", (decision,), private, policy.registry)
+    costs = []
+    for task, calls, receipt in zip(report.tasks, settled.calls, settled.receipts, strict=True):
+        raw = read_archive(task.archive)
+        costs.append(dict(task_id=task.task_id, **task.spent, tokens=raw["decision"]["usage"],
+                          generation=sum(s.cost.generation for s in task.steps),
+                          initial=sum(s.cost.initial for s in task.steps),
+                          baseline=sum(s.cost.baseline for s in task.steps),
+                          query=raw["query"]["queries_used"], candidate=int(raw.get("candidate") is not None),
+                          learn=calls, settlement=1, settlement_event=receipt.event_id, status=receipt.status))
+    explore = None
+    if manifest:
+        record = _original(root, inventory, "explore.json")
+        explore = dict(api=sum(e["state"] == "charged" for e in record["events"]),
+                       tokens=record["usage"], archive=plan.archive)
+    index = dict(version=1, root=str(root), manifest=manifest, accepted=False, pid=os.getpid(),
+                 inventory=inventory, finished=finished, workers=1 if prior else 2,
+                 purpose="replay" if prior else ("pending_review" if manifest else "historical"),
+                 proposals=proposals, new_learn=new_learn, costs=costs, explore=explore,
+                 prefix=str(prefix.ref), digest=prefix.digest, outputs=inventory_of(output))
+    if inventory_of(root) != inventory:
+        raise ValueError("changed originals")
+    with (output / "index.json").open("xb") as stream:
+        stream.write(_encode(index))
+        stream.flush()
+        os.fsync(stream.fileno())
+    return Replay(prefix, decision, finished)
+
+
+def restore_joint(index: Path, expected: str) -> Prefix:
+    """The caller supplies an independently retained index pin, never one read from the index."""
+    data = _original(index.parent, {index.name: expected}, index.name)
+    storage = index.parent
+    if (index.name != "index.json" or data["version"] != 1 or data["prefix"] != str(storage / "prefix.json")
+            or inventory_of(Path(data["root"])) != data["inventory"]
+            or inventory_of(storage) != dict(data["outputs"], **{"index.json": expected})):
+        raise ValueError("joint evidence changed")
+    prefix = restore_prefix(Path(data["prefix"]), data["digest"])
+    bound = bind(prefix.binding(FactRegistry({}, frozenset())), ObjectStore(storage / "memory"), None)
+    if (bound.status != "LOADED" or bound.commit_id != prefix.state["commit"]
+            or bound.snapshot_sha256 != prefix.state["snapshot"]["sha256"]
+            or prefix.state["memory"] != str(storage / "memory")):
+        raise ValueError("cannot restore joint snapshot")
+    return prefix
+
+
+def replay_joint(plan: BatchPlan, index: Path, expected: str, output: Path) -> Replay:
+    """Consume recorded decisions once, with one worker in reverse observed order."""
+    before = restore_joint(index, expected)
+    prior = _original(index.parent, {index.name: expected}, index.name)
+    if prior["workers"] != 2 or output.is_relative_to(index.parent):
+        raise ValueError("not a two-worker source")
+    result = _close(plan, Path(prior["root"]), prior["inventory"], output, prior["manifest"], prior)
+    original, repeated = (p.state["batches"][0] for p in (before, result.prefix))
+    a, b = (row.pop("receipts") for row in (original, repeated))
+    keys = ("event_id", "request_digest", "status", "reason", "snapshot_id")
+    if (original != repeated or [[r[k] for k in keys] for r in a] != [[r[k] for k in keys] for r in b]
+            or json.loads((output / "index.json").read_bytes())["costs"] != prior["costs"]):
+        raise ValueError("different settlement or accounting")
+    restore_joint(index, expected)
+    return result

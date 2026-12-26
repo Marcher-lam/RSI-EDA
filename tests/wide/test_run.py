@@ -451,3 +451,72 @@ def test_wide_accept_explicit_decision_defaults(tmp_path: Path) -> None:
                       expected_digest=digest(batch), workers=2)
     assert result.decision.settlement.calls == (1, 1)
     assert result.prefix.state["batches"][0]["decisions"][1]["decision"] == row["decision"]
+
+
+def test_wide_joint_proposal(tmp_path: Path) -> None:
+    from rsi_eda.wide.run import joint_plan
+
+    batch, _, _ = recording(tmp_path)
+    proposed = replace(batch.cells, archive="9" * 64)
+    actual = joint_plan(batch.plan, proposed)
+    assert actual.archive == proposed.archive
+    assert actual.seeds == batch.plan.seeds
+    assert (actual.remaining.generation, actual.remaining.initial, actual.remaining.api) == (3, 3, 2)
+    assert [p.reserved.initial for p in actual.selected] == [1, 2]
+    for wrong in (replace(proposed, approved=()), replace(proposed, approved=proposed.approved[:1]),
+                  replace(proposed, archive="b" * 64)):
+        with pytest.raises(ValueError):
+            joint_plan(batch.plan, wrong)
+
+
+def test_wide_joint_boundary(tmp_path: Path) -> None:
+    from rsi_eda.wide.run import authorized_batch, inventory_of
+    from rsi_eda.wide.run import close_physical
+
+    batch, _, _ = recording(tmp_path)
+    raw = tmp_path / "isolated"
+    raw.mkdir()
+    name = "isolated-test-only"
+    budget = "1" * 64
+    manifest = seal(raw / "request.json", dict(run_id=raw.name, scope=name, attempts=1, retry=False,
+                                               exclusive_output=str(raw), budget_sha256=budget,
+                                               approved=False, operator="fixture"))
+    refs: dict[str, dict[str, Any]] = {}
+    for role in ("user", "s0"):
+        quote = f"offline fixture {role} has no execution authority"
+        text = quote.encode()
+        (raw / f"{role}.md").write_bytes(text)
+        ref = dict(approved=True, request_sha256=manifest, scope=name, budget_sha256=budget,
+                   decision="approve_execution", attempts=1, retries=0, role=role, original_checked=True,
+                   operator="fixture", grant=quote, source=role, statement_sha256=sha256(text).hexdigest())
+        seal(raw / f"{role}.json", ref)
+        refs[role] = ref
+    seal(raw / "approvals.json", refs)
+    assert authorized_batch(raw, manifest)["operator"] == "fixture"
+    for change in (dict(source="user"), dict(request_sha256="a" * 64), dict(budget_sha256="2" * 64),
+                   dict(attempts=2), dict(approved=False), dict(grant="unseen excerpt"), {}):
+        wrong = {"user": refs["user"]}
+        if change:
+            wrong["s0"] = dict(refs["s0"], **change)
+            seal(raw / "s0.json", wrong["s0"])
+        seal(raw / "approvals.json", wrong)
+        with pytest.raises(ValueError, match="approval"):
+            authorized_batch(raw, manifest)
+    with pytest.raises(ValueError, match="physical inventory|missing proof"):
+        close_physical(batch.plan, raw, inventory_of(raw), tmp_path / "out", manifest=manifest)
+    assert not (tmp_path / "out").exists()
+
+
+def test_wide_joint_inventory(tmp_path: Path) -> None:
+    from rsi_eda.wide.run import inventory_of, restore_joint
+
+    raw = tmp_path / "sources"
+    pin = seal(raw / "g1" / "report.json", {"stage": 1})
+    assert inventory_of(raw) == {"g1/report.json": pin}
+    index = tmp_path / "index.json"
+    seal(index, {"accepted": True})
+    with pytest.raises(ValueError, match="digest mismatch"):
+        restore_joint(index, "9" * 64)
+    (raw / "alias").symlink_to(raw / "g1")
+    with pytest.raises(ValueError, match="linked"):
+        inventory_of(raw)
