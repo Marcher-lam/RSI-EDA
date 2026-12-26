@@ -1,5 +1,6 @@
 """L16: recover interrupted requests along the effective commit chain."""
 
+import json
 import pickle
 import subprocess
 import sys
@@ -372,3 +373,28 @@ def test_after_pointer(tmp_path: Path) -> None:
     assert "storage" in broken_recovery.reason
     assert (broken_root / "current.json").read_bytes() == pointer_bytes_before
     assert list((broken_root / "commits").glob("*.json")) == []
+
+    tamper_root = tmp_path / "tampered"
+    tamper_binding = initialize(tamper_root, PUBLISHER, _registry())
+    tamper_store = ObjectStore(tamper_root)
+    tamper_bundle = _bundle(
+        tamper_root, tamper_binding, event_id="event-0006", claim="篡改链"
+    )
+    assert _commit_bundle(tamper_bundle).status == "PUBLISHED"
+    tamper_pointer = read_pointer(tamper_store)
+    head_path = tamper_root / "commits" / f"{tamper_pointer.commit_id}.json"
+    raw = json.loads(head_path.read_bytes())
+    raw["parent_commit_id"] = None
+    head_path.write_text(json.dumps(raw))
+    pointer_bytes_before = (tamper_root / "current.json").read_bytes()
+    commits_before = sorted(path.name for path in (tamper_root / "commits").glob("*.json"))
+    tamper_request = tamper_bundle["request"]
+    assert isinstance(tamper_request, CommitRequest)
+    tamper_recovery = recover_event(tamper_store, tamper_request.identity, PUBLISHER)
+    assert tamper_recovery.outcome == "NEEDS_ATTENTION"
+    assert tamper_recovery.published is False
+    assert tamper_recovery.commit_id is None
+    assert tamper_recovery.current_commit is None
+    assert "storage" in tamper_recovery.reason
+    assert (tamper_root / "current.json").read_bytes() == pointer_bytes_before
+    assert sorted(path.name for path in (tamper_root / "commits").glob("*.json")) == commits_before
