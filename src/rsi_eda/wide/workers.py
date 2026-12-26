@@ -14,7 +14,8 @@ from rsi_eda.actor.dispatch import Binding as EditBinding
 from rsi_eda.actor.dispatch import Context, EditLock, EditScope, Workspace, run_bound_edit
 from rsi_eda.actor.interpreter import Limits as ProgramLimits
 from rsi_eda.actor.model_service import (
-    Approval, DeepSeekApproval, DeepSeekRoute, DeepSeekService, LocalRoute, LocalService,
+    FLASH_INPUT_LIMIT, Approval, DeepSeekApproval, DeepSeekRoute, DeepSeekService, DispatchGate,
+    LocalRoute, LocalService,
 )
 from rsi_eda.actor.request import Program
 from rsi_eda.actor.session import Answer, ApiBudget, Request, Session, ask
@@ -165,6 +166,7 @@ class DeepSeekActor:
     route: DeepSeekRoute
     approvals: tuple[tuple[str, DeepSeekApproval], ...]
     secret: str = field(repr=False, kw_only=True)
+    input_limit: int = field(default=FLASH_INPUT_LIMIT, kw_only=True)
     connections: tuple[ConnectionBinding, ...] = field(default=(), kw_only=True)
 
 
@@ -627,6 +629,8 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
     try:
         out.mkdir()
     except OSError as exc:
+        if external:
+            external.service.cancel_pending()
         out = Path(mkdtemp(prefix="unverified-", dir=out.parent))
         status = "UNVERIFIED"
         data["error"] = f"output: {exc}"
@@ -681,6 +685,12 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
                 data.update(online_calls=int(service.started), provider_reply=service.received,
                             provider_usage=service.usage,
                             transport=asdict(service.receipt) if service.receipt else None)
+            if isinstance(isolated, DeepSeekActor):
+                assert external is not None
+                exceeded = external.service.usage.get("prompt_tokens", 0) > isolated.input_limit
+                data.update(input_limit=isolated.input_limit, input_limit_exceeded=exceeded)
+                if exceeded:
+                    raise ValueError("external input token limit exceeded")
             request = decision.decision
             visible = {key for item in found.suggestions for key in (item.short_id, item.experience_id)}
             visible.update(item.experience_id for item in found.reminders)
@@ -696,12 +706,16 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
                 else:
                     status = _simulate(ready, request.program, out, data)
         except Exception as exc:
+            if external:
+                external.service.cancel_pending()
             data["error"] = f"{type(exc).__name__}: {exc}"
-    return _seal(trace, status, data, out, account)
+    if external and status == "UNVERIFIED":
+        external.service.cancel_pending()
+    return _seal(trace, status, data, out, account, external)
 
 
 def _seal(trace: AdmissionTrace, status: str, data: dict[str, object], out: Path,
-          account: Ledger | None) -> TaskArchive:
+          account: Ledger | None, external: _ExternalTask | None = None) -> TaskArchive:
     task = trace.slot.pick.seed.task_id
     ready = trace.ready
     events = ready.env.ledger.events if ready else account.events if account else ()
@@ -717,6 +731,8 @@ def _seal(trace: AdmissionTrace, status: str, data: dict[str, object], out: Path
         report = ready.parent.report
         for path, expected in ((report.gds, report.gds_sha256), (report.report, report.report_sha256)):
             if not path.is_file() or path.is_symlink() or sha256(path.read_bytes()).hexdigest() != expected:
+                if external:
+                    external.service.cancel_pending()
                 status = "UNVERIFIED"
                 data["error"] = "parent proof changed"
             else:
@@ -728,6 +744,8 @@ def _seal(trace: AdmissionTrace, status: str, data: dict[str, object], out: Path
     if isinstance(candidate, dict) and any(
         artifacts.get(str(candidate[k])) != candidate[k + "_sha256"] for k in ("gds", "report")
     ):
+        if external:
+            external.service.cancel_pending()
         status = "UNVERIFIED"
         data["error"] = "candidate proof changed"
     data["artifacts"] = artifacts
@@ -787,14 +805,14 @@ def run_deepseek(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
 
 
 def _prepare_external(actor: DeepSeekActor, trace: AdmissionTrace, locked: Binding,
-                      connection: ConnectionBinding | None) -> _ExternalTask:
+                      connection: ConnectionBinding | None, gate: DispatchGate) -> _ExternalTask:
     verify_trace(trace)
     ready = trace.ready
     if not ready:
         raise ValueError("missing admission")
     task = trace.slot.pick.seed.task_id
     approval = dict(actor.approvals)[task]
-    service = DeepSeekService(actor.route, approval, secret=actor.secret)
+    service = DeepSeekService(actor.route, approval, secret=actor.secret, gate=gate, input_limit=actor.input_limit)
     focus = _query(ready, locked)
     shown = visible_task(trace.slot, ready.parent, focus.result, locked, connection=connection)
     request = actor.route.request(shown)
@@ -842,19 +860,29 @@ def _batch(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
     external: dict[str, _ExternalTask] = {}
     blocked = ""
     if isinstance(actor, DeepSeekActor):
+        gate = DispatchGate()
         for trace in admissions:
             task = trace.slot.pick.seed.task_id
             try:
-                external[task] = _prepare_external(actor, trace, locked, connections.get(task))
+                external[task] = _prepare_external(actor, trace, locked, connections.get(task), gate)
             except Exception as exc:
                 blocked = f"external approval preflight failed for {task} ({type(exc).__name__})"
                 external.clear()
                 break
+    def run_one(i: int, trace: AdmissionTrace) -> TaskArchive:
+        task = trace.slot.pick.seed.task_id
+        pending = external.get(task)
+        try:
+            return _run(trace, locked, responses, isolated, isolated.accounts.tasks[i] if isolated else None,
+                        connections.get(task), pending)
+        except BaseException:
+            # The collector waits in task order. Close the gate here, including on seal failures.
+            if pending:
+                pending.service.cancel_pending()
+            raise
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        jobs = [(t, pool.submit(_run, t, locked, responses, isolated,
-                               isolated.accounts.tasks[i] if isolated else None,
-                               connections.get(t.slot.pick.seed.task_id), external.get(t.slot.pick.seed.task_id)))
-                for i, t in enumerate(admissions)]
+        jobs = [(t, pool.submit(run_one, i, t)) for i, t in enumerate(admissions)]
         results = []
         for trace, future in jobs:
             try:

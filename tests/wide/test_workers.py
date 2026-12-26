@@ -1277,7 +1277,8 @@ def test_deepseek_batch_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert wire.call_count == 2 and not local.called
 
 
-def test_deepseek_archived_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("failed_index", [1, 0])
+def test_deepseek_archived_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_index: int) -> None:
     import http.client
     from hashlib import sha256
     from threading import Event
@@ -1286,7 +1287,8 @@ def test_deepseek_archived_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     plan, traces, actor = flash_pair(tmp_path, monkeypatch)
     usage = dict(prompt_tokens=60, completion_tokens=8, total_tokens=68,
                  prompt_cache_hit_tokens=10, prompt_cache_miss_tokens=50)
-    second_done = Event()
+    both_launched = Barrier(2, timeout=3)
+    failure_seen = Event()
     order: list[str] = []
 
     def connection(host: str, *, timeout: float) -> MagicMock:
@@ -1296,13 +1298,14 @@ def test_deepseek_archived_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             body = json.loads(conn.request.call_args.args[2])
             task = json.loads(body["messages"][1]["content"])["task_id"]
             response = MagicMock()
-            if task == plan.selected[1].seed.task_id:
+            both_launched.wait()
+            if task == plan.selected[failed_index].seed.task_id:
                 response.status = 503
                 response.read.return_value = json.dumps({"error": actor.secret}).encode()
                 order.append(task)
-                second_done.set()
+                failure_seen.set()
             else:
-                assert second_done.wait(3)
+                assert failure_seen.wait(3)
                 order.append(task)
                 response.status = 200
                 response.read.return_value = json.dumps({
@@ -1318,15 +1321,17 @@ def test_deepseek_archived_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     wire = MagicMock(side_effect=connection)
     monkeypatch.setattr(http.client, "HTTPSConnection", wire)
     results = workers.run_deepseek(plan, traces, actor, 2)
-    assert [r.task_id for r in results] == [p.seed.task_id for p in plan.selected] == order[::-1]
-    assert [r.status for r in results] == ["STOPPED", "UNVERIFIED"]
-    ok, failed = (json.loads(r.path.read_bytes()) for r in results)
+    assert [r.task_id for r in results] == [p.seed.task_id for p in plan.selected]
+    assert order == [results[failed_index].task_id, results[1-failed_index].task_id]
+    assert results[failed_index].status == "UNVERIFIED" and results[1-failed_index].status == "STOPPED"
+    rows = [json.loads(r.path.read_bytes()) for r in results]
+    ok, failed = rows[1-failed_index], rows[failed_index]
     assert ok["provider_usage"] == ok["decision"]["usage"] == usage
     assert ok["transport"]["usage_known"] and ok["transport"]["stage"] == "complete"
     assert failed["transport"]["http_status"] == 503 and failed["transport"]["stage"] == "http"
     assert not failed["transport"]["usage_known"] and not failed["provider_usage"]
     assert failed["provider_reply"] is None
-    for row, trace in zip((ok, failed), traces, strict=True):
+    for row, trace in zip(rows, traces, strict=True):
         assert trace.ready
         parent = trace.ready.parent.report
         assert sha256(parent.gds.read_bytes()).hexdigest() == parent.gds_sha256
@@ -1430,3 +1435,142 @@ def test_deepseek_rejects_budget_reduced_batch(tmp_path: Path, monkeypatch: pyte
     with pytest.raises(ValueError, match="complete pair"):
         workers.run_deepseek(plan, traces, actor, 1)
     assert not wire.called and not actor.accounts.group.balance("api").charged
+
+
+@pytest.mark.parametrize("failure", ["connect", "http", "protocol", "archive", "parent"])
+@pytest.mark.parametrize("fast", [0, 1])
+def test_deepseek_failure_before_sibling_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, fast: int
+) -> None:
+    import http.client
+    from collections.abc import Callable
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event, local
+    from unittest.mock import MagicMock
+
+    plan, traces, actor = flash_pair(tmp_path, monkeypatch)
+    first, pending = MagicMock(), MagicMock()
+    both = Barrier(2, timeout=3)
+    failed = Event()
+    slot = local()
+    submit = ThreadPoolExecutor.submit
+    order = iter((0, 1))
+
+    def schedule(pool: ThreadPoolExecutor, fn: Callable[..., object], *args: object) -> Future[object]:
+        index = next(order)
+
+        def work() -> object:
+            slot.index = index
+            try:
+                return fn(*args)
+            finally:
+                if index == fast:
+                    failed.set()
+
+        return submit(pool, work)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", schedule)
+
+    def early() -> None:
+        both.wait()
+        if failure == "connect":
+            raise OSError("unreachable")
+
+    def late() -> None:
+        both.wait()
+        assert failed.wait(3)
+
+    first.connect.side_effect = early
+    def read(size: int) -> bytes:
+        if failure == "protocol":
+            return b"!"
+        trace = traces[fast]
+        if failure == "archive":
+            (trace.slot.binding.out / "worker" / "archive.json").touch()
+        elif failure == "parent":
+            assert trace.ready
+            trace.ready.parent.report.gds.write_bytes(b"corrupted synthetic receipt")
+        return json.dumps({
+            "model": actor.route.model, "usage": dict(prompt_tokens=20, completion_tokens=8, total_tokens=28),
+            "choices": [{"message": {"role": "assistant", "content": '{"stop":"insufficient evidence"}'},
+                         "finish_reason": "stop"}],
+        }).encode()
+
+    response = first.getresponse.return_value
+    response.status = 500 if failure == "http" else 200
+    response.read.side_effect = read
+    pending.connect.side_effect = late
+
+    def connection(host: str, *, timeout: float) -> MagicMock:
+        return first if slot.index == fast else pending
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", connection)
+    results = workers.run_deepseek(plan, traces, actor, 2)
+    assert failed.is_set() and not pending.request.called
+    assert first.request.call_count == int(failure != "connect")
+    assert results[1-fast].status == "UNVERIFIED"
+    assert json.loads(results[1-fast].path.read_bytes())["decision"]["state"] == "not_started"
+    if failure == "archive":
+        assert results[fast].status == "UNSEALED"
+        return
+    rows = [json.loads(r.path.read_bytes()) for r in results]
+    assert [row["task_id"] for row in rows] == [p.seed.task_id for p in plan.selected]
+    assert all(r.status == "UNVERIFIED" for r in results)
+    assert sum(row["online_calls"] for row in rows) == int(failure != "connect")
+    for row in rows:
+        assert row["spent"]["api"] == 1 and not row["accepted"]
+        assert row["spent"]["program"] == row["spent"]["preview"] == 0
+        if not row["online_calls"]:
+            assert row["decision"]["state"] == "not_started"
+
+
+@pytest.mark.parametrize("limit", [16384, 50])
+def test_deepseek_overlimit_edit_never_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+
+    plan, traces, actor = flash_pair(tmp_path, monkeypatch)
+    if limit != 16384:
+        actor = replace(actor, input_limit=limit)
+    usage = dict(prompt_tokens=limit+1, completion_tokens=8, total_tokens=limit+9)
+    from rsi_eda.actor.request import decode
+    replies: dict[str, str] = {}
+    both = Barrier(2, timeout=3)
+
+    def connection(host: str, *, timeout: float) -> MagicMock:
+        conn = MagicMock()
+
+        def respond() -> MagicMock:
+            both.wait()
+            messages = json.loads(conn.request.call_args.args[2])["messages"]
+            shown = json.loads(messages[1]["content"])
+            role = shown["objects"][0]["role"]
+            raw = json.dumps(dict(program=f"edit({role!r}, 'translate_x', -2)\nverify()", edit=dict(
+                target=shown["targets"][0], checkpoint="gap 7", parameters={role + ".delta": "margin to limit"},
+                expected="increase gap", recheck=["local gap"]), references=[], submit=True))
+            assert decode(json.loads(raw), "act").kind == "edit"
+            replies[shown["task_id"]] = raw
+            response = MagicMock(status=200)
+            response.read.return_value = json.dumps({
+                "model": actor.route.model, "usage": usage,
+                "choices": [{"message": {"role": "assistant", "content": raw}, "finish_reason": "stop"}],
+            }).encode()
+            return response
+
+        conn.getresponse.side_effect = respond
+        return conn
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", MagicMock(side_effect=connection))
+    results = workers.run_deepseek(plan, traces, actor, 2)
+    assert [r.task_id for r in results] == [p.seed.task_id for p in plan.selected]
+    for result in results:
+        row = json.loads(result.path.read_bytes())
+        assert result.status == "UNVERIFIED" and row["decision"]["decision"] is None
+        assert row["provider_usage"] == row["decision"]["usage"] == usage
+        assert row["provider_reply"] == replies[result.task_id] and row["transport"]["stage"] == "usage"
+        assert row["input_limit_exceeded"] is True and row["input_limit"] == limit
+        assert row["spent"]["api"] == row["online_calls"] == row["spent"]["drc"] == 1
+        assert row["spent"]["program"] == row["spent"]["preview"] == 0
+        assert row["submission"] == "NOT_REQUESTED" and "candidate" not in row
