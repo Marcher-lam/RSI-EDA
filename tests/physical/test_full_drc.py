@@ -1309,3 +1309,154 @@ def test_docker_client_cleanup_preserves_probe_cancellation(
             if client.poll() is None:
                 client.kill()
             wait(client)
+
+
+@pytest.mark.parametrize("docker_mode", [False, True])
+def test_clean_report_reread_from_preserved_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_mode: bool,
+) -> None:
+    from rsi_eda.physical.full_drc import reread_report
+
+    gds = _pair(tmp_path)
+    docker = None
+    if docker_mode:
+        env, docker = _docker_environment(tmp_path)
+    else:
+        raw = _report(tmp_path)
+        env = _environment(tmp_path, f"report.write_bytes({raw!r})")
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    run = check(gds, env, tmp_path / "reports", permit=_reserve(ledger, gds), docker=docker)
+    assert run.status == "VERIFIED" and run.markers == ()
+    files = {p: p.read_bytes() for p in run.directory.rglob("*") if p.is_file()}
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("reading evidence cannot execute a process")
+
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    rebuilt = reread_report(replace(run, categories=("OTHER",), markers=None))
+    assert rebuilt == run
+    assert ledger.balance("drc").charged == 1
+    assert files == {p: p.read_bytes() for p in run.directory.rglob("*") if p.is_file()}
+
+
+def test_missing_report_local_reread_rejects_unbound_inputs(tmp_path: Path) -> None:
+    from rsi_eda.physical.full_drc import reread_report
+
+    gds = _pair(tmp_path)
+    raw = _report(tmp_path, marked=True)
+    env = _environment(tmp_path, f"report.write_bytes({raw!r})")
+    ledger = Ledger("task", {"drc": 1}, seconds=10)
+    run = check(gds, env, tmp_path / "checks", permit=_reserve(ledger, gds))
+    assert run.markers and reread_report(replace(run, markers=())) == run
+    for altered in (
+        replace(run, verification_id="other"),
+        replace(run, request=None),
+        replace(run, client_exit_code=0),
+        replace(run, exit_code=False),
+        replace(run, env=probe(replace(env.profile, scope="window"))),
+        replace(run, command=("/other",)),
+        replace(run, report_sha256="0" * 64),
+    ):
+        result = reread_report(altered)
+        assert result.status == "UNVERIFIED" and result.reason and result.markers is None
+    run.report.unlink()
+    assert reread_report(run).status == "UNVERIFIED"
+    assert ledger.balance("drc").charged == 1
+
+
+@pytest.mark.parametrize("damage", [
+    "probe", "mount", "probe_command", "creation", "start", "exit", "isolation",
+    "client", "logs", "version", "image", "orphan_probe", "missing_trace",
+    "only_inspects", "probe_start", "truncate", "wrong_create", "missing_remove",
+    "broken_retry", "extra_call", "wrong_image",
+])
+def test_missing_report_container_reread(tmp_path: Path, damage: str) -> None:
+    from rsi_eda.physical.full_drc import reread_report
+
+    gds = _pair(tmp_path)
+    env, docker = _docker_environment(tmp_path)
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    run = check(gds, env, tmp_path / "checks", permit=_reserve(ledger, gds), docker=docker)
+    assert run.status == "VERIFIED" and run.markers == ()
+    root = run.directory
+    if damage == "probe":
+        (root / "probe-created.json").unlink()
+    elif damage == "client":
+        run = replace(run, client_exit_code=None)
+    elif damage == "missing_trace":
+        (root / "docker.jsonl").unlink()
+    elif damage in ("only_inspects", "probe_start", "truncate", "wrong_create",
+                    "missing_remove", "broken_retry", "extra_call", "wrong_image"):
+        trace = root / "docker.jsonl"
+        calls = [json.loads(line) for line in trace.read_bytes().splitlines()]
+        if damage == "only_inspects":
+            calls = [row for row in calls if row["command"][1] == "inspect"]
+        elif damage == "probe_start":
+            calls[3]["exit_code"] = 1
+        elif damage == "truncate":
+            (root / "container.log").write_text("partial")
+            (root / "batch.log").write_text("partial")
+        elif damage == "wrong_create":
+            calls[5]["output"] = "b" * 64
+        elif damage == "wrong_image":
+            calls[0]["output"] = "other"
+        elif damage == "extra_call":
+            calls.append(calls[3])
+        elif damage == "missing_remove":
+            calls.pop()
+        else:
+            calls[-1]["exit_code"] = 1
+            calls[-1]["output"] = "transient failure"
+            calls.append(calls[-1])
+        trace.write_text("".join(json.dumps(row) + "\n" for row in calls))
+    elif damage == "orphan_probe":
+        file = root / "probe-created.json"
+        info, = json.loads(file.read_bytes())
+        info["Id"] = "f" * 64
+        file.write_text(json.dumps([info]))
+    elif damage in ("logs", "version", "image"):
+        name = {"logs": "container.log", "version": "probe.log", "image": "image-id.txt"}
+        (root / name[damage]).write_text("tampered")
+    else:
+        file = (root / "probe-created.json" if damage in ("mount", "probe_command")
+                else root / "container-created.json" if damage == "creation"
+                else root / "container-exited.json")
+        info, = json.loads(file.read_bytes())
+        if damage == "mount":
+            info["Mounts"][0]["RW"] = True
+        elif damage == "probe_command":
+            info["Args"] = []
+        elif damage == "creation":
+            info["Id"] = "1" * 64
+        elif damage == "start":
+            info["State"]["StartedAt"] = "0001-01-01T00:00:00Z"
+        elif damage == "exit":
+            info["State"]["ExitCode"] = 1
+        else:
+            info["HostConfig"]["CapDrop"] = []
+        file.write_text(json.dumps([info]))
+        trace = root / "docker.jsonl"
+        calls = [json.loads(line) for line in trace.read_bytes().splitlines()]
+        calls[{"probe-created": 2, "container-created": 6, "container-exited": 7}[file.stem]][
+            "output"] = file.read_text()
+        trace.write_text("".join(json.dumps(row) + "\n" for row in calls))
+    outcome = reread_report(run)
+    assert outcome.status == "UNVERIFIED" and outcome.reason and outcome.markers is None
+    assert ledger.balance("drc").charged == 1
+
+
+def test_clean_report_reread_with_cleanup_retry(tmp_path: Path) -> None:
+    from rsi_eda.physical.full_drc import reread_report
+
+    gds = _pair(tmp_path)
+    env, docker = _docker_environment(tmp_path)
+    ledger = Ledger("task", {"drc": 1}, seconds=15)
+    run = check(gds, env, tmp_path / "checks", permit=_reserve(ledger, gds), docker=docker)
+    assert run.status == "VERIFIED"
+    trace = run.directory / "docker.jsonl"
+    calls = [json.loads(line) for line in trace.read_bytes().splitlines()]
+    calls.insert(4, dict(calls[4], exit_code=1, output="temporary failure"))
+    calls[-1].update(exit_code=1, output="No such container")
+    trace.write_text("".join(json.dumps(row) + "\n" for row in calls))
+    assert reread_report(run) == run
+    assert ledger.balance("drc").charged == 1

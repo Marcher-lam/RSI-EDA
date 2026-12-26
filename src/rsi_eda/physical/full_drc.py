@@ -281,8 +281,7 @@ def _require_child_status() -> None:
         raise ValueError("DRC requires the default SIGCHLD disposition")
 
 
-def _prepare(evidence: DrcEvidence) -> None:
-    _require_child_status()
+def _validate_binding(evidence: DrcEvidence) -> None:
     gds, env, request = evidence.gds, evidence.env, evidence.request
     profile, actual = env.profile, env.actual
     if not env.runnable or not actual.deck_path:
@@ -299,6 +298,13 @@ def _prepare(evidence: DrcEvidence) -> None:
         raise ValueError("layout does not match approved profile")
     if profile.dbu_nm is None or Fraction(str(layout.dbu)) * 1000 != Fraction(profile.dbu_nm):
         raise ValueError("layout DBU does not match approved profile")
+
+
+def _prepare(evidence: DrcEvidence) -> None:
+    _require_child_status()
+    _validate_binding(evidence)
+    gds, actual = evidence.gds, evidence.env.actual
+    assert actual.deck_path
     folder = evidence.directory
     folder.mkdir(mode=0o700, parents=True)
     if evidence.docker:
@@ -433,12 +439,10 @@ def _docker_remove(run: DrcEvidence, container: str) -> None:
                 raise
 
 
-def _docker_create(
-    run: DrcEvidence, name: str, command: tuple[str, ...], deadline: float,
-) -> str:
+def _create_args(run: DrcEvidence, name: str, command: tuple[str, ...]) -> tuple[str, ...]:
     assert run.docker is not None and run.env.actual.image_digest is not None
     config, folder = run.docker, run.directory
-    args = (
+    return (
         "create", "--name", name, "--pull", "never", "--platform", config.platform,
         "--network", "none", "--read-only", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges", "--init", "--user", f"{os.getuid()}:{os.getgid()}",
@@ -451,6 +455,12 @@ def _docker_create(
         "--mount", f"type=bind,src={run.report.parent},dst=/out",
         "--entrypoint", command[0], run.env.actual.image_digest, *command[1:],
     )
+
+
+def _docker_create(
+    run: DrcEvidence, name: str, command: tuple[str, ...], deadline: float,
+) -> str:
+    args = _create_args(run, name, command)
     raw = _docker(run, args, max(0, deadline - monotonic()))
     container = raw.decode().strip()
     if not re.fullmatch("[0-9a-f]{64}", container):
@@ -465,6 +475,13 @@ def _docker_inspect(
     assert run.docker is not None
     raw = _docker(run, ("inspect", container), timeout)
     (run.directory / f"{stage}.json").write_bytes(raw)
+    return _validate_inspection(run, container, command, raw)
+
+
+def _validate_inspection(
+    run: DrcEvidence, container: str, command: tuple[str, ...], raw: bytes,
+) -> dict[str, object]:
+    assert run.docker is not None
     data: object = json.loads(raw)
     if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
         raise ValueError("invalid container inspection")
@@ -503,6 +520,21 @@ def _docker_inspect(
     return item
 
 
+def _probe_command(run: DrcEvidence) -> tuple[str, ...]:
+    actual = run.env.actual
+    return ("/bin/sh", "-ec", '"$1" -v; sha256sum /inputs/input.gds /inputs/deck.lydrc',
+            "--", actual.klayout_path or "")
+
+
+def _check_probe(run: DrcEvidence, observed: bytes) -> None:
+    actual = run.env.actual
+    lines = observed.decode().splitlines()
+    if (len(lines) != 3 or lines[0] != f"KLayout {actual.klayout_version}"
+            or lines[1].split() != [run.gds.sha256, "/inputs/input.gds"]
+            or lines[2].split() != [actual.deck_sha256, "/inputs/deck.lydrc"]):
+        raise ValueError("container version or mounted input digest mismatch")
+
+
 def _launch_docker(
     run: DrcEvidence, timeout: float | None, logs: ExitStack,
 ) -> tuple[subprocess.Popen[bytes], float, DrcEvidence]:
@@ -519,17 +551,12 @@ def _launch_docker(
         raise ValueError("resolved container image mismatch")
     probe_name = f"m04-probe-{run.verification_id}"
     with _cleanup_on_error(lambda: _docker_remove(run, probe_name)):
-        command = ("/bin/sh", "-ec", '"$1" -v; sha256sum /inputs/input.gds /inputs/deck.lydrc',
-                   "--", actual.klayout_path or "")
+        command = _probe_command(run)
         probe_id = _docker_create(run, probe_name, command, deadline)
         _docker_inspect(run, probe_id, "probe-created", command, min(5, deadline - monotonic()))
         observed = _docker(run, ("start", "--attach", probe_id), max(0, deadline - monotonic()))
         (run.directory / "probe.log").write_bytes(observed)
-        lines = observed.decode().splitlines()
-        if (len(lines) != 3 or lines[0] != f"KLayout {actual.klayout_version}"
-                or lines[1].split() != [run.gds.sha256, "/inputs/input.gds"]
-                or lines[2].split() != [actual.deck_sha256, "/inputs/deck.lydrc"]):
-            raise ValueError("container version or mounted input digest mismatch")
+        _check_probe(run, observed)
     _docker_remove(run, probe_name)
     _verify_files(run)
     if os.path.lexists(run.report):
@@ -551,6 +578,14 @@ def _launch_docker(
         return process, deadline, bound
 
 
+def _valid_exit(state: dict[str, object]) -> bool:
+    started = state.get("StartedAt")
+    return (state.get("Status") == "exited" and state.get("Running") is False
+            and state.get("Dead") is False and state.get("OOMKilled") is False
+            and state.get("Error") == "" and isinstance(started, str)
+            and bool(started) and not started.startswith("0001-"))
+
+
 def _finish_docker(run: DrcEvidence) -> DrcEvidence:
     assert run.container_id is not None
     metadata = _docker_inspect(run, run.container_id, "container-exited", run.command)
@@ -560,10 +595,7 @@ def _finish_docker(run: DrcEvidence) -> DrcEvidence:
     code = state["ExitCode"]
     (run.directory / "container.log").write_bytes(_docker(run, ("logs", run.container_id), 5))
     _docker_remove(run, run.container_id)
-    if (state.get("Status") != "exited" or state.get("Running") is not False
-            or state.get("Dead") is not False or state.get("OOMKilled") is not False
-            or state.get("Error") != "" or not isinstance(state.get("StartedAt"), str)
-            or not state["StartedAt"] or state["StartedAt"].startswith("0001-")):
+    if not _valid_exit(state):
         return replace(run, client_exit_code=run.exit_code, exit_code=None,
                        reason=run.reason or "container did not finish a valid run")
     return replace(run, client_exit_code=run.exit_code, exit_code=code,
@@ -667,17 +699,23 @@ def _execute(run: DrcEvidence, permit: Permit) -> DrcEvidence:
     return result
 
 
+def _batch_command(
+    folder: Path, report: Path, env: Preflight, docker: DockerConfig | None,
+) -> tuple[str, ...]:
+    tool_folder = Path("/inputs") if docker else folder
+    return (
+        env.actual.klayout_path or "", "-b", "-r", str(tool_folder / "deck.lydrc"),
+        "-rd", f"in_gds={tool_folder / 'input.gds'}", "-rd",
+        f"report_file={'/out/report.lyrdb' if docker else report}",
+    )
+
+
 def _binding(
     gds: BoundData, env: Preflight, out: Path, permit: Permit | None, docker: DockerConfig | None,
 ) -> DrcEvidence:
     folder = out / uuid4().hex
     report = (folder / "output" if docker else folder) / "report.lyrdb"
-    tool_folder = Path("/inputs") if docker else folder
-    command = (
-        env.actual.klayout_path or "", "-b", "-r", str(tool_folder / "deck.lydrc"),
-        "-rd", f"in_gds={tool_folder / 'input.gds'}", "-rd",
-        f"report_file={'/out/report.lyrdb' if docker else report}",
-    )
+    command = _batch_command(folder, report, env, docker)
     request = None if permit is None else permit.request
     return DrcEvidence(folder.name, gds, env, request, command, report, docker=docker)
 
@@ -715,3 +753,103 @@ def check(
     except (OSError, ValueError, RuntimeError, BudgetExhausted, subprocess.TimeoutExpired) as exc:
         result = replace(run, reason=_diagnostic(exc))
     return replace(result, elapsed_seconds=monotonic() - start)
+
+
+def _read_container_files(run: DrcEvidence) -> None:
+    """Check the archived probe and inspection records as at launch and exit."""
+    folder = run.directory
+    if (not run.container_id or type(run.client_exit_code) is not int
+            or run.client_exit_code != 0):
+        raise ValueError("missing successful container client")
+    if (folder / "image-id.txt").read_text().strip() != run.env.actual.image_digest:
+        raise ValueError("archived image mismatch")
+    _check_probe(run, (folder / "probe.log").read_bytes())
+    if (folder / "batch.log").read_bytes() != (folder / "container.log").read_bytes():
+        raise ValueError("container logs differ")
+    assert run.docker is not None and run.env.actual.image_digest is not None
+    executable = run.docker.executable
+    calls = iter((folder / "docker.jsonl").read_bytes().splitlines())
+
+    def read_call(*args: str, cleanup: bool = False) -> str:
+        for _ in range(2 if cleanup else 1):
+            call = json.loads(next(calls, b""))
+            if (not isinstance(call, dict) or call.get("command") != [executable, *args]
+                    or type(call.get("exit_code")) is not int
+                    or not isinstance(call.get("output"), str)):
+                raise ValueError("invalid archived Docker command")
+            output: str = call["output"]
+            if call["exit_code"] == 0 or (cleanup and "No such container" in output):
+                return output
+        raise ValueError("failed archived Docker command")
+
+    def match_file(filename: str, *args: str) -> bytes:
+        raw = (folder / filename).read_bytes()
+        if read_call(*args) != raw.decode(errors="replace"):
+            raise ValueError("archived output disagrees with Docker command log")
+        return raw
+
+    match_file("image-id.txt", "image", "inspect", "--format", "{{.Id}}",
+               run.env.actual.image_digest)
+    for stage in ("probe-created", "container-created", "container-exited"):
+        probe = stage == "probe-created"
+        name = f"m04-{'probe-' if probe else ''}{run.verification_id}"
+        command = _probe_command(run) if probe else run.command
+        container = run.container_id
+        if stage != "container-exited":
+            created = read_call(*_create_args(run, name, command)).strip()
+            if (not re.fullmatch("[0-9a-f]{64}", created)
+                    or (created == run.container_id) == probe):
+                raise ValueError("invalid archived container identity")
+            container = created
+        raw = match_file(f"{stage}.json", "inspect", container)
+        item = _validate_inspection(run, container, command, raw)
+        if item.get("Name") != "/" + name:
+            raise ValueError("wrong archived container")
+        state = item.get("State")
+        if not isinstance(state, dict):
+            raise ValueError("missing container state")
+        if stage == "container-exited":
+            if (not _valid_exit(state) or type(state.get("ExitCode")) is not int
+                    or state["ExitCode"] != run.exit_code):
+                raise ValueError("container exit mismatch")
+        elif state.get("Status") != "created":
+            raise ValueError("missing container creation")
+        if probe:
+            match_file("probe.log", "start", "--attach", container)
+            read_call("rm", "--force", name, cleanup=True)
+    match_file("container.log", "logs", run.container_id)
+    read_call("rm", "--force", run.container_id, cleanup=True)
+    if next(calls, None) is not None:
+        raise ValueError("unexpected extra Docker command")
+
+
+def reread_report(run: DrcEvidence) -> DrcEvidence:
+    """Read a finished M04 batch from disk without launching or charging a tool.
+
+    The caller supplies the trusted original binding and measured execution
+    facts. Cached categories and markers never establish the outcome.
+    """
+    source = replace(run, markers=None, categories=())
+    if source.reason or type(source.exit_code) is not int or source.exit_code != 0:
+        return replace(source, reason=source.reason or "missing successful batch exit")
+    try:
+        _validate_binding(source)
+        folder = source.directory
+        output = folder / "output" if source.docker else folder
+        if (folder.name != source.verification_id
+                or source.report != output / "report.lyrdb"
+                or source.report.is_symlink() or not source.report.is_file()
+                or source.report.stat().st_nlink != 1
+                or source.command != _batch_command(folder, source.report, source.env, source.docker)):
+            raise ValueError("archived batch binding mismatch")
+        if source.docker:
+            _read_container_files(source)
+        elif source.container_id is not None or source.client_exit_code is not None:
+            raise ValueError("unexpected container identity on local run")
+        _verify_files(source)
+        raw = source.report.read_bytes()
+        if sha256(raw).hexdigest() != source.report_sha256:
+            raise ValueError("archived report digest mismatch")
+        return _parse(raw, source)
+    except (OSError, ValueError, ET.ParseError, LookupError, RuntimeError, TypeError) as exc:
+        return replace(source, reason=_diagnostic(exc))
