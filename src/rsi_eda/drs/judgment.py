@@ -70,8 +70,11 @@ def _problem(plan: PairPlan, admission: PairAdmission, arm: Arm, start: Start, e
             or v.hard_status != ("REJECTED" if "REJECTED" in states else "PASSED")):
         return "hard_checks"
     targets = tuple(Location(m.rule, m.key) for m in initial.markers or ())
-    if judge(v, Policy("target_strict", targets)) != end.verdict:
+    if (end.verdict.decision in ("INVALID", "UNVERIFIED")
+            or judge(v, Policy("target_strict", targets)) != end.verdict):
         return "g2"
+    if arm.margin < d.delta and not final.markers:
+        return "inconsistent_enclosure"
     return ""
 
 

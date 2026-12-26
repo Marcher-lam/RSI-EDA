@@ -99,3 +99,29 @@ def test_foreign_via_is_not_a_counterexample(tmp_path: Path) -> None:
     proof = apply_pair(plan, opening, Intervention(tmp_path, foreign, POINTS), ledger)
     result = judge_pair(plan, opening, proof)
     assert result.status == "INCONCLUSIVE" and result.spent == 4
+
+
+def test_invalid_g2_is_invalid_execution(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from rsi_eda.drs.admission import Event
+    from rsi_eda.drs.judgment import judge_pair
+    from rsi_eda.physical.full_drc import Marker
+
+    def broken(e: Event) -> tuple[Marker, ...]:
+        return tuple(replace(m, multiplicity=0) for m in recorded(e))
+
+    plan, opening, ledger = ready(tmp_path)
+    proof = apply_pair(plan, opening, Intervention(tmp_path, broken, POINTS), ledger)
+    result = judge_pair(plan, opening, proof)
+    assert result.g2 == ("ADVANCE", "INVALID")
+    assert result.status == "INVALID" and "T:g2" in result.reasons and result.spent == 4
+
+
+def test_empty_recording_cannot_prove_lost_enclosure_safe(tmp_path: Path) -> None:
+    from rsi_eda.drs.judgment import judge_pair
+
+    plan, opening, ledger = ready(tmp_path)
+    proof = apply_pair(plan, opening, Intervention(tmp_path, lambda _: (), POINTS), ledger)
+    result = judge_pair(plan, opening, proof)
+    assert result.status == "INVALID" and "T:inconsistent_enclosure" in result.reasons
+    assert result.spent == 4
