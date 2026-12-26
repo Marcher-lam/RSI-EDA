@@ -1437,7 +1437,8 @@ def test_deepseek_rejects_budget_reduced_batch(tmp_path: Path, monkeypatch: pyte
     assert not wire.called and not actor.accounts.group.balance("api").charged
 
 
-@pytest.mark.parametrize("failure", ["connect", "http", "protocol", "archive", "parent"])
+@pytest.mark.parametrize("failure", ["connect", "http", "protocol", "archive", "parent",
+                                      "response-close", "connection-close"])
 @pytest.mark.parametrize("fast", [0, 1])
 def test_deepseek_failure_before_sibling_post(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, fast: int
@@ -1481,6 +1482,7 @@ def test_deepseek_failure_before_sibling_post(
         assert failed.wait(3)
 
     first.connect.side_effect = early
+
     def read(size: int) -> bytes:
         if failure == "protocol":
             return b"!"
@@ -1499,6 +1501,10 @@ def test_deepseek_failure_before_sibling_post(
     response = first.getresponse.return_value
     response.status = 500 if failure == "http" else 200
     response.read.side_effect = read
+    if failure == "response-close":
+        response.close.side_effect = OSError("response cleanup")
+    elif failure == "connection-close":
+        first.close.side_effect = OSError("connection cleanup")
     pending.connect.side_effect = late
 
     def connection(host: str, *, timeout: float) -> MagicMock:
@@ -1515,7 +1521,16 @@ def test_deepseek_failure_before_sibling_post(
         return
     rows = [json.loads(r.path.read_bytes()) for r in results]
     assert [row["task_id"] for row in rows] == [p.seed.task_id for p in plan.selected]
-    assert all(r.status == "UNVERIFIED" for r in results)
+    if failure in ("response-close", "connection-close"):
+        winner = rows[fast]
+        assert results[fast].status == "STOPPED" and winner["transport"]["cleanup_failed"]
+        assert winner["decision"]["state"] == "completed" and winner["transport"]["started"]
+        assert winner["decision"]["response"] == winner["provider_reply"] == '{"stop":"insufficient evidence"}'
+        assert winner["decision"]["usage"] == winner["provider_usage"] == {
+            "prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28,
+        }
+    else:
+        assert all(r.status == "UNVERIFIED" for r in results)
     assert sum(row["online_calls"] for row in rows) == int(failure != "connect")
     for row in rows:
         assert row["spent"]["api"] == 1 and not row["accepted"]
