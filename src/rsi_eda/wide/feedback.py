@@ -22,6 +22,7 @@ class Policy:
     min_families: int
     transfer_after: int
     prior: tuple[tuple[str, int], ...] = ()
+    prior_families: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -125,7 +126,26 @@ def route_feedback(report: CoverageReport, claims: tuple[Claim, ...], policy: Po
                 for claim in claims:
                     if (claim.cell, claim.action, claim.excluded_rule) == (task.cell, action.kind, added.rule):
                         disputes.append((claim.claim_id, task.task_id))
-    need = tuple(c.cell for c in report.cells if len(c.families) < policy.min_families)
+    historical = dict(report.plan.previous.independent)
+    known = dict(policy.prior_families)
+    if (len(known) != len(policy.prior_families) or any(
+            len(set(ids)) != len(ids) or not all(ids) or len(ids) != historical.get(cell, 0)
+            for cell, ids in known.items())):
+        raise ValueError("inconsistent family history")
+    needed = []
+    for cell in report.cells:
+        previous = historical.get(cell.cell, 0)
+        current = len(cell.families)
+        if cell.cell in known:
+            count = len(set(known[cell.cell]).union(cell.families))
+        elif max(previous, current) < policy.min_families <= previous + current:
+            # Counts alone cannot distinguish a repeated family from a new one.
+            raise ValueError("family identities required at coverage threshold")
+        else:
+            count = max(previous, current)
+        if count < policy.min_families:
+            needed.append(cell.cell)
+    need = tuple(needed)
     transfer = tuple(c.cell for c in report.cells if successes[c.cell] >= policy.transfer_after)
     return WorkQueues(tuple(t.archive.digest for t in report.tasks), policy, claims,
                       tuple(observations), tuple(dict.fromkeys(disputes)), tuple(sorted(totals.items())),

@@ -100,3 +100,44 @@ def test_one_addition_for_two_removed_targets(tmp_path: Path) -> None:
     q = route_feedback(summarize_batch(plan, (one, two)), (), Policy(1, 2))
     assert sum(n for _, n in q.totals) == 1
     assert {s.target.key for s in q.interactions} == {"left", "right"}
+
+
+def test_skipped_cell_keeps_independent_families(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from rsi_eda.wide.allocation import plan_batch
+    from rsi_eda.wide.explore import CellProposals
+
+    first, _, _ = cases(tmp_path)
+    a, b = (p.seed.task_id for p in first.selected)
+    rows = (archived(tmp_path / "one", first, 0, (stage(a, 0),)),
+            archived(tmp_path / "one", first, 1, (stage(b, 0, "REJECTED"),), status="NOT_ADMITTED"))
+    original = summarize_batch(first, rows)
+    covered, pending = (p.cell for p in first.selected)
+    counts = tuple((c.cell, len(c.families)) for c in original.cells)
+    assert route_feedback(original, (), Policy(1, 2)).need_families == (pending.cell_id,)
+    second = plan_batch(replace(first.previous, independent=counts),
+                        CellProposals((covered, pending), (), first.archive),
+                        replace(first.policy, batch_id="next"), first.remaining)
+    other, = second.selected
+    assert other.cell == pending
+    new = archived(tmp_path / "two", second, 0, (stage(other.seed.task_id, 0),), family="second")
+    report = summarize_batch(second, (new,))
+    assert not report.cells[0].families
+    assert route_feedback(report, (), Policy(1, 2)).need_families == ()
+
+
+def test_accumulated_families_use_union(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    first, _, _ = cases(tmp_path)
+    a, b = (p.cell.cell_id for p in first.selected)
+    plan = replace(first, previous=replace(first.previous, independent=((a, 1), (b, 1))))
+    rows = tuple(archived(tmp_path, plan, i, (stage(p.seed.task_id, 0),), family="same")
+                 for i, p in enumerate(plan.selected))
+    report = summarize_batch(plan, rows)
+    history = ((a, ("same",)), (b, ("diff",)))
+    assert route_feedback(report, (), Policy(2, 2, prior_families=history)).need_families == (a,)
+    with pytest.raises(ValueError, match="famil"):
+        route_feedback(report, (), Policy(2, 2))
+    with pytest.raises(ValueError, match="famil"):
+        route_feedback(report, (), Policy(2, 2, prior_families=((a, ("same", "same")),)))
