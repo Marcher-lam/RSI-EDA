@@ -156,3 +156,21 @@ def test_dac_replay_incomplete(tmp_path: Path) -> None:
     assert payload["status"] == "INCOMPLETE"
     assert payload["gaps"] == list(trace.gaps)
     assert trace.model_calls == 0
+
+    other_backend = FakeBackend()
+    wrong_assets = inventory(_bench(tmp_path / "bench-other"), "Block1")
+    mismatch = replay_b(
+        wrong_assets, (), _profile(other_backend), tmp_path / "replay-mismatch"
+    )
+    assert mismatch.status == "INVALID"
+    assert not mismatch.comparable
+    assert mismatch.gaps == ("assets",)
+    assert "assets" in mismatch.reason and "case" in mismatch.reason
+    assert other_backend.seen == []
+    assert mismatch.candidate_script_path is None
+    assert mismatch.candidate_gds_path is None
+    assert Path(mismatch.trace_path).is_file()
+    mismatch_payload = json.loads(Path(mismatch.trace_path).read_text())
+    assert mismatch_payload["status"] == "INVALID"
+    assert mismatch_payload["gaps"] == ["assets"]
+    assert mismatch.model_calls == 0

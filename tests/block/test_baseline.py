@@ -160,6 +160,30 @@ def test_dac_fallback_split() -> None:
     assert calls == []
     assert ledger.balance("drc").charged == 0
 
+    mismatched_ledger = Ledger("run-mismatch", {"drc": 1})
+    mismatched_calls: list[str] = []
+
+    def mismatched_check(digest: str) -> InitialEvidence:
+        mismatched_calls.append(digest)
+        return InitialEvidence("VERIFIED", "v-mismatch", "e" * 64, ())
+
+    mismatched = begin_block(
+        _calibration(),
+        _request(
+            "original_bytes",
+            pair=(
+                FallbackPolicy("script_reexport", pair_id="p3", arm="A"),
+                FallbackPolicy("script_reexport", pair_id="p3", arm="B"),
+            ),
+        ),
+        LaunchBudget(mismatched_ledger, _charge("e-mm", 1), mismatched_check),
+    )
+    assert mismatched.status == "CONFLICT"
+    assert "fallback_policy_conflict" in mismatched.reason
+    assert mismatched.verified_baseline is None and mismatched.initial is None
+    assert mismatched_calls == []
+    assert mismatched_ledger.balance("drc").charged == 0
+
     consistent_ledger = Ledger("run-ok", {"drc": 1})
     consistent = begin_block(
         _calibration(),

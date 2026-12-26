@@ -33,9 +33,11 @@ class FakeBackend:
         *,
         gap_h_legal: bool = False,
         shift_h_legal: bool = False,
+        gap_h_remote: bool = False,
     ) -> None:
         self.gap_h_legal = gap_h_legal
         self.shift_h_legal = shift_h_legal
+        self.gap_h_remote = gap_h_remote
         self.scores: dict[str, dict[str, object]] = {}
         self.rescore_calls: list[str] = []
         self.outs: list[tuple[str, str]] = []
@@ -65,6 +67,9 @@ class FakeBackend:
         self.outs.append((system, action))
         self.seen_actions[action] = actions
         if action in ("illegal", "remote_damage"):
+            missing_remote = (
+                self.gap_h_remote and system == "H" and action == "remote_damage"
+            )
             return ArmRecord(
                 positions=(("M1.S.1", "T", 1),),
                 counts={"M1.S.1": 1},
@@ -73,7 +78,8 @@ class FakeBackend:
                 verdict="REJECTED",
                 score={"valid_repair": False, "system": system},
                 duration_seconds=2.0,
-                evidence_sha256="e" * 64,
+                evidence_sha256=None if missing_remote else "e" * 64,
+                gaps=("check_missing",) if missing_remote else (),
             )
         positions: tuple[tuple[str, str, int], ...] = (
             (("M1.S.1", "T", 1),) if action == "no_change" else ()
@@ -221,3 +227,19 @@ def test_dac_e0_mismatch(tmp_path: Path) -> None:
     h_legal = next(a for a in shifted.arms if a.system == "H" and a.action == "legal")
     assert dict(b_legal.record.counts) == dict(h_legal.record.counts) == {"M1.S.1": 1}
     assert b_legal.record.positions != h_legal.record.positions
+
+    damaged = _report_with(tmp_path / "damaged", FakeBackend(gap_h_remote=True))
+
+    assert not damaged.qualified
+    assert damaged.first_difference is not None
+    assert damaged.first_difference.field == "evidence"
+    assert "evidence" in damaged.reason
+    damaged_durations = {
+        (a.system, a.action): a.record.duration_seconds for a in damaged.arms
+    }
+    damaged_scores = {
+        (a.system, a.action): a.record.score for a in damaged.arms
+    }
+    assert damaged_durations[("H", "remote_damage")] == 2.0
+    assert damaged_scores[("H", "remote_damage")]["valid_repair"] is False
+    assert len(damaged.preflight) == 4

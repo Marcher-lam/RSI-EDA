@@ -113,6 +113,15 @@ def test_dac_sanity_gap(tmp_path: Path) -> None:
     assert missing_json.status == "UNVERIFIED"
     assert "json" in missing_json.reason.lower()
 
+    def runner_binary(command: tuple[str, ...]) -> ProcessResult:
+        _json_out(command).write_bytes(b"\xff\xab\xba")
+        return ProcessResult(0, "log\n")
+
+    binary = run_sanity(assets, candidate, tmp_path / "binary", run=runner_binary)
+    assert binary.status == "UNVERIFIED"
+    assert "json" in binary.reason.lower()
+    assert binary.json_path is not None
+
     abnormal = run_with(
         '{"passed": true, "connectivity_preserved": true, "seeds_checked": 10}',
         2,

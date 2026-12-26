@@ -73,7 +73,7 @@ class _Facts:
     layers: tuple[tuple[int, int], ...]
     shapes: tuple[tuple[str, int, int, tuple[tuple[int, int], ...]], ...]
     labels: tuple[tuple[str, int, int, str, int, int], ...]
-    instances: tuple[tuple[str, str, int, int, int], ...]
+    instances: tuple[tuple[str, str, int, bool, int, int], ...]
 
 
 def _digest(path: Path) -> str | None:
@@ -110,7 +110,7 @@ def _facts(path: Path) -> _Facts:
     )
     shapes: list[tuple[str, int, int, tuple[tuple[int, int], ...]]] = []
     labels: list[tuple[str, int, int, str, int, int]] = []
-    instances: list[tuple[str, str, int, int, int]] = []
+    instances: list[tuple[str, str, int, bool, int, int]] = []
     for cell in layout.each_cell():
         for li in indexes:
             info = layout.get_info(li)
@@ -134,6 +134,14 @@ def _facts(path: Path) -> _Facts:
                     shapes.append(
                         (cell.name, info.layer, info.datatype, _canonical(vertices))
                     )
+                elif shape.is_path():
+                    vertices = tuple(
+                        (point.x, point.y)
+                        for point in shape.path.polygon().each_point_hull()
+                    )
+                    shapes.append(
+                        (cell.name, info.layer, info.datatype, _canonical(vertices))
+                    )
                 elif shape.is_text():
                     trans = shape.text.trans
                     labels.append(
@@ -153,6 +161,7 @@ def _facts(path: Path) -> _Facts:
                     cell.name,
                     layout.cell(inst.cell_index).name,
                     int(trans.rot),
+                    bool(trans.is_mirror()),
                     trans.disp.x,
                     trans.disp.y,
                 )

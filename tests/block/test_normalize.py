@@ -240,6 +240,19 @@ class FailingKeyParser(ControlledParser):
         raise ValueError("bad violation")
 
 
+class DroppingParser(ControlledParser):
+    """Drops a rule's positions after dedupe while keeping declared counts."""
+
+    def dedupe_violations(self, data: dict[str, object]) -> int:
+        removed = super().dedupe_violations(data)
+        rules = data["rules"]
+        assert isinstance(rules, dict)
+        info = rules["M1.S.1"]
+        assert isinstance(info, dict)
+        info["violations"] = []
+        return removed
+
+
 def test_dac_parser_warning(tmp_path: Path) -> None:
     script = tmp_path / "Block2.py"
     script.write_text(SCRIPT)
@@ -279,3 +292,6 @@ def test_dac_parser_warning(tmp_path: Path) -> None:
 
     report = run("bad_key", RAW, FailingKeyParser())
     assert "position key" in report.reason
+
+    dropped = run("dropped", RAW, DroppingParser())
+    assert "count" in dropped.reason.lower() or "position" in dropped.reason.lower()

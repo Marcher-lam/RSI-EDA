@@ -44,6 +44,26 @@ def _layout(source: str) -> RouteLayout:
     return route_layout(index)
 
 
+# A concave metal whose bounding box contains a void; the via starts inside the
+# void (bounding boxes already overlap) and moves onto the real metal edge.
+CONCAVE_REFERENCE = """import pya
+layout = pya.Layout()
+layout.dbu = 0.00025
+cell_Block2 = layout.create_cell("Block2")
+cell_Block2.name = "Block2"
+p0 = pya.Polygon([pya.Point(0, 0), pya.Point(100, 0), pya.Point(100, 50), pya.Point(50, 50), pya.Point(50, 100), pya.Point(0, 100)])
+cell_Block2.shapes(layout.layer(pya.LayerInfo(19, 0))).insert(p0)
+p1 = pya.Polygon([pya.Point(60, 60), pya.Point(70, 60), pya.Point(70, 70), pya.Point(60, 70)])
+cell_Block2.shapes(layout.layer(pya.LayerInfo(21, 0))).insert(p1)
+layout.write("../gds/Block2.gds")
+"""
+
+CONCAVE_CANDIDATE = CONCAVE_REFERENCE.replace(
+    "p1 = pya.Polygon([pya.Point(60, 60), pya.Point(70, 60), pya.Point(70, 70), pya.Point(60, 70)])",
+    "p1 = pya.Polygon([pya.Point(45, 60), pya.Point(55, 60), pya.Point(55, 70), pya.Point(45, 70)])",
+)
+
+
 def test_dac_remote_short() -> None:
     reference = _layout(REFERENCE)
     candidate = _layout(CANDIDATE)
@@ -59,6 +79,15 @@ def test_dac_remote_short() -> None:
     assert "i0002" in short.instances
     assert len(short.components) == 2
     assert set(result.scope) >= {19, 20, 21}
+
+    concave = compare_routes(
+        _layout(CONCAVE_REFERENCE), _layout(CONCAVE_CANDIDATE), extraction
+    )
+    assert concave.status == "REJECTED"
+    assert not concave.commit_allowed
+    assert len(concave.shorts) == 1
+    assert concave.shorts[0].components
+
 
 
 def test_dac_endpoint_missing() -> None:

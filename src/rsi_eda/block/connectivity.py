@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Literal
 
+import klayout.db as db
+
 from rsi_eda.block.placement import project_shapes
 from rsi_eda.block.script import ScriptIndex
 
@@ -97,16 +99,8 @@ def route_layout(index: ScriptIndex) -> RouteLayout:
     return RouteLayout(tuple(shapes))
 
 
-def _bbox(points: tuple[tuple[int, int], ...]) -> tuple[int, int, int, int]:
-    xs = [p[0] for p in points]
-    ys = [p[1] for p in points]
-    return min(xs), min(ys), max(xs), max(ys)
-
-
-def _touch(
-    a: tuple[int, int, int, int], b: tuple[int, int, int, int]
-) -> bool:
-    return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
+def _region(points: tuple[tuple[int, int], ...]) -> db.Region:
+    return db.Region(db.Polygon([db.Point(x, y) for x, y in points]))
 
 
 def _components(
@@ -124,7 +118,7 @@ def _components(
         for shape in layout.shapes
         if shape.datatype == 0 and shape.layer in (metals | vias)
     ]
-    boxes = [_bbox(shape.points) for shape in active]
+    regions = [_region(shape.points) for shape in active]
     parent = list(range(len(active)))
 
     def find(i: int) -> int:
@@ -140,15 +134,16 @@ def _components(
 
     for i in range(len(active)):
         for j in range(i + 1, len(active)):
-            if not _touch(boxes[i], boxes[j]):
-                continue
             left, right = active[i], active[j]
-            if left.layer == right.layer and left.layer in metals:
-                union(i, j)
-            elif left.layer in links and right.layer in links[left.layer]:
-                union(i, j)
-            elif right.layer in links and left.layer in links[right.layer]:
-                union(i, j)
+            if not (
+                (left.layer == right.layer and left.layer in metals)
+                or (left.layer in links and right.layer in links[left.layer])
+                or (right.layer in links and left.layer in links[right.layer])
+            ):
+                continue
+            if regions[i].interacting(regions[j]).count() == 0:
+                continue
+            union(i, j)
     groups: dict[int, set[Source]] = {}
     for i, shape in enumerate(active):
         groups.setdefault(find(i), set()).add(shape.source)

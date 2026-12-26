@@ -190,3 +190,34 @@ def test_dac_damaged_accepted(tmp_path: Path) -> None:
     assert not (files.case_dir / "final.gds").exists()
     assert not (files.root / "final.drc.json").exists()
     assert not (files.case_dir / "handoff.json").exists()
+
+
+def test_dac_bundle_identity_mismatch(tmp_path: Path) -> None:
+    files = _files(tmp_path)
+    other = _bundle(
+        tmp_path,
+        "v2",
+        verification_id="v2",
+        gds=b"other-gds",
+        report=b'{"rules": {}}',
+    )
+    state = _state(
+        files.case_dir / "layout-state.json",
+        {
+            "events": [
+                {"event_id": "e1", "decision": "ACCEPTED", "verification_id": "v1"}
+            ],
+            "baseline": None,
+        },
+    )
+
+    sealed = seal_handoff(files, state, {"v1": other})
+
+    assert sealed.status == "INVALID"
+    assert "binding" in sealed.reason and "identity" in sealed.reason
+    assert sealed.verification_id == "v1"
+    assert sealed.accepted_event_id == "e1"
+    assert sealed.final_gds_path is None
+    assert not (files.case_dir / "final.gds").exists()
+    assert not (files.root / "final.drc.json").exists()
+    assert not (files.case_dir / "handoff.json").exists()

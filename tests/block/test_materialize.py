@@ -195,3 +195,31 @@ def test_dac_readback_drift(tmp_path: Path) -> None:
     assert any("drift" in item for item in candidate.differences)
     assert candidate.readback is not None
     assert len(candidate.differences) >= 3
+
+    # Path shapes in the rendered GDS are geometry too and must not be ignored.
+    sealed = materialize_block(assets, index, (), draft, tmp_path / "sealed")
+    assert sealed.status == "LOCKED"
+    sealed_gds = sealed.gds_path
+    assert sealed_gds is not None
+
+    def extra_path(script: Path, gds: Path) -> RenderOutcome:
+        layout = db.Layout()
+        layout.read(sealed_gds)
+        top = layout.top_cell()
+        layer = layout.layer(20, 0)
+        top.shapes(layer).insert(
+            db.Path([db.Point(200, 80), db.Point(240, 190)], 4)
+        )
+        layout.write(str(gds))
+        return RenderOutcome(0)
+
+    path_candidate = materialize_block(
+        assets, index, (), draft, tmp_path / "extra", render=extra_path
+    )
+    assert path_candidate.status == "INVALID"
+    assert path_candidate.reason == "readback drift"
+    assert path_candidate.gds_sha256 is None
+    assert path_candidate.readback is not None
+    assert any(
+        "unexpected_shape" in item for item in path_candidate.differences
+    )

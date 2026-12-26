@@ -343,6 +343,18 @@ def run_e0(
                         f"{action_name}: not intercepted for {system}",
                     )
                 )
+            elif (
+                intercept_arm.record.gaps
+                or intercept_arm.record.evidence_sha256 is None
+            ):
+                differences.append(
+                    Difference(
+                        "evidence",
+                        list(intercept_arm.record.gaps),
+                        None,
+                        f"{action_name}: missing evidence for {system}",
+                    )
+                )
     qualified = not differences
     first_diff: Difference | None = differences[0] if differences else None
     reason = (

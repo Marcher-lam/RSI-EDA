@@ -1,5 +1,6 @@
 """D10: bind one Block candidate's formal evidence for the shared G2 gate."""
 
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
@@ -183,8 +184,10 @@ def _context(
 def test_dac_verified_binding(tmp_path: Path) -> None:
     context, script, gds, raw, candidate = _context(tmp_path, ())
     parent_bytes = b"parent-gds"
+    parent_path = tmp_path / "parent.lyrpt"
+    parent_path.write_bytes(b"parent-raw")
     parent_report = _report(
-        (("M1.S.1", "T", 1),), tmp_path / "parent.lyrpt", b"parent-raw"
+        (("M1.S.1", "T", 1),), parent_path, b"parent-raw"
     )
     parent = BlockParent(
         sha256(parent_bytes).hexdigest(),
@@ -250,7 +253,24 @@ def test_dac_verified_binding(tmp_path: Path) -> None:
     assert costs["drc"].charged == 1 and costs["drc"].completed == 1
     assert costs["sanity"].charged == 1 and costs["sanity"].completed == 1
 
+    # The parent report bytes and status must still be trustworthy.
+    parent_path.write_bytes(b"changed-parent")
+    parent_changed = verify_block(parent, candidate, context)
+    assert parent_changed.status == "INVALID"
+    assert "parent report changed" in parent_changed.reason
+    assert parent_changed.verdict.decision == "INVALID"
+
+    broken_parent = replace(
+        parent,
+        report=replace(parent_report, status="INVALID", reason="invalid input"),
+    )
+    parent_unverified = verify_block(broken_parent, candidate, context)
+    assert parent_unverified.status == "UNVERIFIED"
+    assert "parent report" in parent_unverified.reason
+    assert parent_unverified.verdict.decision == "UNVERIFIED"
+
     # Inputs must still match after the check; tampering invalidates the binding.
+    parent_path.write_bytes(b"parent-raw")
     gds.write_bytes(b"changed-after-check")
     tampered = verify_block(parent, candidate, context)
     assert tampered.status == "INVALID"
@@ -259,13 +279,12 @@ def test_dac_verified_binding(tmp_path: Path) -> None:
 
 
 def test_dac_remote_addition(tmp_path: Path) -> None:
-    from dataclasses import replace
-
     context, script, gds, raw, candidate = _context(
         tmp_path,
         (("M1.S.1", "D", 1), ("M1.S.1", "R", 1)),
     )
     parent_raw_path = tmp_path / "parent.lyrpt"
+    parent_raw_path.write_bytes(b"parent-raw")
     parent_report = _report(
         (
             ("M1.S.1", "T", 1),

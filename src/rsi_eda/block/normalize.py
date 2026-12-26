@@ -198,6 +198,14 @@ def normalize_block(
             )
     total = sum(official_counts.values())
     raw_total = sum(raw_counts.values())
+    position_counts: dict[str, int] = {}
+    for rule, _, multiplicity in positions:
+        position_counts[rule] = position_counts.get(rule, 0) + multiplicity
+    if any(
+        position_counts.get(rule, 0) != count
+        for rule, count in official_counts.items()
+    ):
+        return _failed(case, raw_path, raw_sha, "position count mismatch")
     declared = official.get("total_violations")
     if declared is not None and int(declared) != total:
         return _failed(case, raw_path, raw_sha, "inconsistent official counts")

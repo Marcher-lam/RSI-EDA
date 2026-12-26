@@ -216,6 +216,12 @@ def score_handoff(
 
     if not assets.runnable:
         return invalid("missing assets: " + ", ".join(assets.missing), ("assets",))
+    for name in ("drc_report", "score_repair"):
+        entry = assets.entries.get(name)
+        if entry is None or entry.sha256 is None or _digest(entry.path) != entry.sha256:
+            return invalid(
+                f"official {name} changed", (name,), stage="verify_assets"
+            )
     meta_path = Path(references["agent_meta"]["path"])
     new_drc = Path(references["final_drc"]["path"])
     official_original = assets.entries["drc_report"].path

@@ -220,6 +220,14 @@ def seal_handoff(
                 event_id=event_id,
                 parent_digest=parent_digest,
             )
+        if binding.verification_id != verification_id:
+            return _failed(
+                "INVALID",
+                f"binding identity mismatch: {binding.verification_id} != {verification_id}",
+                verification_id=verification_id,
+                event_id=event_id,
+                parent_digest=parent_digest,
+            )
         candidate_value = chosen.get("candidate_digest")
         if isinstance(candidate_value, str) and candidate_value != binding.gds_sha256:
             return _failed(

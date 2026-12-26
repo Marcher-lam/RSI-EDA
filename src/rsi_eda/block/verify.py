@@ -192,6 +192,15 @@ def verify_block(
         return finish("INVALID", "missing verification id")
     if vid == parent.verification_id:
         return finish("INVALID", "verification id reused across reports")
+    if parent.report.status != "OK":
+        return finish(
+            "UNVERIFIED",
+            f"parent report unverified: {parent.report.reason or parent.report.status}",
+        )
+    if _digest(parent.report.raw_path) != parent.report.raw_sha256:
+        return finish("INVALID", "parent report changed")
+    if parent.report.case != assets.case:
+        return finish("INVALID", "parent report case mismatch")
     if _digest(candidate.gds_path) != candidate.gds_sha256:
         return finish("INVALID", "candidate GDS changed")
     if _digest(candidate.script_path) != candidate.script_sha256:
