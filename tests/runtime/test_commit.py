@@ -17,6 +17,9 @@ from rsi_eda.runtime.binding import MarkerFact, Verification
 from rsi_eda.runtime.commit import (
     LayoutState,
     Original,
+    RepairStep,
+    evaluate_submit,
+    request_digest,
     SubmitRequest,
     case_from_json,
     edit_operation_from_json,
@@ -28,7 +31,9 @@ from rsi_eda.runtime.commit import (
     verification_from_json,
 )
 from rsi_eda.runtime.draft import Move
-from rsi_eda.runtime.history import DraftState, EditOperation, revise as revise_state, start
+from rsi_eda.runtime.history import (
+    DraftState, EditOperation, EditRejected, revise as revise_state, start,
+)
 from rsi_eda.synthetic.pair import (
     Budget,
     Grant,
@@ -342,3 +347,177 @@ def test_stale_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     resumed = submit(rollback_state, _request("ev-rollback", rollback_verification))
     assert resumed.status == "ACCEPTED"
     assert rollback_state.parent_digest == resumed.parent_digest
+
+
+@pytest.mark.parametrize("mode", ["repair", "exploration"])
+def test_only_submit_can_advance_the_accepted_parent(
+    tmp_path: Path, mode: Literal["repair", "exploration"]
+) -> None:
+    state, verification, draft, root = _state(tmp_path, mode=mode)
+    operation = EditOperation(kind="reparent", geometry=draft.geometry)
+    with pytest.raises(EditRejected, match="submit"):
+        state.revise(operation, event_id="external")
+    assert state.parent_digest == draft.accepted_digest and state.draft == draft
+    assert not state.accepted and not state.receipts
+    recorded = json.loads((root / "events/0001.json").read_text())
+    assert recorded["recorded"]["accepted"] is False
+    assert recorded["data"]["before_revision"] == draft.revision
+    receipt = submit(state, _request("actual", verification))
+    assert receipt.committed == (mode == "repair")
+    assert receipt.status == ("ACCEPTED" if mode == "repair" else "SIMULATED")
+
+
+@pytest.mark.parametrize("kind", ["draft", "submit", "attempt"])
+def test_orchestrator_cannot_inject_runtime_events(tmp_path: Path, kind: str) -> None:
+    state, _, draft, root = _state(tmp_path)
+    with pytest.raises(ValueError, match="event kind"):
+        state.record_event(kind, "injected", {}, {"accepted": True})
+    assert not list((root / "events").iterdir())
+    assert state.draft == draft and not state.accepted and not state.receipts
+
+
+def test_failed_edit_cannot_publish_an_unwritten_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, _, draft, root = _state(tmp_path)
+    before = (root / "state.json").read_bytes()
+
+    def fail_write(src: object, dst: object) -> None:
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(os, "replace", fail_write)
+    with pytest.raises(OSError, match="disk unavailable"):
+        state.revise(EditOperation(kind="apply", move=Move(role="left_route", dx=1)),
+                     event_id="denied")
+    assert state.draft == draft and not state.failures
+    assert not list((root / "events").iterdir())
+    assert (root / "state.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", ["original", "reported", "bytes", "parent_id"])
+def test_parent_evidence_must_still_match_the_accepted_version(tmp_path: Path, fault: str) -> None:
+    state, verification, draft, _ = _state(tmp_path)
+    original = state.original
+    proof = replace(verification, parent_gds_sha256=original.gds_sha256,
+                    parent_report_sha256=original.report_sha256)
+    if fault == "original":
+        proof = replace(proof, parent_gds_sha256="b" * 64)
+    elif fault == "reported":
+        proof = replace(proof, parent_report_sha256="b" * 64)
+    elif fault == "bytes":
+        Path(original.gds_path).write_bytes(b"other parent")
+    else:
+        proof = replace(proof, parent_verification_id=proof.verification_id)
+    refused = submit(state, _request("wrong-parent", proof))
+    assert refused.status == "INVALID" and "parent" in refused.reason
+    assert not state.accepted and state.draft == draft
+
+
+def _plan(first: PairCase) -> tuple[RepairStep, RepairStep]:
+    second = replace(first, target=replace(first.target, target_id="other"))
+    return (
+        RepairStep(first, LOC, ("left_a", "right_a")),
+        RepairStep(second, Location(LOC.rule, "k2"), ("left_b", "right_b")),
+    )
+
+
+def test_partial_acceptance_selects_the_other_registered_target(tmp_path: Path) -> None:
+    state, proof, draft, _ = _state(tmp_path)
+    steps = _plan(draft.origin)
+    remaining = steps[1].location
+    policy = Policy("target_strict", targets=(LOC, remaining), assigned=(LOC,))
+    old = MarkerFact(remaining.rule, remaining.key, 1)
+    verified = replace(proof, parent_facts=(MarkerFact(LOC.rule, LOC.key, 1), old),
+                       candidate_facts=(old,), parent_gds_sha256=state.original.gds_sha256,
+                       parent_report_sha256=state.original.report_sha256)
+    request = _request("first", verified)
+    result = evaluate_submit(draft, policy, "repair", request, request_digest(request), None,
+                             accepted_parent=state.original, steps=steps,
+                             binding_digest=verified.lock_digest)
+    assert result.accepted is not None and not result.accepted.task_complete
+    following = result.new_draft
+    assert following is not None and following.origin == steps[1].case
+    assert following.history == () and following.geometry == steps[1].case.initial
+    assert following.accepted_digest == result.accepted.parent_after
+    assert following.revision == result.accepted.revision_after != draft.revision
+    assert result.next_policy == replace(policy, assigned=(remaining,))
+    assert not following.permits(verified)
+
+
+def test_freeze_distinct_assignments_before_repair(tmp_path: Path) -> None:
+    state, _, draft, _ = _state(tmp_path)
+    first, second = _plan(draft.origin)
+    policy = Policy("target_strict", targets=(first.location, second.location), assigned=(LOC,))
+    original = state.original
+    plan = (first, second)
+    for index, bad in enumerate((
+        (first,), (first, first), (second, first),
+        (first, replace(second, roles=first.roles)),
+        (first, replace(second, location=LOC)),
+        (first, replace(second, case=replace(second.case, task=replace(second.case.task, revision=2)))),
+    )):
+        root = tmp_path / str(index)
+        with pytest.raises(ValueError, match="plan"):
+            LayoutState(root, mode="repair", policy=policy, draft=draft, original=original, steps=bad)
+        assert not (root / "manifest.json").exists()
+    registered = LayoutState(tmp_path / "registered", mode="repair", policy=policy,
+                             draft=draft, original=original, steps=plan)
+    manifest = json.loads((registered.root / "manifest.json").read_text())
+    assert manifest["steps"][1]["roles"] == ["left_b", "right_b"]
+    assert case_from_json(manifest["steps"][1]["case"]) == second.case
+    assert manifest["steps"][1]["location"] == [LOC.rule, "k2"]
+
+
+def test_a_planned_repair_needs_runtime_bound_evidence(tmp_path: Path) -> None:
+    old_state, proof, draft, _ = _state(tmp_path)
+    steps = _plan(draft.origin)
+    remaining = steps[1].location
+    policy = Policy("target_strict", targets=(LOC, remaining), assigned=(LOC,))
+    state = LayoutState(tmp_path / "plan", mode="repair", policy=policy,
+                        draft=draft, original=old_state.original, steps=steps)
+    other = MarkerFact(remaining.rule, remaining.key, 1)
+    unbound = replace(proof, parent_facts=(MarkerFact(LOC.rule, LOC.key, 1), other),
+                      candidate_facts=(other,), parent_gds_sha256=state.original.gds_sha256,
+                      parent_report_sha256=state.original.report_sha256)
+    refused = submit(state, _request("unbound", unbound))
+    assert refused.status == "UNVERIFIED" and "binding" in refused.reason
+    assert state.draft == draft and state.policy == policy and not state.accepted
+    assert submit(state, _request("unbound", unbound)) == refused
+
+
+def test_exploration_checks_the_same_parent_before_simulating_advance(tmp_path: Path) -> None:
+    state, verification, draft, _ = _state(tmp_path, mode="exploration")
+    Path(state.original.gds_path).write_bytes(b"changed parent")
+    receipt = submit(state, _request("simulate", verification))
+    assert receipt.status == "SIMULATED" and not receipt.committed
+    assert "INVALID" in receipt.reason and "parent" in receipt.reason
+    assert state.draft == draft and not state.accepted
+
+
+def test_exploration_cannot_simulate_advance_without_a_planned_binding(tmp_path: Path) -> None:
+    old, proof, draft, _ = _state(tmp_path)
+    steps = _plan(draft.origin)
+    other = steps[1].location
+    policy = Policy("target_strict", targets=(LOC, other), assigned=(LOC,))
+    state = LayoutState(tmp_path / "plan", mode="exploration", policy=policy,
+                        draft=draft, original=old.original, steps=steps)
+    second = MarkerFact(other.rule, other.key, 1)
+    unbound = replace(proof, parent_facts=(MarkerFact(LOC.rule, LOC.key, 1), second),
+                      candidate_facts=(second,))
+    receipt = submit(state, _request("simulate", unbound))
+    assert receipt.status == "SIMULATED" and "missing runtime binding" in receipt.reason
+    assert not receipt.committed and state.draft == draft and not state.accepted
+
+
+def test_an_event_id_cannot_change_operation_kind(tmp_path: Path) -> None:
+    state, proof, draft, _ = _state(tmp_path)
+    state.record_event("budget", "already-used", {}, {})
+    denied = submit(state, _request("already-used", proof))
+    assert denied.status == "REJECTED" and "event id" in denied.reason
+    assert not state.accepted and state.draft == draft
+    ok = submit(state, _request("fresh", proof))
+    assert ok.committed
+    with pytest.raises(ValueError, match="event id"):
+        state.record_event("admission", "fresh", {}, {})
+    with pytest.raises(ValueError, match="event id"):
+        state.revise(EditOperation(kind="reset"), event_id="fresh")
