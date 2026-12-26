@@ -1465,3 +1465,209 @@ def test_wide_grammar_rejects_derived_secrets(secret: str, monkeypatch: pytest.M
     with pytest.raises(ValueError, match="sensitive Wide request"):
         local.start(prepared, 1)
     assert not local.started and local.receipt is None
+
+
+@pytest.fixture
+def flash_stub(chat_stub: MagicMock, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    import http.client
+
+    https = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPSConnection", https)
+    https.return_value.getresponse.return_value.status = 200
+    return https
+
+
+def test_deepseek_recorded_decision(flash_stub: MagicMock, chat_stub: MagicMock) -> None:
+    from rsi_eda.actor.model_service import DeepSeekApproval, DeepSeekRoute, DeepSeekService
+
+    shown, raw = _wide_example()
+    route = DeepSeekRoute(max_tokens=384)
+    request = route.request(shown)
+    proof = DeepSeekApproval("c"*64, "c"*64, "c"*64, request.digest)
+    secret = "synthetic-header-only"
+    service = DeepSeekService(route, proof, secret=secret)
+    session = service.session("run-1", "task-1")
+    usage = dict(prompt_tokens=80, completion_tokens=70, total_tokens=150,
+                 prompt_cache_hit_tokens=48, prompt_cache_miss_tokens=32)
+    flash_stub.return_value.getresponse.return_value.read.return_value = json.dumps({
+        "model": "deepseek-flash", "usage": usage,
+        "choices": [{"message": {"role": "assistant", "content": raw}, "finish_reason": "stop"}],
+    }).encode()
+    book = Ledger("task", {"api": 1}, seconds=10, api_timeout=3)
+    result = ask(session, shown, ApiBudget(book, _budget("flash")[0].charge))
+    assert result.decision and result.decision.kind == "edit" and result.response == raw
+    assert result.request == request and result.usage == usage
+    frozen = session.frozen
+    assert frozen.digest == request.frozen and request.grammar is None
+    assert frozen.parameters["endpoint"] == "https://api.deepseek.com/chat/completions"
+    assert frozen.parameters["retention"] == "external-provider"
+    assert "JSON" in frozen.prompt and "recheck" in frozen.prompt
+    assert replace(route, max_tokens=385).request(shown).digest != request.digest
+    assert flash_stub.call_args.args == ("api.deepseek.com",)
+    assert 0 < flash_stub.call_args.kwargs["timeout"] <= 3
+    call = flash_stub.return_value.request.call_args
+    assert call.args[:2] == ("POST", "/chat/completions")
+    assert call.kwargs["headers"]["Authorization"] == "Bearer " + secret
+    assert json.loads(call.args[2]) == {
+        "model": "deepseek-flash", "stream": False, "max_tokens": 384,
+        "thinking": {"type": "disabled"}, "response_format": {"type": "json_object"},
+        "messages": [{"role": "system", "content": frozen.prompt}, {"role": "user", "content": shown}],
+    }
+    assert secret not in str((call.args, frozen.sealed(), result.sealed(), book.events, session.recording))
+    replay = Session(Replay(session.recording), frozen.route, frozen.prompt, parameters=frozen.parameters)
+    again = ask(replay, shown, _budget("flash-replay")[0])
+    assert again.decision == result.decision and again.usage == result.usage
+    assert flash_stub.call_count == flash_stub.return_value.request.call_count == 1
+    assert not chat_stub.called
+
+
+def test_deepseek_disclosure_boundary(flash_stub: MagicMock, chat_stub: MagicMock) -> None:
+    from rsi_eda.actor.model_service import (
+        Approval, DeepSeekApproval, DeepSeekRoute, DeepSeekService, LocalRoute, LocalService,
+    )
+
+    secret = "synthetic-header-only"
+    shown = r'{"mode":"wide","task_id":"task-1","extra":"\u0073ynthetic-header-only"}'
+    route = DeepSeekRoute(512)
+    request = route.request(shown)
+    proof = DeepSeekApproval("d"*64, "d"*64, "d"*64, request.digest)
+    local = LocalRoute("fixture", "a"*64, "b"*64, 18082, 512, 19)
+    old = Approval(proof.manifest, proof.user, proof.s0, request.digest)
+    with pytest.raises(ValueError):
+        DeepSeekService(route, cast(DeepSeekApproval, old), secret=secret)
+    with pytest.raises(ValueError):
+        LocalService(cast(LocalRoute, route), old, secret=secret)
+    with pytest.raises(ValueError):
+        LocalService(local, proof, secret=secret)
+    for limit in (0, True, 4097):
+        with pytest.raises(ValueError):
+            DeepSeekRoute(limit)
+    for invalid in ("", " ", "fake\nheader"):
+        with pytest.raises(ValueError):
+            DeepSeekService(route, proof, secret=invalid)
+    service = DeepSeekService(route, proof, secret=secret)
+    session = service.session("run-1", "task-1")
+    budget, ledger = _budget("escaped")
+    with pytest.raises(ValueError, match="sensitive Wide request"):
+        ask(session, shown, budget)
+    with pytest.raises(ValueError, match="sensitive Wide request"):
+        service.start(request, 2)
+    assert not ledger.events and not session.recording
+    safe, _ = _wide_example()
+    good = replace(proof, request_digest=route.request(safe).digest)
+    for bad in (replace(good, user=""), replace(good, s0="e"*64),
+                replace(good, request_digest=local.request(safe).digest)):
+        denied = DeepSeekService(route, bad, secret=secret)
+        denied.session("run-1", "task-1")
+        with pytest.raises(ValueError):
+            denied.start(route.request(safe), 2)
+    assert not flash_stub.called and not chat_stub.called
+
+
+@pytest.mark.parametrize("case", [
+    "connect", "send", "timeout", "redirect", "throttle", "empty", "truncated", "conflict",
+    "duplicate", "echo", "broken-echo", "wrong-model", "cache", "missing", "wrong-role", "tool",
+])
+def test_deepseek_no_retry(flash_stub: MagicMock, chat_stub: MagicMock, case: str) -> None:
+    from rsi_eda.actor.model_service import DeepSeekApproval, DeepSeekRoute, DeepSeekService
+
+    secret = "synthetic-header-only"
+    shown, _ = _wide_example()
+    route = DeepSeekRoute(512)
+    request = route.request(shown)
+    proof = DeepSeekApproval("a"*64, "a"*64, "a"*64, request.digest)
+    service = DeepSeekService(route, proof, secret=secret)
+    session = service.session("run-1", "task-1")
+    conn = flash_stub.return_value
+    response = conn.getresponse.return_value
+    response.status = {"redirect": 307, "throttle": 429}.get(case, 200)
+    content = {
+        "empty": " ", "duplicate": '{"stop":"a","stop":"b"}',
+        "echo": r'{"stop":"\u0073ynthetic-header-only"}',
+        "broken-echo": r'{"stop":"\u0073ynthetic-header-only"',
+    }.get(case, '{"stop":"missing placement evidence"}')
+    usage = dict(prompt_tokens=7, completion_tokens=2, total_tokens=9)
+    message: dict[str, object] = {"role": "system" if case == "wrong-role" else "assistant", "content": content}
+    if case == "tool":
+        message["tool_calls"] = [{"id": "x"}]
+    response.read.return_value = json.dumps({
+        "model": "other" if case == "wrong-model" else route.model,
+        "error": {"message": secret} if case == "conflict" else None,
+        "choices": [{"message": message, "finish_reason": "length" if case == "truncated" else "stop"}],
+        "usage": None if case == "missing" else
+        dict(usage, prompt_cache_hit_tokens=True, prompt_cache_miss_tokens=6) if case == "cache" else usage,
+    }).encode()
+    if case == "connect":
+        conn.connect.side_effect = TimeoutError(secret)
+    if case == "send":
+        conn.request.side_effect = OSError(secret)
+    if case == "timeout":
+        conn.getresponse.side_effect = TimeoutError(secret)
+    book = Ledger("task", {"api": 1}, seconds=10, api_timeout=2)
+    result = ask(session, shown, ApiBudget(book, _budget("flash-failure")[0].charge))
+    assert not result.decision and not session.recording
+    assert result.state == ("not_started" if case == "connect" else "failed")
+    assert service.receipt and service.receipt.timed_out == (case in {"timeout", "connect"})
+    assert result.usage == ({} if case in {"connect", "send", "timeout", "redirect", "throttle", "missing"} else usage)
+    assert book.balance("api").charged == 1 and service.started == (case != "connect")
+    assert secret not in str((service.received, result.sealed(), service.receipt, book.events))
+    if case in ("echo", "broken-echo"):
+        assert "ynthetic-header-only" not in str(service.received)
+    with pytest.raises(ValueError, match="consumed"):
+        service.start(request, 2)
+    assert flash_stub.call_count == 1 and conn.request.call_count == int(service.started)
+    assert not chat_stub.called
+
+
+@pytest.mark.parametrize("tail", [', "extra":"clean"}', ''])
+def test_deepseek_ambiguous_input_never_enters_receipt(tail: str, flash_stub: MagicMock) -> None:
+    from rsi_eda.actor.model_service import DeepSeekApproval, DeepSeekRoute, DeepSeekService
+
+    shown = r'{"mode":"wide","task_id":"task-1","extra":"\u0073ynthetic-header-only"' + tail
+    route = DeepSeekRoute(512)
+    request = route.request(shown)
+    proof = DeepSeekApproval("c"*64, "c"*64, "c"*64, request.digest)
+    service = DeepSeekService(route, proof, secret="synthetic-header-only")
+    session = service.session("run-1", "task-1")
+    budget, ledger = _budget("ambiguous")
+    with pytest.raises(ValueError, match="invalid external input"):
+        ask(session, shown, budget)
+    with pytest.raises(ValueError, match="invalid external input"):
+        service.start(request, 2)
+    assert not ledger.events and not session.recording and not flash_stub.called
+
+
+def test_deepseek_service_cannot_switch_scope(flash_stub: MagicMock) -> None:
+    from rsi_eda.actor.model_service import (
+        Approval, DeepSeekApproval, DeepSeekRoute, DeepSeekService, LocalRoute, LocalService,
+    )
+
+    shown, _ = _wide_example()
+    route = DeepSeekRoute(512)
+    local = LocalRoute("fixture", "a"*64, "b"*64, 18082, 512, 19)
+    proof = DeepSeekApproval("d"*64, "d"*64, "d"*64, route.request(shown).digest)
+    old = Approval(proof.manifest, proof.user, proof.s0, proof.request_digest)
+    inside = LocalService(local, old, secret="fake-local")
+    outside = DeepSeekService(route, proof, secret="fake-external")
+    for service, other, grant in ((inside, route, proof), (outside, local, old)):
+        with pytest.raises(AttributeError):
+            setattr(service, "route", other)
+        with pytest.raises(AttributeError):
+            setattr(service, "approval", grant)
+    assert not flash_stub.called
+
+
+def test_deepseek_immutable_options_and_no_canned_stop() -> None:
+    from rsi_eda.actor.model_service import DeepSeekRoute
+
+    route = DeepSeekRoute(384)
+    frozen = route.frozen
+    exported = cast(dict[str, Any], frozen.sealed()["parameters"])
+    for key in ("thinking", "response_format"):
+        if isinstance(exported[key], dict):
+            exported[key]["type"] = "altered"
+        else:
+            exported[key] = "altered"
+    assert frozen.sealed() == route.frozen.sealed()
+    assert '{"stop":' not in frozen.prompt.replace(" ", "")
+    assert "why it prevents a proposal" in frozen.prompt

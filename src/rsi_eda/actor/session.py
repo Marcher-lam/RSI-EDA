@@ -151,6 +151,7 @@ Never state a fact you did not read.
 """
 
 WIDE_ROUTE = "loopback-chat-gbnf-v1"
+DEEPSEEK_ROUTE = "deepseek-openai-json-v1"
 
 # A small, nonrecursive GBNF subset. The actor supplies every fact and chooses
 # both whether to act and the signed distance. R07/R09 still validate the reply.
@@ -298,6 +299,13 @@ def _hidden(value: object, secrets: Sequence[str]) -> object:
     return value
 
 
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return data
+
+
 def redact_reply(text: str, secrets: Sequence[str]) -> str:
     """A JSON escape can hide part of a credential until after decoding."""
     if not secrets:
@@ -348,13 +356,21 @@ class Request:
     messages: tuple[Message, ...]
     grammar: str | None = None
 
-    def check_wide_secrets(self, secrets: Sequence[str]) -> None:
+    def check_wide_secrets(self, secrets: Sequence[str], *, external: bool = False) -> None:
         # JSON decoding and derived parameter names can both reveal a credential
         # that never appeared verbatim in the input. Never rewrite an approved grammar.
-        if self.grammar is not None and secrets:
+        if external:
+            # A duplicate key can conceal an escaped credential in a failed request record.
+            try:
+                payload = json.loads(self.messages[-1].content, object_pairs_hook=unique_fields)
+                if not isinstance(payload, dict):
+                    raise ValueError
+            except (ValueError, RecursionError):
+                raise ValueError("invalid external input") from None
+        if (self.grammar is not None or external) and secrets:
             shown = self.messages[-1].content
             if (redact_reply(shown, secrets) != shown or _hide(shown, secrets) != shown
-                    or _hide(self.grammar, secrets) != self.grammar):
+                    or (self.grammar is not None and _hide(self.grammar, secrets) != self.grammar)):
                 raise ValueError("sensitive Wide request")
 
     @property
@@ -402,7 +418,7 @@ class RejectedAnswer(ValueError):
 
 class LateAnswer(TimeoutError):
     def __init__(self, usage: Mapping[str, int]) -> None:
-        super().__init__("local request deadline")
+        super().__init__("request deadline")
         self.usage = _usage(usage)
 
 
@@ -536,7 +552,7 @@ class Session:
             messages.append(Message(role="assistant", content=turn.response))
         messages.append(Message(role="user", content=shown))
         request = self._frozen.request(tuple(messages), phase)
-        request.check_wide_secrets(self._secrets)
+        request.check_wide_secrets(self._secrets, external=self._frozen.route == DEEPSEEK_ROUTE)
         return request
 
 
