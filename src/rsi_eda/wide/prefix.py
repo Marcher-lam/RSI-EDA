@@ -246,10 +246,130 @@ def seal_prefix(ref: Path, decisions: tuple[WideDecision, ...], store: ObjectSto
     return Prefix(ref, sha256(raw).hexdigest(), raw)
 
 
+_BATCH_KEYS = frozenset({"plan", "samples", "decisions", "tasks", "cells", "queues",
+                         "policy", "history", "reasons", "validations", "suggestion",
+                         "remaining", "receipts", "learn"})
+_DECISION_KEYS = ("task_id", "status", "observations", "query", "decision", "action",
+                  "verdict", "events", "spent", "provider_usage")
+
+
+def _verify_batches(state: dict[str, Any]) -> None:
+    evidence = state.get("evidence")
+    batches = state.get("batches")
+    if not isinstance(evidence, dict) or not isinstance(batches, list):
+        raise ValueError("unbound prefix history")
+    previous_batches: list[str] = []
+    previous_outcomes: list[list[str]] = []
+    consecutive_empty = 0
+    for batch in batches:
+        if not isinstance(batch, dict) or not _BATCH_KEYS <= set(batch):
+            raise ValueError("incomplete prefix history")
+        plan = batch["plan"]
+        policy = batch["policy"]
+        tasks = batch["tasks"]
+        decisions = batch["decisions"]
+        if (not isinstance(plan, dict) or not isinstance(policy, dict)
+                or not isinstance(tasks, list) or not isinstance(decisions, list)):
+            raise ValueError("incomplete prefix history")
+        try:
+            batch_id = plan["policy"]["batch_id"]
+            selected = plan["selected"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("unbound prefix history") from exc
+        if (not isinstance(batch_id, str) or not batch_id or not isinstance(selected, list)
+                or len(tasks) != len(decisions) or len(tasks) != len(selected)):
+            raise ValueError("unbound prefix history")
+        current: list[list[str]] = []
+        for task, visible, pick in zip(tasks, decisions, selected):
+            if not isinstance(task, dict) or not isinstance(visible, dict) or not isinstance(pick, dict):
+                raise ValueError("unbound prefix history")
+            try:
+                archive = task["archive"]
+                path = Path(archive["path"])
+                digest = archive["digest"]
+                task_id = task["task_id"]
+                spent = task["spent"]
+                steps = task["steps"]
+                completed = task["completed"]
+                status = archive["status"]
+                seed_task = pick["seed"]["task_id"]
+            except (KeyError, TypeError) as exc:
+                raise ValueError("unbound prefix history") from exc
+            if (not isinstance(task_id, str) or task_id != seed_task or not isinstance(steps, list)
+                    or not steps or not isinstance(completed, bool)
+                    or evidence.get(str(path)) != digest):
+                raise ValueError("unbound prefix history")
+            row = json.loads(read_proof(path, digest))
+            if not isinstance(row, dict) or (
+                row.get("task_id") != task_id or row.get("spent") != spent
+                or row.get("status") != status or visible.get("task_id") != task_id
+            ):
+                raise ValueError("unbound prefix history")
+            for key in _DECISION_KEYS:
+                if key in row or key in visible:
+                    if row.get(key) != visible.get(key):
+                        raise ValueError(f"unbound prefix history: {key}")
+            last = steps[-1]
+            if not isinstance(last, dict):
+                raise ValueError("unbound prefix history")
+            if last.get("status") == "ADMITTED":
+                result = "success" if completed else "failed"
+                if status in {"UNVERIFIED", "INVALID"}:
+                    result = "unverified"
+                current.append([batch_id, task_id, result])
+        expected_batches = [*previous_batches, batch_id]
+        expected_outcomes = [*previous_outcomes, *current]
+        expected_empty = 0 if current else consecutive_empty + 1
+        history = batch.get("history")
+        if not isinstance(history, dict) or (
+            history.get("batches") != expected_batches
+            or history.get("outcomes") != expected_outcomes
+            or history.get("consecutive_empty") != expected_empty
+        ):
+            raise ValueError("unbound prefix history")
+        if not all(key in policy for key in ("target", "max_batches", "max_empty",
+                                             "required", "min_independent")):
+            raise ValueError("missing stop policy")
+        reasons = batch.get("reasons")
+        remaining = batch.get("remaining")
+        validations = batch.get("validations")
+        if (not isinstance(reasons, list) or not isinstance(remaining, dict)
+                or type(validations) is not int):
+            raise ValueError("unbound prefix policy")
+        try:
+            expected_reasons: list[str] = []
+            if len(expected_batches) >= policy["max_batches"]:
+                expected_reasons.append("max_batches")
+            if expected_empty >= policy["max_empty"]:
+                expected_reasons.append("empty_limit")
+            required = policy["required"]
+            if not isinstance(required, dict):
+                raise TypeError
+            if any(remaining.get(key, 0) < amount for key, amount in required.items()):
+                expected_reasons.append("resources")
+            if (validations >= policy["min_independent"]
+                    and len(expected_outcomes) >= policy["target"]):
+                expected_reasons.append("soft_target")
+        except (KeyError, TypeError) as exc:
+            raise ValueError("missing stop policy") from exc
+        if not policy.get("finish_when_stable"):
+            if reasons != expected_reasons:
+                raise ValueError("inconsistent stop policy reasons")
+        elif (not set(expected_reasons) <= set(reasons) or any(
+            item not in {"max_batches", "empty_limit", "resources", "soft_target", "stable"}
+            for item in reasons
+        )):
+            raise ValueError("inconsistent stop policy reasons")
+        previous_batches = expected_batches
+        previous_outcomes = expected_outcomes
+        consecutive_empty = expected_empty
+
+
 def restore_prefix(ref: Path, expected_digest: str) -> Prefix:
     prefix = Prefix(ref, expected_digest, read_proof(ref, expected_digest))
     state = prefix.state
     if state.get("version") != 1 or not state.get("batches") or not state.get("evidence"):
         raise ValueError("incomplete Wide prefix")
     _verify_index(state["evidence"])
+    _verify_batches(state)
     return prefix
