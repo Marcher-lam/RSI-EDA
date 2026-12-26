@@ -112,6 +112,10 @@ def _spacing(case: InitialRecord) -> int:
     if (not roles[left].protected or roles[right].protected
             or (marker.bounds.x0, marker.bounds.x1) != (x0, x1)):
         raise ValueError("initial marker or revision permissions mismatch")
+    lo, hi = marker.projection.lo, marker.projection.hi
+    if (lo, hi) != (marker.bounds.y0, marker.bounds.y1) or marker.key != repr(
+            [((x0, lo), (x0, hi)), ((x1, lo), (x1, hi))]):
+        raise ValueError("initial location must use the candidate edge-pair key")
     return x1 - x0
 
 
@@ -132,16 +136,18 @@ def _ledger(row: dict[str, Any], gate: GatePolicy) -> None:
     api, program, candidate = requests[-3:]
     turn = row["decision"]
     body = turn["request"]
-    request = Request(frozen=turn["frozen"], phase="act", grammar=body.get("grammar"),
-                      messages=tuple(Message(**m) for m in body["messages"]))
+    # Reconstruct the entire controlled request independently of the worker.
+    view = dict(mode="wide", task_id=row["task_id"], parent=row["action"]["parent"])
+    message = Message(role="user", content=json.dumps(view))
+    request = Request(frozen="fixture", phase="act", messages=(message,))
+    expected = dict(phase=request.phase, digest=request.digest, messages=[asdict(message)])
     decision = turn["decision"]
     source = decision["program"]["source"]
     response = json.loads(turn["response"])
     choice = decode(response, "act")
-    view = dict(mode="wide", task_id=row["task_id"], parent=row["action"]["parent"])
-    if (turn["outcome"] != "ANSWERED" or turn["state"] != "completed" or body["phase"] != "act"
-            or not request.messages or json.loads(request.messages[-1].content) != view
-            or request.digest != body["digest"] or choice.kind != "edit" or decision["kind"] != "edit"
+    if (turn["outcome"] != "ANSWERED" or turn["state"] != "completed"
+            or turn["frozen"] != request.frozen or body != expected
+            or choice.kind != "edit" or decision["kind"] != "edit"
             or choice.references or choice.submit or not choice.program or choice.program.source != source
             or response["edit"] != decision["program"]["basis"]):
         raise ValueError("unbound recorded decision")
@@ -274,6 +280,24 @@ def _candidate_facts(rule: str, markers: list[str]) -> tuple[MarkerFact, ...]:
     return tuple(facts)
 
 
+def _check_move(scene: Scene, role: str, kind: str, delta: int) -> None:
+    if (role != scene.goals[0].roles[1] or kind != "translate_x"
+            or type(delta) is not int or not delta or scene.edit_step <= 0 or delta % scene.edit_step
+            or (scene.max_delta is not None and abs(delta) > scene.max_delta)
+            or (scene.max_actions is not None and scene.max_actions < 1)):
+        raise ValueError("unauthorized recorded action")
+    moved, = (f for f in scene.features if f.role == role)
+    area = scene.bounds
+    for f in scene.features:
+        if f.source != moved.source:
+            continue
+        if f.protected or kind not in f.actions:
+            raise ValueError("unauthorized placement in recorded action")
+        if area and any(not (area.x0 <= x + delta <= area.x1 and area.y0 <= y <= area.y1)
+                        for x, y in f.points):
+            raise ValueError("recorded action outside scene bounds")
+
+
 def _worker(task: RecordedTask) -> TaskArchive:
     """Check an independent recorded candidate and rejudge its G2 outcome."""
     row = read_archive(task.archive)
@@ -316,10 +340,9 @@ def _worker(task: RecordedTask) -> TaskArchive:
     # This recording format admits one literal edit and verify. Never run recorded code.
     source = row["decision"]["decision"]["program"]["source"]
     role, kind, delta = action["role"], action["kind"], action["delta"]
-    editable = {f.role for f in case.scene.features if not f.protected and kind in f.actions}
-    if (role not in editable or kind != "translate_x" or type(delta) is not int or not delta
-            or action["number"] != 1 or source != f"edit({role!r}, {kind!r}, {delta})\nverify()"
-            or (case.scene.max_delta is not None and abs(delta) > case.scene.max_delta)
+    _check_move(case.scene, role, kind, delta)
+    if (type(action["number"]) is not int or action["number"] != 1
+            or source != f"edit({role!r}, {kind!r}, {delta})\nverify()"
             or _encode(artifact(Path(trial["gds"]))) != _encode(dict(controlled=True, action=action))):
         raise ValueError("recorded action does not match program, permission or candidate")
     act = ActionRecord(**evidence["action"])
