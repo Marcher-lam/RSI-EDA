@@ -252,8 +252,12 @@ def booked_sanity(
     return SanityOutcome(check, "")
 
 
-def _sanity_id(charge: Charge, revision: str) -> str:
-    return f"{charge.event_id}.r{revision}.sanity"
+def _draft_tag(parent_digest: str, revision: str) -> str:
+    return f"r{revision}.p{parent_digest}"
+
+
+def _sanity_id(charge: Charge, parent_digest: str, revision: str) -> str:
+    return f"{charge.event_id}.{_draft_tag(parent_digest, revision)}.sanity"
 
 
 def formal_verification(
@@ -266,7 +270,7 @@ def formal_verification(
         # payment from another attempt, task or draft.
         expected = replace(
             charge, resource="sanity", purpose="sanity",
-            event_id=_sanity_id(charge, candidate.revision),
+            event_id=_sanity_id(charge, candidate.parent_digest, candidate.revision),
             input_digest=candidate.gds_sha256,
         )
         if not any(
@@ -687,7 +691,9 @@ class BlockBackend:
         if write_span is None:
             prepared.failures.append("the script has no write statement")
             return
-        workdir = self.work_root / f"r{candidate.draft.revision}"
+        workdir = self.work_root / _draft_tag(
+            candidate.draft.parent_digest, candidate.draft.revision
+        )
         if workdir.exists():
             prepared.failures.append("candidate directory exists")
             return
@@ -731,7 +737,9 @@ class BlockBackend:
         outcome = booked_sanity(
             self.ledger,
             self.charge,
-            event_id=_sanity_id(self.charge, candidate.draft.revision),
+            event_id=_sanity_id(
+                self.charge, candidate.draft.parent_digest, candidate.draft.revision
+            ),
             input_digest=prepared.gds_sha,
             call=lambda start: run_sanity(
                 self.assets,
@@ -832,7 +840,10 @@ class BlockBackend:
         if permit is None:
             request = replace(
                 self.charge, resource="drc", purpose="formal",
-                event_id=f"{self.charge.event_id}.r{revision}.drc",
+                event_id=(
+                    f"{self.charge.event_id}."
+                    f"{_draft_tag(candidate.parent.digest, revision)}.drc"
+                ),
                 input_digest=draft_identity(candidate.draft),
             )
             try:
@@ -854,7 +865,10 @@ class BlockBackend:
                 parent_facts=parent_facts,
             )
         assert prepared.gds_sha is not None and prepared.script_sha is not None
-        verification_id = f"{self._prefix}-check-{prepared.gds_sha[:12]}"
+        verification_id = (
+            f"{self._prefix}-check-{prepared.gds_sha[:12]}-"
+            f"{_draft_tag(candidate.draft.parent_digest, revision)}"
+        )
         prepared.report = initial_report(official, verification_id)
         block_candidate = BlockCandidate(
             status="LOCKED",
