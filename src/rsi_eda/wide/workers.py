@@ -31,10 +31,12 @@ from rsi_eda.tools.measure import measure
 from rsi_eda.tools.preview import Draft, Parent
 from rsi_eda.tools.preview import Limits as ViewLimits
 from rsi_eda.tools.rules import RuleBundle, RuleEntry
-from rsi_eda.wide.admission import AdmissionTrace, Initial, verify_trace
+from rsi_eda.wide.admission import AdmissionTrace, Initial, Slot, verify_trace
 from rsi_eda.runtime.budget import Ledger, Resource, reserve
 from rsi_eda.wide import mechanism, transfer
+from rsi_eda.wide.catalog import register_template
 from rsi_eda.wide.mechanism_backend import Action, _evidence, box, edit_mechanism
+from rsi_eda.wide.mechanism_backend import Parent as AdmittedParent
 from rsi_eda.wide.transfer_backend import TransferEnvironment, edit_transfer
 from rsi_eda.wide.allocation import BatchPlan, Funds, plan_batch
 from rsi_eda.wide.explore import CellProposals
@@ -42,10 +44,30 @@ from rsi_eda.wide.signature import Feature
 
 
 @dataclass(frozen=True)
+class ConnectionIntent:
+    """Registered transfer partition, keyed to one admitted revision."""
+    task_id: str
+    revision: int
+    material_digest: str
+    template_digest: str
+    parent_digest: str
+    components: tuple[tuple[str, ...], ...]
+    nonconductive: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ConnectionBinding:
+    """The trusted operator supplies the independent pin, never the Actor response."""
+    intent: ConnectionIntent
+    expected_sha256: str
+
+
+@dataclass(frozen=True)
 class RecordedActor:
     request: BindingRequest
     store: ObjectStore
     responses: tuple[tuple[str, Answer], ...]
+    connections: tuple[ConnectionBinding, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -128,6 +150,7 @@ class LocalActor:
     route: LocalRoute
     approvals: tuple[tuple[str, Approval], ...]
     secret: str = field(default="", repr=False)
+    connections: tuple[ConnectionBinding, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -302,15 +325,71 @@ def visible_edge_index(features: tuple[Feature, ...]) -> dict[str, dict[str, lis
     return index
 
 
-def _visible(initial: Initial, found: Retrieval, locked: Binding) -> str:
-    parent, env = initial.parent, initial.env
+def connections_by_task(plan: BatchPlan, connections: tuple[ConnectionBinding, ...]) -> dict[str, ConnectionBinding]:
+    """Reject ambiguous or foreign assignment before dispatch. Each worker checks its own pin."""
+    eligible = {p.seed.task_id for p in plan.selected if p.seed.purpose == "transfer"}
+    indexed = {c.intent.task_id: c for c in connections}
+    if len(indexed) != len(connections) or not eligible.issuperset(indexed):
+        raise ValueError("duplicate or foreign connection declaration")
+    return indexed
+
+
+def _connectivity(slot: Slot, parent: AdmittedParent, connection: ConnectionBinding | None) -> dict[str, object]:
+    binding, report = slot.binding, parent.report
+    template = binding.template
+    if isinstance(binding, mechanism.Binding):
+        if connection is not None:
+            raise ValueError("transfer connection supplied for mechanism")
+        return {"net_semantics": "electrical"}
+    if connection is None:
+        return {"net_semantics": "placement", "status": "unknown"}
+
+    intent = connection.intent
+    if (canonical_digest(intent) != connection.expected_sha256
+            or intent.task_id != slot.pick.seed.task_id
+            or type(intent.revision) is not int or intent.revision != report.charge.revision
+            or intent.parent_digest != report.gds_sha256
+            or intent.material_digest != binding.material.digest
+            or intent.material_digest != template.source.material_digest
+            or intent.material_digest != report.material_digest
+            or intent.template_digest != template.digest or intent.template_digest != report.registration
+            or template.spec.kind != "transfer"
+            or template != register_template(template.spec, template.source, binding.permissions)):
+        raise ValueError("unbound connection declaration")
+
+    groups, excluded = intent.components, intent.nonconductive
+    if (type(groups) is not tuple or not groups or type(excluded) is not tuple
+            or any(type(group) is not tuple or not group for group in groups)):
+        raise ValueError("invalid connection groups")
+    roles = [role for group in groups for role in group] + list(excluded)
+    if (any(type(role) is not str for role in roles) or len(roles) != len(set(roles))
+            or sorted(roles) != sorted(template.spec.roles)
+            or sorted(roles) != sorted(f.role for f in parent.scene.features)):
+        raise ValueError("connection roles must partition this parent")
+    return {"net_semantics": "placement", "status": "declared",
+            "components": groups, "nonconductive": excluded}
+
+
+def visible_task(slot: Slot, parent: AdmittedParent, found: Retrieval, locked: Binding,
+                 *, connection: ConnectionBinding | None = None) -> str:
+    """Render a single verified admission for the worker or offline request audit."""
+    report, target = parent.report, found.target
+    origin, charge = slot.binding.charge, report.charge
+    if (slot.pick.seed.task_id != charge.task_id or origin.task_id != charge.task_id
+            or slot.pick.seed.purpose != slot.binding.template.spec.kind
+            or origin.run_id != charge.run_id or origin.batch_id != charge.batch_id
+            or charge.purpose != "initial" or charge.input_digest != report.gds_sha256
+            or target.parent_digest != report.gds_sha256 or target.report_digest != report.report_sha256
+            or target.revision != charge.revision):
+        raise ValueError("connection context differs from admission")
     return json.dumps({
-        "mode": "wide", "task_id": env.charge.task_id, "parent": parent.report.gds_sha256,
+        "connectivity": _connectivity(slot, parent, connection),
+        "mode": "wide", "task_id": slot.pick.seed.task_id, "parent": parent.report.gds_sha256,
         "targets": [f"{t.rule}@{t.key}" for t in parent.policy.targets],
-        "rule": asdict(env.rule), "dbu_pm": parent.scene.dbu_pm,
+        "rule": asdict(slot.binding.rule), "dbu_pm": parent.scene.dbu_pm,
         "objects": [asdict(f) for f in parent.scene.features],
         "edge_index": visible_edge_index(parent.scene.features),
-        "max_delta": env.max_delta, "bounds": asdict(env.bounds),
+        "max_delta": slot.max_delta, "bounds": asdict(slot.bounds),
         "guidance": _guidance(found, locked),
     }, sort_keys=True)
 
@@ -497,7 +576,8 @@ def _verify_action(initial: Initial, action: Action, out: Path, data: dict[str, 
 
 
 def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
-         isolated: IsolatedRecords | LocalActor | None, account: Ledger | None) -> TaskArchive:
+         isolated: IsolatedRecords | LocalActor | None, account: Ledger | None,
+         connection: ConnectionBinding | None) -> TaskArchive:
     task = trace.slot.pick.seed.task_id
     verify_trace(trace)
     out = trace.slot.binding.out / "worker"
@@ -535,6 +615,9 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
             focus = _query(ready, locked)
             found = focus.result
             data.update(query=asdict(found), observations=focus.observations)
+            shown = visible_task(trace.slot, ready.parent, found, locked, connection=connection)
+            if connection is not None:
+                data["connection_sha256"] = connection.expected_sha256
             local = None
             if isolated and env.ledger.balance("preview").remaining < 1:
                 raise ValueError("preview unavailable")
@@ -552,7 +635,7 @@ def _run(trace: AdmissionTrace, locked: Binding, responses: dict[str, Answer],
             data["session"] = session.frozen.sealed()
             charge = replace(env.charge, resource="api", purpose="wide-act",
                              event_id=env.charge.event_id + "/wide-act")
-            decision = ask(session, _visible(ready, found, locked), ApiBudget(env.ledger, charge))
+            decision = ask(session, shown, ApiBudget(env.ledger, charge))
             data["decision"] = decision.sealed()
             if local:
                 data.update(online_calls=int(local.started), provider_reply=local.received,
@@ -656,6 +739,7 @@ def _batch(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
             or any(t.plan != plan for t in admissions)):
         raise ValueError("invalid wide plan")
     locked = _lock(plan, actor)
+    connections = connections_by_task(plan, actor.connections)
     records = actor.responses if isinstance(actor, RecordedActor) else ()
     responses = dict(records)
     if len(responses) != len(records):
@@ -678,7 +762,8 @@ def _batch(plan: BatchPlan, admissions: tuple[AdmissionTrace, ...],
             ledgers.add(ledger)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         jobs = [(t, pool.submit(_run, t, locked, responses, isolated,
-                               isolated.accounts.tasks[i] if isolated else None))
+                               isolated.accounts.tasks[i] if isolated else None,
+                               connections.get(t.slot.pick.seed.task_id)))
                 for i, t in enumerate(admissions)]
         results = []
         for trace, future in jobs:

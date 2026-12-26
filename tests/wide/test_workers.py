@@ -1,6 +1,6 @@
 """Local recordings only. No model, live route, official deck or delivery."""
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Barrier
 from collections.abc import Callable
@@ -9,14 +9,23 @@ import pytest
 
 from rsi_eda.actor.model_service import LocalRoute
 from rsi_eda.actor.session import Answer, Request
-from rsi_eda.memory.binding import BindingRequest
+from rsi_eda.gates.g2 import Policy
+from rsi_eda.gates.locations import Location
+from rsi_eda.memory.binding import Binding, BindingRequest
 from rsi_eda.memory.genesis import initialize
+from rsi_eda.memory.match import Target
 from rsi_eda.memory.objects import ObjectStore
+from rsi_eda.memory.request import canonical_digest
+from rsi_eda.memory.retrieval import Retrieval
 from rsi_eda.memory.revision import FactRegistry
 from rsi_eda.memory.snapshot import SnapshotRef
 from rsi_eda.runtime.budget import Ledger
+from rsi_eda.wide import transfer, workers
 from rsi_eda.wide.admission import AdmissionTrace, Slot, admit_slot
 from rsi_eda.wide.allocation import BatchPlan
+from rsi_eda.wide.mechanism import Baseline
+from rsi_eda.wide.mechanism_backend import Parent as AdmittedParent
+from rsi_eda.wide.signature import Feature, Scene
 from rsi_eda.wide.workers import (
     IsolatedRecords, RecordedActor, RecordedService, WorkerAccounts, reserve_workers, run_admitted,
 )
@@ -796,7 +805,6 @@ def test_visible_undirected_edges(tmp_path: Path) -> None:
 
 
 def test_edge_index_preserves_ambiguity_and_layers() -> None:
-    from rsi_eda.wide.signature import Feature
     from rsi_eda.wide.workers import visible_edge_index
 
     shape = Feature("strip", "A", "N", 8, 0, ((-4, 3), (5, 3), (5, 8), (-4, 8)))
@@ -983,3 +991,150 @@ def test_near_repair_keeps_far_clearance(tmp_path: Path) -> None:
     assert changes["i0001_pad"]["new"]["x0"] == 20
     remote = changes["i0002_pad"]
     assert remote["new"]["y0"] == 20 and remote["new"]["y1"] == remote["original"]["y1"] == 40
+
+
+def connection_inputs(slot: Slot) -> tuple[AdmittedParent, Retrieval, Binding]:
+    """In-memory projection of the existing fixtures. No admission or physical checks."""
+    binding = slot.binding
+    if isinstance(binding, transfer.Binding):
+        scene = transfer.describe(binding.material, binding)
+    else:
+        features = []
+        grid = binding.template.spec.grid.dbu_pm
+        for plate in binding.material.plates:
+            pm = plate.pm
+            points = tuple((x // grid, y // grid) for x, y in (
+                (pm.x0, pm.y0), (pm.x1, pm.y0), (pm.x1, pm.y1), (pm.x0, pm.y1),
+            ))
+            features.append(Feature(plate.role, plate.role, plate.net, plate.layer, plate.datatype, points))
+        scene = Scene(binding.rule.digest, grid, tuple(features), (binding.goal,))
+    charge = replace(binding.charge, input_digest="a" * 64, purpose="initial")
+    report = Baseline(binding.material.digest, binding.rule.digest, "full", binding.out / "parent",
+                      "a" * 64, binding.out / "report", "b" * 64, (), charge, binding.template.digest, 0)
+    target = Target(report.gds_sha256, report.report_sha256, charge.revision, "target",
+                    (0, 12), binding.rule.name)
+    found = Retrieval("miss", "rank-v1", target, 0, (), (), (), (), "empty", 1, 0, ())
+    view = Binding("repair", None, None, None, None, None, "rank-v1", (), "LOADED", "")
+    policy = Policy("target_strict", (Location(binding.rule.name, "edge"),))
+    return AdmittedParent(scene, report, policy), found, view
+
+
+def test_visible_task_distinguishes_electrical_and_placement(tmp_path: Path) -> None:
+    _, mechanism_slot, transfer_slot = cases(tmp_path)
+    for slot, expected in (
+        (mechanism_slot, {"net_semantics": "electrical"}),
+        (transfer_slot, {"net_semantics": "placement", "status": "unknown"}),
+    ):
+        parent, found, locked = connection_inputs(slot)
+        shown = json.loads(workers.visible_task(slot, parent, found, locked))
+        assert shown["connectivity"] == expected
+        assert shown["task_id"] == slot.pick.seed.task_id
+        assert shown["objects"] == json.loads(json.dumps([asdict(f) for f in parent.scene.features]))
+        assert shown["parent"] == parent.report.gds_sha256
+        assert shown["guidance"]["status"] == "miss"
+
+
+def transfer_declaration(slot: Slot) -> workers.ConnectionIntent:
+    return workers.ConnectionIntent(
+        slot.pick.seed.task_id, 0, slot.binding.material.digest, slot.binding.template.digest, "a" * 64,
+        (("wall",), ("i0001_cut", "i0001_pad"), ("i0002_cut", "i0002_pad"), ("i0003_block",)),
+        ("pin",),
+    )
+
+
+def test_visible_task_only_exposes_the_declared_partition(tmp_path: Path) -> None:
+    _, _, slot = cases(tmp_path)
+    inputs = connection_inputs(slot)
+    before = json.loads(workers.visible_task(slot, *inputs))
+    intent = transfer_declaration(slot)
+    binding = workers.ConnectionBinding(intent, canonical_digest(intent))
+    after = json.loads(workers.visible_task(slot, *inputs, connection=binding))
+    assert after.pop("connectivity") == {
+        "net_semantics": "placement", "status": "declared", "nonconductive": ["pin"],
+        "components": [["wall"], ["i0001_cut", "i0001_pad"],
+                       ["i0002_cut", "i0002_pad"], ["i0003_block"]],
+    }
+    del before["connectivity"]
+    assert after == before
+    assert len({f["net"] for f in after["objects"]}) == 7
+    assert len({f["source"] for f in after["objects"] if f["role"].endswith("_pad")}) == 1
+
+
+@pytest.mark.parametrize("case", [
+    "task", "revision", "material", "template", "parent", "no_pin", "swapped", "missing",
+    "overlap", "extra", "empty", "exclusion", "missing_pin", "duplicate_role", "wrong_kind",
+    "different_report", "other_query",
+])
+def test_visible_task_rejects_unbound_or_incomplete_connections(tmp_path: Path, case: str) -> None:
+    _, first, second = cases(tmp_path)
+    slot = first if case == "wrong_kind" else second
+    parent, found, locked = connection_inputs(slot)
+    intent = transfer_declaration(second)
+    groups = intent.components
+    changes = {
+        "task": replace(intent, task_id=first.pick.seed.task_id),
+        "revision": replace(intent, revision=1),
+        "material": replace(intent, material_digest=first.binding.material.digest),
+        "template": replace(intent, template_digest=first.binding.template.digest),
+        "parent": replace(intent, parent_digest="c" * 64),
+        "swapped": replace(intent, components=(groups[0], ("i0002_cut", "i0001_pad"),
+                                               ("i0001_cut", "i0002_pad"), groups[3])),
+        "missing": replace(intent, components=groups[:-1]),
+        "overlap": replace(intent, components=(*groups, ("wall",))),
+        "extra": replace(intent, components=(*groups, ("left",))),
+        "empty": replace(intent, components=(*groups, ())),
+        "exclusion": replace(intent, nonconductive=("wall", "pin")),
+        "missing_pin": replace(intent, nonconductive=()),
+    }
+    if case == "duplicate_role":
+        features = parent.scene.features
+        parent = replace(parent, scene=replace(parent.scene, features=(*features, features[0])))
+    if case == "different_report":
+        parent = replace(parent, report=replace(parent.report, registration=first.binding.template.digest))
+    if case == "other_query":
+        found = replace(found, target=replace(found.target, parent_digest="c" * 64))
+    value = changes.get(case, intent)
+    # Even an independently pinned declaration must agree with the actual admission.
+    expected = canonical_digest(intent if case == "swapped" else value)
+    connection = workers.ConnectionBinding(value, "" if case == "no_pin" else expected)
+    with pytest.raises(ValueError, match="connection"):
+        workers.visible_task(slot, parent, found, locked, connection=connection)
+
+
+def test_connection_dispatch_is_task_local(tmp_path: Path) -> None:
+    plan, a, b = cases(tmp_path)
+    intent = transfer_declaration(b)
+    connection = workers.ConnectionBinding(intent, canonical_digest(intent))
+    bindings = workers.connections_by_task(plan, (connection,))
+    assert bindings == {b.pick.seed.task_id: connection}
+    for slot, kind in ((a, "electrical"), (b, "placement")):
+        shown = workers.visible_task(slot, *connection_inputs(slot),
+                                     connection=bindings.get(slot.pick.seed.task_id))
+        value = json.loads(shown)["connectivity"]
+        assert value["net_semantics"] == kind
+        assert ("components" in value) == (slot is b)
+    for invalid in ((connection, connection),
+                    (replace(connection, intent=replace(intent, task_id=a.pick.seed.task_id)),),
+                    (replace(connection, intent=replace(intent, task_id="foreign")),)):
+        with pytest.raises(ValueError, match="connection"):
+            workers.connections_by_task(plan, invalid)
+
+
+@pytest.mark.parametrize("case", ["run", "batch", "kind", "purpose"])
+def test_connection_context_rejects_foreign_parent_receipt(tmp_path: Path, case: str) -> None:
+    _, _, slot = cases(tmp_path)
+    parent, found, locked = connection_inputs(slot)
+    intent = transfer_declaration(slot)
+    value = workers.ConnectionBinding(intent, canonical_digest(intent))
+    charge = parent.report.charge
+    if case == "run":
+        charge = replace(charge, run_id="other")
+    elif case == "batch":
+        charge = replace(charge, batch_id="other")
+    elif case == "purpose":
+        charge = replace(charge, purpose="candidate")
+    else:
+        slot = replace(slot, pick=replace(slot.pick, seed=replace(slot.pick.seed, purpose="mechanism")))
+    parent = replace(parent, report=replace(parent.report, charge=charge))
+    with pytest.raises(ValueError, match="connection"):
+        workers.visible_task(slot, parent, found, locked, connection=value)
