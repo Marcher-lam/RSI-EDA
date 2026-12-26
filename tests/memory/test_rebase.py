@@ -1,6 +1,7 @@
 """L18: three-way comparison of a stale proposal against the current set."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -173,6 +174,23 @@ def test_merge_subset(tmp_path: Path) -> None:
     assert exhausted.revision is None
     assert exhausted.added_evidence == ()
 
+    base_evidence = _evidence("evidence-00001", "evidence-00002")
+    opposite_evidence = EvidenceReview(
+        facts=(
+            base_evidence.facts[0],
+            replace(
+                base_evidence.facts[1], outcome="failed", hard_status="REJECTED"
+            ),
+        ),
+        problems=(),
+        publishable=True,
+    )
+    contrary = rebase(original, current, intent, opposite_evidence)
+
+    assert contrary.outcome == "coordinate"
+    assert contrary.revision is None
+    assert contrary.added_evidence == ()
+
 
 @pytest.mark.parametrize(
     ("original_revision", "current_revision", "intent", "outcome", "keyword"),
@@ -291,6 +309,38 @@ def test_cross_entry_conflict(tmp_path: Path) -> None:
     assert decision.outcome == "coordinate"
     assert decision.revision is None
     assert "exp-000002" in decision.reason
+
+
+def test_overlapping_peer_conflict(tmp_path: Path) -> None:
+    original = _snapshot(tmp_path, "original", [_revision("exp-000001", min_gap=4)])
+    narrowed = _snapshot(
+        tmp_path,
+        "current",
+        [_revision("exp-000001", revision=2, previous_revision=1, min_gap=8)],
+    )
+    peer = _revision(
+        "exp-000002",
+        min_gap=4,
+        evidence_refs=("evidence-00002",),
+        claim="不能退让单片金属",
+    )
+    base_evidence = _evidence("evidence-00001", "evidence-00002")
+    opposite_evidence = EvidenceReview(
+        facts=(
+            base_evidence.facts[0],
+            replace(
+                base_evidence.facts[1], outcome="failed", hard_status="REJECTED"
+            ),
+        ),
+        problems=(),
+        publishable=True,
+    )
+
+    decision = rebase(original, narrowed, peer, opposite_evidence)
+
+    assert decision.outcome == "coordinate"
+    assert decision.revision is None
+    assert "exp-000001" in decision.reason
 
 
 def test_apply_new_experience(tmp_path: Path) -> None:
