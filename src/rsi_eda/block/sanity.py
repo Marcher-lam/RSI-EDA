@@ -159,7 +159,7 @@ def run_sanity(
     json_sha = sha256(json_path.read_bytes()).hexdigest()
     try:
         data: object = json.loads(json_path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         return make(
             "UNVERIFIED",
             f"unreadable sanity json: {exc}",
