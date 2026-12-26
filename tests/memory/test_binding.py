@@ -14,12 +14,17 @@ from rsi_eda.memory.genesis import initialize
 from rsi_eda.memory.history import read_pointer
 from rsi_eda.memory.learn import Claim, Proposal
 from rsi_eda.memory.objects import ObjectStore
-from rsi_eda.memory.request import canonical_bytes, identify_request
+from rsi_eda.memory.request import (
+    canonical_bytes,
+    canonical_digest,
+    identify_request,
+)
 from rsi_eda.memory.revision import (
     FactRegistry,
     FactSpec,
     Revision,
     revision_to_bytes,
+    revision_to_json,
     validate_revision,
 )
 from rsi_eda.memory.snapshot import Snapshot, SnapshotRef, verify_snapshot
@@ -267,12 +272,46 @@ def test_explicit_empty_view(tmp_path: Path) -> None:
     assert bound.reason == ""
 
 
+def _retag_view(view: FrozenView, entries: tuple[Revision, ...]) -> FrozenView:
+    permitted = tuple((entry.experience_id, entry.revision) for entry in entries)
+    visible = canonical_digest([revision_to_json(entry) for entry in entries])
+    excluded = canonical_digest(
+        [
+            [item.experience_id, item.revision, item.reason]
+            for item in view.excluded
+        ]
+    )
+    view_id = canonical_digest(
+        {
+            "kind": view.kind,
+            "snapshot_id": view.source_snapshot_id,
+            "snapshot_sha256": view.source_snapshot_sha256,
+            "policy_version": view.policy_version,
+            "permitted_revisions": [
+                [experience_id, revision]
+                for experience_id, revision in permitted
+            ],
+            "visible_sha256": visible,
+            "skill_whitelist": list(view.skill_whitelist),
+            "excluded_sha256": excluded,
+        }
+    )
+    return replace(
+        view,
+        view_id=view_id,
+        permitted_revisions=permitted,
+        entries=entries,
+        visible_sha256=visible,
+    )
+
+
 @pytest.mark.parametrize(
     ("case", "keyword"),
     [
         ("swapped-view-bytes", "view digest"),
         ("swapped-view-same-id", "view digest"),
         ("internally-inconsistent-view", "verification failed"),
+        ("forged-view-members", "snapshot"),
         ("swapped-snapshot-manifest", "sha256 mismatch"),
         ("missing-expected-view-digest", "expected view digest"),
         ("missing-expected-commit", "expected commit"),
@@ -293,6 +332,22 @@ def test_swapped_view(tmp_path: Path, case: str, keyword: str) -> None:
     elif case == "swapped-view-same-id":
         swapped = replace(view, entries=())
         view_file.write_bytes(canonical_bytes(swapped))
+        result = bind(request, store, None)
+    elif case == "forged-view-members":
+        entry = view.entries[0]
+        changed = replace(
+            entry,
+            guidance=replace(entry.guidance, claim="不在快照中"),
+        )
+        forged = _retag_view(view, (changed,))
+        payload = canonical_bytes(forged)
+        (root / "views" / f"{forged.view_id}.json").write_bytes(payload)
+        request = _evaluation_request(
+            forged,
+            sha256(payload).hexdigest(),
+            snapshot=snapshot,
+            commit_id=commit,
+        )
         result = bind(request, store, None)
     elif case == "internally-inconsistent-view":
         swapped = replace(view, entries=())
