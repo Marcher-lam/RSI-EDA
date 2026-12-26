@@ -521,3 +521,61 @@ def test_an_event_id_cannot_change_operation_kind(tmp_path: Path) -> None:
         state.record_event("admission", "fresh", {}, {})
     with pytest.raises(ValueError, match="event id"):
         state.revise(EditOperation(kind="reset"), event_id="fresh")
+
+
+@pytest.mark.parametrize("mode", ["repair", "exploration"])
+@pytest.mark.parametrize("corrupt_parent", [False, True])
+def test_a_physical_rejection_also_needs_a_binding(
+    tmp_path: Path, mode: Literal["repair", "exploration"], corrupt_parent: bool,
+) -> None:
+    old, proof, draft, _ = _state(tmp_path)
+    plan = _plan(draft.origin)
+    policy = Policy("target_strict", targets=(LOC, plan[1].location), assigned=(LOC,))
+    state = LayoutState(tmp_path / "plan", mode=mode, policy=policy, draft=draft,
+                        original=old.original, steps=plan)
+    unbound = replace(
+        proof, candidate_facts=(MarkerFact(LOC.rule, "new", 1),),
+        parent_gds_sha256=old.original.gds_sha256, parent_report_sha256=old.original.report_sha256,
+    )
+    if corrupt_parent:
+        Path(state.original.gds_path).write_bytes(b"changed")
+    request = _request("rejection", unbound)
+    receipt = submit(state, request)
+    assert receipt.status == (
+        "SIMULATED" if mode == "exploration" else "INVALID" if corrupt_parent else "UNVERIFIED"
+    )
+    assert ("parent GDS mismatch" if corrupt_parent else "missing runtime binding") in receipt.reason
+    assert not receipt.committed and not state.accepted and state.draft == draft
+    assert submit(state, request) == receipt
+
+
+def test_run_record_preserves_measured_failure(tmp_path: Path) -> None:
+    from decimal import Decimal
+
+    from rsi_eda.physical.full_drc import DockerConfig, DrcEvidence
+    from rsi_eda.physical.preflight import Preflight, ProbeRecord, ProcessProfile
+    from rsi_eda.runtime.budget import Charge
+    from rsi_eda.runtime.commit import run_to_json
+
+    case = _case()
+    layout = PairLayout("TOP", 0.001, 17, 2, {
+        "left_route": case.initial.left, "right_route": case.initial.right,
+    })
+    bound = round_trip(layout, tmp_path / "parent.gds")
+    request = Charge("drc", "run", "pair", 1, 3, "initial", "initial", bound.sha256)
+    observed = ProbeRecord(spacing_rules=frozenset({("B", 17, 2), ("A", 17, 2)}))
+    env = Preflight(ProcessProfile(observed=observed, dbu_nm=Decimal("1.00")))
+    check = DrcEvidence(
+        "failed", bound, env, request, ("docker", "run"), tmp_path / "missing.lyrdb",
+        exit_code=2, client_exit_code=125, container_id="container", elapsed_seconds=1.25,
+        docker=DockerConfig("docker", tmp_path / "deck.lydrc"), reason="missing output",
+    )
+    saved = json.loads(json.dumps(run_to_json(check), allow_nan=False))
+    assert saved["request"]["attempt_id"] == 3
+    assert saved["request"]["input_digest"] == bound.sha256
+    assert saved["profile"]["observed"]["spacing_rules"] == [["A", 17, 2], ["B", 17, 2]]
+    assert saved["profile"]["dbu_nm"] == "1.00"
+    assert saved["docker"]["deck"] == str(tmp_path / "deck.lydrc")
+    assert saved["container_id"] == "container" and saved["client_exit_code"] == 125
+    assert saved["exit_code"] == 2 and saved["elapsed_seconds"] == 1.25
+    assert saved["reason"] == "missing output" and saved["report_sha256"] is None

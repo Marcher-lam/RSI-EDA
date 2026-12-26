@@ -4,7 +4,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -14,6 +14,7 @@ from typing import Any, Literal, cast
 from rsi_eda.core.geometry import Interval, Rect
 from rsi_eda.gates.g2 import Policy, judge
 from rsi_eda.gates.locations import Location
+from rsi_eda.physical.full_drc import DrcEvidence
 from rsi_eda.runtime.binding import ActionRecord, Candidate, EvidenceSet, MarkerFact, Verification, bind
 from rsi_eda.runtime.draft import Move
 from rsi_eda.runtime.history import (
@@ -496,6 +497,37 @@ def marker_fact_from_json(value: object) -> MarkerFact:
     return MarkerFact(rule, key, multiplicity)
 
 
+def run_to_json(report: DrcEvidence) -> dict[str, object]:
+    """Persist the actual execution inputs and measurements, separate from G2."""
+    profile = asdict(report.env.profile)
+    profile["observed"]["spacing_rules"] = [
+        list(rule) for rule in sorted(report.env.actual.spacing_rules)
+    ]
+    if report.env.profile.dbu_nm is not None:
+        profile["dbu_nm"] = str(report.env.profile.dbu_nm)
+    if report.env.profile.grid_origin_dbu is not None:
+        profile["grid_origin_dbu"] = list(report.env.profile.grid_origin_dbu)
+    docker = None
+    if report.docker is not None:
+        docker = {**asdict(report.docker), "deck": str(report.docker.deck)}
+    return {
+        "verification_id": report.verification_id,
+        "gds_path": str(report.gds.path),
+        "gds_sha256": report.gds.sha256,
+        "report_path": str(report.report),
+        "report_sha256": report.report_sha256,
+        "profile": profile,
+        "request": None if report.request is None else asdict(report.request),
+        "command": list(report.command),
+        "docker": docker,
+        "container_id": report.container_id,
+        "client_exit_code": report.client_exit_code,
+        "exit_code": report.exit_code,
+        "elapsed_seconds": report.elapsed_seconds,
+        "reason": report.reason,
+    }
+
+
 def verification_to_json(value: Verification) -> dict[str, object]:
     return {
         "status": value.status,
@@ -975,12 +1007,22 @@ def evaluate_submit(
     problem = artifact_problem(verification)
     if problem is not None:
         return outcome(make(problem[0], problem[1]), failed=True)
-    verdict = judge(verification, policy)
+
     def decline(code: ReceiptStatus, reason: str) -> SubmitOutcome:
         if mode == "exploration":
             return outcome(make("SIMULATED", f"simulated {code}: {reason}"))
         return outcome(make(code, reason), failed=True)
 
+    if steps:
+        if accepted_parent is None:
+            return decline("UNVERIFIED", "missing parent binding")
+        problem = _parent_problem(accepted_parent, verification)
+        if problem is not None:
+            return decline(*problem)
+        if binding_digest != verification.lock_digest:
+            reason = "missing runtime binding" if binding_digest is None else "changed runtime binding"
+            return decline("UNVERIFIED", reason)
+    verdict = judge(verification, policy)
     if verdict.decision != "ADVANCE":
         status = (
             "UNVERIFIED"
@@ -990,13 +1032,10 @@ def evaluate_submit(
             else "REJECTED"
         )
         return decline(status, verdict.reason)
-    if accepted_parent is not None:
+    if not steps and accepted_parent is not None:
         problem = _parent_problem(accepted_parent, verification)
         if problem is not None:
             return decline(*problem)
-    if steps and binding_digest != verification.lock_digest:
-        reason = "missing runtime binding" if binding_digest is None else "changed runtime binding"
-        return decline("UNVERIFIED", reason)
     try:
         new_draft = revise_draft(
             draft, EditOperation(kind="reparent", geometry=draft.geometry)
@@ -1365,6 +1404,8 @@ class LayoutState:
                     "parent_gds": str(parent.gds.path),
                     "parent_report": str(parent.report),
                     "parent_command": list(parent.command),
+                    "parent_run": run_to_json(parent),
+                    "run": run_to_json(report),
                     "command": list(report.command),
                     "verification": verification_to_json(result),
                 },
