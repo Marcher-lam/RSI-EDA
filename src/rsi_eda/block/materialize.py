@@ -271,6 +271,12 @@ def _readback(gds_path: Path) -> ReadBack:
                         (point.x, point.y) for point in shape.polygon.each_point_hull()
                     )
                     shapes.append(ShapeView(cell.name, info.layer, info.datatype, vertices))
+                elif shape.is_path():
+                    vertices = tuple(
+                        (point.x, point.y)
+                        for point in shape.path.polygon().each_point_hull()
+                    )
+                    shapes.append(ShapeView(cell.name, info.layer, info.datatype, vertices))
                 elif shape.is_text():
                     trans = shape.text.trans
                     labels.append(
