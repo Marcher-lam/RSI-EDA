@@ -97,6 +97,12 @@ def begin_block(
             "CONFLICT",
             "fallback_policy_conflict: " + ",".join(sorted(modes)),
         )
+    if modes and run.policy.mode not in modes:
+        return result(
+            "CONFLICT",
+            "fallback_policy_conflict: "
+            + ",".join(sorted(modes | {run.policy.mode})),
+        )
     if (
         calibration.status != "QUALIFIED"
         or not calibration.calibration_id
