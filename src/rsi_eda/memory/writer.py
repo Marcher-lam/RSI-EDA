@@ -2,6 +2,7 @@
 
 import errno
 import fcntl
+import json
 import os
 import stat
 import time
@@ -61,6 +62,34 @@ def acquire_writer(root: Path, principal: str, policy: WriterPolicy) -> WriterLe
         )
     if not root_path.is_dir():
         raise ValueError(f"memory root must be an existing directory: {root_path}")
+    binding_path = root_path / "binding.json"
+    if binding_path.exists() or binding_path.is_symlink():
+        try:
+            if binding_path.is_symlink() or not binding_path.is_file():
+                raise ValueError("library binding is not a regular file")
+            binding = json.loads(binding_path.read_bytes())
+        except (OSError, ValueError) as exc:
+            return WriterLease(
+                root_path,
+                principal,
+                "DENIED",
+                f"cannot verify library binding: {exc}",
+            )
+        owner = binding.get("publisher") if isinstance(binding, dict) else None
+        if not isinstance(owner, str) or not owner.strip():
+            return WriterLease(
+                root_path,
+                principal,
+                "DENIED",
+                "library binding lacks a publisher",
+            )
+        if owner != principal:
+            return WriterLease(
+                root_path,
+                principal,
+                "DENIED",
+                "principal does not own this library binding",
+            )
     lock_path = root_path / "publish.lock"
     try:
         existing_stat = os.lstat(lock_path)
