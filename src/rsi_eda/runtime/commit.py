@@ -934,8 +934,15 @@ def evaluate_submit(
     steps: tuple[RepairStep, ...] = (),
     binding_digest: str | None = None,
     event_conflict: bool = False,
+    require_binding: bool = False,
 ) -> SubmitOutcome:
-    """Decide one submit request without touching storage or the parent pointer."""
+    """Decide one submit request without touching storage or the parent pointer.
+
+    ``require_binding`` is set by live runtime writes so every VERIFIED request,
+    planned or single-pair, must carry evidence re-issued by this state. Leaving
+    it unset keeps read-only replay of historical archives that predate runtime
+    bindings; those archives report incomplete evidence.
+    """
     parent = draft.accepted_digest
     verification = request.verification
 
@@ -1013,7 +1020,8 @@ def evaluate_submit(
             return outcome(make("SIMULATED", f"simulated {code}: {reason}"))
         return outcome(make(code, reason), failed=True)
 
-    if steps:
+    require_checks = bool(steps) or require_binding
+    if require_checks:
         if accepted_parent is None:
             return decline("UNVERIFIED", "missing parent binding")
         problem = _parent_problem(accepted_parent, verification)
@@ -1032,7 +1040,7 @@ def evaluate_submit(
             else "REJECTED"
         )
         return decline(status, verdict.reason)
-    if not steps and accepted_parent is not None:
+    if not require_checks and not steps and accepted_parent is not None:
         problem = _parent_problem(accepted_parent, verification)
         if problem is not None:
             return decline(*problem)
@@ -1079,6 +1087,18 @@ def evaluate_submit(
         task_complete=verdict.task_complete,
     )
     return SubmitOutcome(receipt, True, False, new_draft, record, next_policy)
+
+
+def _validate_verification(verification: object) -> None:
+    """Refuse records the archive decoder could not read back."""
+    if not isinstance(verification, Verification):
+        raise ValueError("expected a Verification record")
+    if verification.status not in ("VERIFIED", "UNVERIFIED", "INVALID"):
+        raise ValueError("unknown verification status")
+    try:
+        verification_from_json(verification_to_json(verification))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"invalid verification record: {exc}") from exc
 
 
 def revise_external(draft: DraftState, operation: EditOperation) -> DraftState:
@@ -1388,8 +1408,11 @@ class LayoutState:
                 return result
             if not self._draft.permits(result):
                 return replace(result, status="INVALID", reason="wrong draft or parent")
-            if self._steps and not self._matches_step(candidate, evidence):
-                return replace(result, status="INVALID", reason="wrong repair step")
+            if self._steps:
+                if not self._matches_step(candidate, evidence):
+                    return replace(result, status="INVALID", reason="wrong repair step")
+            elif not self._matches_draft(candidate, evidence):
+                return replace(result, status="INVALID", reason="wrong draft geometry")
             if result.lock_digest in self._bindings:
                 return result
             parent, report = evidence.parent_report, evidence.report
@@ -1439,6 +1462,27 @@ class LayoutState:
             ):
                 return False
         return candidate.action == step_action(current, draft)
+
+    def _matches_draft(self, candidate: Candidate, evidence: EvidenceSet) -> bool:
+        """Single-pair verification must describe the actual edited draft."""
+        draft = self._draft
+        if not draft.history or evidence.parent_report is None:
+            return False
+        left_role, right_role = draft.origin.target.object_roles
+        if left_role == right_role:
+            return False
+        before = evidence.parent_report.gds.layout.objects
+        after = candidate.gds.layout.objects
+        if (set(before) != set(after) or left_role not in before or right_role not in before
+                or (before[left_role], before[right_role])
+                != (draft.accepted_parent.left, draft.accepted_parent.right)
+                or (after[left_role], after[right_role])
+                != (draft.geometry.left, draft.geometry.right)):
+            return False
+        return all(
+            before[role] == after[role]
+            for role in set(before) - {left_role, right_role}
+        )
 
     # -- submission ----------------------------------------------------------
 
@@ -1499,18 +1543,25 @@ class LayoutState:
                 raise ValueError("submit must be a boolean")
             if request.source not in ("runtime", "program"):
                 raise ValueError("unknown submit source")
+            _validate_verification(request.verification)
             digest = request_digest(request)
             existing = self._receipts.get(request.event_id)
             binding_digest = None
-            if self._steps and existing is None:
+            if existing is None:
                 binding = self._bindings.get(request.verification.lock_digest)
                 if binding is not None:
-                    binding_digest = bind(*binding).lock_digest if self._matches_step(*binding) else ""
+                    matches = (
+                        self._matches_step(*binding)
+                        if self._steps
+                        else self._matches_draft(*binding)
+                    )
+                    binding_digest = bind(*binding).lock_digest if matches else ""
             outcome = evaluate_submit(
                 self._draft, self._policy, self._mode, request, digest, existing,
                 accepted_parent=self._accepted[-1] if self._accepted else self._original,
                 steps=self._steps, binding_digest=binding_digest,
                 event_conflict=self._event_kinds.get(request.event_id, "submit") != "submit",
+                require_binding=True,
             )
             receipt = outcome.receipt
             verification = request.verification
