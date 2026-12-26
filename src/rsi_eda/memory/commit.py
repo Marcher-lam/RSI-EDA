@@ -174,6 +174,17 @@ def _publish(
         return _reject(
             audit, request, head.commit_id, "new experience must start at revision 1"
         )
+    supported_claims = {
+        verdict.claim
+        for verdict in decision.verdicts
+        if verdict.status
+        in ("supported_positive", "conditional_negative", "verified_counterexample")
+    }
+    if not decision.publishable or validated.guidance.claim not in supported_claims:
+        return _reject(
+            audit, request, head.commit_id,
+            "revision claim does not match the reviewed decision",
+        )
     revision_ref = store.store(
         ObjectIdentity("experience", validated.experience_id, validated.revision),
         revision_to_bytes(validated),

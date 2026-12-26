@@ -253,7 +253,7 @@ def with_text(store: ObjectStore, parent: str, bundle: str) -> BindingRequest:
     from rsi_eda.memory.commit import CommitRequest, commit_decision
     from rsi_eda.memory.g3 import review_claims
     from rsi_eda.memory.history import read_pointer
-    from rsi_eda.memory.learn import Proposal
+    from rsi_eda.memory.learn import Claim, Proposal
     from rsi_eda.memory.request import identify_request
     from rsi_eda.memory.revision import revision_to_bytes
 
@@ -264,7 +264,9 @@ def with_text(store: ObjectStore, parent: str, bundle: str) -> BindingRequest:
     evidence = _review(fact)
     proposal = Proposal(admitted=True, operation="add", reason="fixture", task_id="task-001",
                         run_id="run-1", revision=1, scope="via", prohibitions=(), recheck=("gap",),
-                        citations=("evidence-00001",), claims=(), calls=1, budget=1, view_id="view-001")
+                        citations=("evidence-00001",),
+                        claims=(Claim(text=base.guidance.claim, kind="positive", scope="via"),),
+                        calls=1, budget=1, view_id="view-001")
     request = CommitRequest(
         identity=identify_request("event-1", proposal, parent, evidence), publisher=PUBLISHER,
         policy=POLICY, registry=registry, proposal=proposal, evidence=evidence, revision=revision,
