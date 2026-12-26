@@ -55,27 +55,31 @@ def _revision(
         ("overlapping_source_count_on_interval", "gte", 2, "count"),
         ("proposed_edit_side_is_editable", "eq", True, "bool"),
     ),
+    interval: tuple[int, int] | None = None,
 ) -> Revision:
+    match: dict[str, object] = {
+        "rule_bundle": "asap7-config-a",
+        "physical_relation": "spacing",
+        "topology": "same_net_overlapping_metal",
+        "required_observations": [
+            {
+                "fact": fact,
+                "operator": operator,
+                "value": value,
+                "unit": unit,
+            }
+            for fact, operator, value, unit in observations
+        ],
+    }
+    if interval is not None:
+        match["interval"] = list(interval)
     entry: dict[str, object] = {
         "format_version": 1,
         "experience_id": "exp-000001",
         "revision": 2,
         "previous_revision": 1,
         "status": status,
-        "match": {
-            "rule_bundle": "asap7-config-a",
-            "physical_relation": "spacing",
-            "topology": "same_net_overlapping_metal",
-            "required_observations": [
-                {
-                    "fact": fact,
-                    "operator": operator,
-                    "value": value,
-                    "unit": unit,
-                }
-                for fact, operator, value, unit in observations
-            ],
-        },
+        "match": match,
         "guidance": {
             "claim": "退让单片金属前先核对有效边",
             "procedure": ["查询有效边及其贡献图形", "预演后复测同一区间"],
@@ -375,6 +379,41 @@ def test_hard_filter(
         )
     else:
         pytest.fail(f"unexpected outcome {outcome}")
+
+
+def test_interval_scope_filter() -> None:
+    revision = _revision(interval=(18, 36))
+    binding = _binding(revision)
+
+    outside = match_target(binding, _target(), _facts(), revision)
+    assert outside.outcome == "filtered"
+    assert "interval" in " ".join(outside.reasons)
+
+    inside = match_target(
+        binding,
+        replace(_target(), interval=(20, 30)),
+        _facts(
+            contributors=(
+                Contributor("net-a", (20, 30)),
+                Contributor("net-a", (22, 30)),
+            )
+        ),
+        revision,
+    )
+    assert inside.outcome == "recommended"
+
+    boundary = match_target(
+        binding,
+        replace(_target(), interval=(18, 36)),
+        _facts(
+            contributors=(
+                Contributor("net-a", (18, 36)),
+                Contributor("net-a", (20, 36)),
+            )
+        ),
+        revision,
+    )
+    assert boundary.outcome == "recommended"
 
 
 def test_binding_and_role_filters() -> None:
