@@ -148,3 +148,22 @@ def test_no_learn_access() -> None:
     assert calls == []
     assert blocked_unsealed.admitted is False
     assert blocked_unsealed.calls == 0
+
+
+def test_invalid_decision_counts_the_call() -> None:
+    seen: list[LearnContext] = []
+
+    def invalid(context: LearnContext) -> ProposerDecision:
+        seen.append(context)
+        return ProposerDecision(
+            operation="add", reason="invalid citation",
+            citations=("evidence-99999",),
+        )
+
+    proposal = propose(_binding(), _task(), invalid, 1)
+
+    assert len(seen) == 1
+    assert proposal.admitted is False
+    assert proposal.calls == 1
+    assert proposal.operation == "no_update"
+    assert "citation" in proposal.reason

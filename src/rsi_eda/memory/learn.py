@@ -117,6 +117,8 @@ def _blocked(
     sealed_task: SealedTask,
     budget: int,
     reason: str,
+    *,
+    calls: int = 0,
 ) -> Proposal:
     return Proposal(
         admitted=False,
@@ -130,7 +132,7 @@ def _blocked(
         recheck=sealed_task.recheck,
         citations=(),
         claims=(),
-        calls=0,
+        calls=calls,
         budget=budget,
         view_id=binding.view_id,
     )
@@ -178,11 +180,16 @@ def propose(
     )
     decision = proposer(context)
     if decision.operation not in _OPERATIONS:
-        return _blocked(binding, sealed_task, budget, f"unknown operation {decision.operation!r}")
+        return _blocked(
+            binding, sealed_task, budget,
+            f"unknown operation {decision.operation!r}", calls=1,
+        )
     if any(claim.kind not in _CLAIM_KINDS for claim in decision.claims):
-        return _blocked(binding, sealed_task, budget, "unknown claim kind")
+        return _blocked(binding, sealed_task, budget, "unknown claim kind", calls=1)
     if any(ref not in sealed_task.evidence for ref in decision.citations):
-        return _blocked(binding, sealed_task, budget, "citation outside sealed evidence")
+        return _blocked(
+            binding, sealed_task, budget, "citation outside sealed evidence", calls=1
+        )
     return Proposal(
         admitted=True,
         operation=decision.operation,
