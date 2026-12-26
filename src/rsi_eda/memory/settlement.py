@@ -197,6 +197,9 @@ def _review_json(review: EvidenceReview) -> dict[str, object]:
                 "interval": None if fact.interval is None else list(fact.interval),
                 "unit": fact.unit,
                 "rule_bundle": fact.rule_bundle,
+                "input_sha256": fact.input_sha256,
+                "candidate_sha256": fact.candidate_sha256,
+                "report_sha256": fact.report_sha256,
             }
             for fact in review.facts
         ],
@@ -482,6 +485,15 @@ def _review_from_json(data: dict[str, object]) -> EvidenceReview:
             ):
                 raise ValueError("fact interval is invalid")
             interval = (raw_interval[0], raw_interval[1])
+        raw_input_sha = fact.get("input_sha256", "")
+        raw_candidate_sha = fact.get("candidate_sha256", "")
+        raw_report_sha = fact.get("report_sha256")
+        if (
+            not isinstance(raw_input_sha, str)
+            or not isinstance(raw_candidate_sha, str)
+            or (raw_report_sha is not None and not isinstance(raw_report_sha, str))
+        ):
+            raise ValueError("fact digest fields are invalid")
         facts.append(
             EvidenceFact(
                 evidence_id=_str(fact, "evidence_id"),
@@ -495,6 +507,9 @@ def _review_from_json(data: dict[str, object]) -> EvidenceReview:
                 interval=interval,
                 unit=_str(fact, "unit"),
                 rule_bundle=_str(fact, "rule_bundle"),
+                input_sha256=raw_input_sha,
+                candidate_sha256=raw_candidate_sha,
+                report_sha256=raw_report_sha,
             )
         )
     problems: list[EvidenceProblem] = []
