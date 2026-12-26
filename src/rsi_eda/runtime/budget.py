@@ -189,6 +189,18 @@ class Permit:
         """Identify the issuing scope, even if another scope saw the same charge."""
         return self._ledger is ledger
 
+    @property
+    def deadline(self) -> float | None:
+        """Absolute deadline in the ledger's monotonic clock for a live charge."""
+        book = self._ledger
+        with book._lock:
+            active = book._active.get(self)
+            if active is None or active[0] == "reserved":
+                raise RuntimeError("no live charge")
+            bound = active[1] + book._api_timeout if self.request.resource == "api" else inf
+            bound = min(bound, book._deadline)
+            return None if bound == inf else bound
+
     def start(self, launch: Callable[[float | None], T]) -> T:
         """Charge once, then launch outside the lock with the remaining seconds.
 

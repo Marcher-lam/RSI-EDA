@@ -278,3 +278,43 @@ def test_permit_identifies_issuing_ledger_even_when_request_is_reused() -> None:
     assert not current.belongs_to(group)
     current.cancel("done")
     assert group.balance("drc") == Balance(limit=2)
+
+
+def test_api_deadline_survives_scheduling_pause() -> None:
+    now = 100.0
+    ledger = Ledger("task", {"api": 1}, api_timeout=45, clock=lambda: now)
+    permit = reserve(ledger, replace(INITIAL, resource="api"))
+    now += 2  # Waiting with a reservation consumes no request time.
+
+    def launch(timeout: float | None) -> float | None:
+        nonlocal now
+        assert timeout == 45
+        now += 12  # The callback didn't run immediately after the charge.
+        return permit.deadline
+
+    assert permit.start(launch) == 147
+    now = 147
+    with pytest.raises(BudgetExhausted):
+        permit.complete()
+    assert ledger.events[-1].elapsed_seconds == 45
+    assert ledger.balance("api").charged == 1
+
+
+@pytest.mark.parametrize(("resource", "seconds", "expected"), [
+    ("api", 5, 105), ("api", None, 146), ("preview", 5, 105), ("preview", None, None),
+])
+def test_live_deadline_inherits_only_applicable_limits(
+    resource: Resource, seconds: int | None, expected: float | None
+) -> None:
+    now = 100.0
+    batch = Ledger("batch", {resource: 1}, seconds=seconds, api_timeout=45, clock=lambda: now)
+    task = Ledger("task", {resource: 1}, parent=batch, api_timeout=60)
+    permit = reserve(task, replace(INITIAL, resource=resource))
+    with pytest.raises(RuntimeError):
+        _ = permit.deadline
+    now += 1
+    assert permit.start(lambda _: permit.deadline) == expected
+    assert permit.deadline == expected
+    permit.complete()
+    with pytest.raises(RuntimeError):
+        _ = permit.deadline
