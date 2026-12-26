@@ -27,7 +27,13 @@ _TOP_KEYS = frozenset(
     }
 )
 _MATCH_KEYS = frozenset(
-    {"rule_bundle", "physical_relation", "topology", "required_observations"}
+    {
+        "rule_bundle",
+        "physical_relation",
+        "topology",
+        "required_observations",
+        "interval",
+    }
 )
 _OBSERVATION_KEYS = frozenset({"fact", "operator", "value", "unit"})
 _GUIDANCE_KEYS = frozenset({"claim", "procedure", "recheck"})
@@ -63,6 +69,7 @@ class Match:
     physical_relation: str
     topology: str
     required_observations: tuple[Observation, ...]
+    interval: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -209,6 +216,22 @@ def _parse_match(
             parsed = _parse_observation(item, index, registry, problems)
             if parsed is not None:
                 observations.append(parsed)
+    raw_interval = data.get("interval")
+    interval: tuple[int, int] | None = None
+    if raw_interval is not None:
+        if (
+            isinstance(raw_interval, Sequence)
+            and not isinstance(raw_interval, (str, bytes))
+            and len(raw_interval) == 2
+            and type(raw_interval[0]) is int
+            and type(raw_interval[1]) is int
+            and raw_interval[0] < raw_interval[1]
+        ):
+            interval = (raw_interval[0], raw_interval[1])
+        else:
+            problems.append(
+                Problem("match.interval", "must be two increasing integers")
+            )
     if (
         len(problems) != before
         or relation is None
@@ -221,6 +244,7 @@ def _parse_match(
         physical_relation=relation,
         topology=topology,
         required_observations=tuple(observations),
+        interval=interval,
     )
 
 
@@ -361,26 +385,29 @@ def validate_revision(
 
 
 def revision_to_json(value: Revision) -> dict[str, object]:
+    match_payload: dict[str, object] = {
+        "rule_bundle": value.match.rule_bundle,
+        "physical_relation": value.match.physical_relation,
+        "topology": value.match.topology,
+        "required_observations": [
+            {
+                "fact": item.fact,
+                "operator": item.operator,
+                "value": item.value,
+                "unit": item.unit,
+            }
+            for item in value.match.required_observations
+        ],
+    }
+    if value.match.interval is not None:
+        match_payload["interval"] = list(value.match.interval)
     return {
         "format_version": value.format_version,
         "experience_id": value.experience_id,
         "revision": value.revision,
         "previous_revision": value.previous_revision,
         "status": value.status,
-        "match": {
-            "rule_bundle": value.match.rule_bundle,
-            "physical_relation": value.match.physical_relation,
-            "topology": value.match.topology,
-            "required_observations": [
-                {
-                    "fact": item.fact,
-                    "operator": item.operator,
-                    "value": item.value,
-                    "unit": item.unit,
-                }
-                for item in value.match.required_observations
-            ],
-        },
+        "match": match_payload,
         "guidance": {
             "claim": value.guidance.claim,
             "procedure": list(value.guidance.procedure),

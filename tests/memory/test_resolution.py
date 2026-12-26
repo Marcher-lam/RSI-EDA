@@ -13,6 +13,7 @@ from rsi_eda.memory.revision import (
     FactRegistry,
     FactSpec,
     Revision,
+    revision_to_json,
     validate_revision,
 )
 
@@ -164,6 +165,9 @@ def test_split_overlap() -> None:
         assert entry.revision.previous_revision is None
         assert entry.revision.guidance == _revision("exp-000001").guidance
         assert entry.revision.evidence_refs == ("evidence-00001",)
+        assert entry.revision.match.interval == entry.interval
+        rebuilt = validate_revision(revision_to_json(entry.revision), _registry())
+        assert rebuilt == entry.revision
     ids = {entry.experience_id for entry in plan.entries}
     assert len(ids) == 2
     assert plan.proposition.scope == dispute.key.scope
@@ -273,6 +277,8 @@ def test_pause_all(
     assert entry.source_experience_id == "exp-000001"
     assert entry.source_revision == 1
     assert entry.interval == current.interval
+    if current.interval is not None:
+        assert entry.revision.match.interval == current.interval
     assert all(item.status != "recommended" for item in plan.entries)
     assert plan.proposition.scope == dispute.key.scope
     assert plan.proposition.open_facts == ("gap_dbu",)
