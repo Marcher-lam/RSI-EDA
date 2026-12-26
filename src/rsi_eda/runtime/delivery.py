@@ -13,10 +13,14 @@ Outcome = Literal["REPAIRED", "NOT_ACCEPTED", "NO_REPAIR_NEEDED", "INVALID"]
 
 @dataclass(frozen=True)
 class Delivery:
-    """Copied, re-verified delivery bytes plus the retained settlement records."""
+    """An artifact with a separate task result.
+
+    The legacy outcome identifies the delivered artifact. Task scoring must
+    use task_outcome, since an accepted layout may only be a partial repair.
+    """
 
     status: Status
-    outcome: Outcome
+    task_outcome: Outcome | Literal["PARTIAL"]
     reason: str
     recorded_success: bool
     parent_digest: str
@@ -27,6 +31,11 @@ class Delivery:
     report_path: str | None
     report_sha256: str | None
     failures: tuple[Failure, ...]
+
+    @property
+    def outcome(self) -> Outcome:
+        """Legacy file classification for the pre-migration M99 caller."""
+        return "REPAIRED" if self.task_outcome == "PARTIAL" else self.task_outcome
 
 
 def _copy_verified(source: Path, target: Path, expected: str) -> str:
@@ -60,7 +69,7 @@ def _invalid(
 ) -> Delivery:
     return Delivery(
         status="INVALID",
-        outcome="INVALID",
+        task_outcome="INVALID",
         reason=reason,
         recorded_success=False,
         parent_digest=state.parent_digest,
@@ -74,11 +83,6 @@ def _invalid(
     )
 
 
-def _discard(*paths: Path) -> None:
-    for path in paths:
-        path.unlink(missing_ok=True)
-
-
 def finalize(state: LayoutState, out: Path) -> Delivery:
     """Copy the most recent accepted bytes, or the verified original image."""
     if not isinstance(state, LayoutState) or not isinstance(out, Path):
@@ -89,106 +93,54 @@ def finalize(state: LayoutState, out: Path) -> Delivery:
     out.mkdir(mode=0o700, parents=True)
     final_dir = out / "final"
     final_dir.mkdir(mode=0o700)
-    if state.accepted:
-        latest = state.accepted[-1]
-        if (latest.report_path is None) != (latest.report_sha256 is None):
-            return _invalid(
-                state,
-                "incomplete accepted report binding",
-                accepted=latest,
-                event_id=latest.event_id,
-            )
-        problem = _copy_verified(
-            Path(latest.candidate_path),
-            final_dir / "layout.gds",
-            latest.candidate_digest,
-        )
-        if problem:
-            return _invalid(
-                state,
-                f"accepted artifact invalid: {problem}",
-                accepted=latest,
-                event_id=latest.event_id,
-            )
-        report_copy: str | None = None
-        report_sha: str | None = None
-        if latest.report_path is not None and latest.report_sha256 is not None:
-            report_problem = _copy_verified(
-                Path(latest.report_path),
-                final_dir / "report.lyrdb",
-                latest.report_sha256,
-            )
-            if report_problem:
-                _discard(final_dir / "layout.gds", final_dir / "report.lyrdb")
-                return _invalid(
-                    state,
-                    f"accepted report invalid: {report_problem}",
-                    accepted=latest,
-                    event_id=latest.event_id,
-                )
-            report_copy = str(final_dir / "report.lyrdb")
-            report_sha = latest.report_sha256
-        return Delivery(
-            status="DELIVERED",
-            outcome="REPAIRED",
-            reason=latest.verdict_reason,
-            recorded_success=True,
-            parent_digest=state.parent_digest,
-            accepted_event_id=latest.event_id,
-            accepted=latest,
-            gds_path=str(final_dir / "layout.gds"),
-            gds_sha256=latest.candidate_digest,
-            report_path=report_copy,
-            report_sha256=report_sha,
-            failures=state.failures,
-        )
+    latest = state.accepted[-1] if state.accepted else None
     original = state.original
-    if (original.report_path is None) != (original.report_sha256 is None):
-        return _invalid(state, "incomplete original report binding")
-    problem = _copy_verified(
-        Path(original.gds_path), final_dir / "layout.gds", original.gds_sha256
-    )
-    if problem:
-        return _invalid(state, f"original artifact invalid: {problem}")
-    report_copy = None
-    report_sha = None
-    if original.report_path is not None and original.report_sha256 is not None:
-        report_problem = _copy_verified(
-            Path(original.report_path),
-            final_dir / "report.lyrdb",
-            original.report_sha256,
+    event_id = latest.event_id if latest else None
+    label = "accepted" if latest else "original"
+    source = latest.candidate_path if latest else original.gds_path
+    digest = latest.candidate_digest if latest else original.gds_sha256
+    record = latest or original
+    if not record.report_path or not record.report_sha256:
+        return _invalid(
+            state, f"incomplete {label} report binding", accepted=latest, event_id=event_id,
         )
-        if report_problem:
-            _discard(final_dir / "layout.gds", final_dir / "report.lyrdb")
-            return _invalid(state, f"original report invalid: {report_problem}")
-        report_copy = str(final_dir / "report.lyrdb")
-        report_sha = original.report_sha256
-    if original.needs_repair:
-        return Delivery(
-            status="ORIGINAL",
-            outcome="NOT_ACCEPTED",
-            reason="no accepted candidate",
-            recorded_success=False,
-            parent_digest=state.parent_digest,
-            accepted_event_id=None,
-            accepted=None,
-            gds_path=str(final_dir / "layout.gds"),
-            gds_sha256=original.gds_sha256,
-            report_path=report_copy,
-            report_sha256=report_sha,
-            failures=state.failures,
-        )
+
+    gds = final_dir / "layout.gds"
+    report = final_dir / "report.lyrdb"
+    for artifact, path, target, expected in (
+        ("artifact", source, gds, digest),
+        ("report", record.report_path, report, record.report_sha256),
+    ):
+        problem = _copy_verified(Path(path), target, expected)
+        if problem:
+            if target == report:
+                gds.unlink(missing_ok=True)
+            return _invalid(
+                state, f"{label} {artifact} invalid: {problem}", accepted=latest, event_id=event_id,
+            )
+
+    status: Status
+    task_outcome: Outcome | Literal["PARTIAL"]
+    if latest:
+        status = "DELIVERED"
+        task_outcome = "REPAIRED" if latest.task_complete else "PARTIAL"
+        reason = latest.verdict_reason
+    elif original.needs_repair:
+        status, task_outcome, reason = "ORIGINAL", "NOT_ACCEPTED", "no accepted candidate"
+    else:
+        status, task_outcome = "NO_REPAIR_NEEDED", "NO_REPAIR_NEEDED"
+        reason = "original image needs no repair"
     return Delivery(
-        status="NO_REPAIR_NEEDED",
-        outcome="NO_REPAIR_NEEDED",
-        reason="original image needs no repair",
-        recorded_success=False,
+        status=status,
+        task_outcome=task_outcome,
+        reason=reason,
+        recorded_success=task_outcome == "REPAIRED",
         parent_digest=state.parent_digest,
-        accepted_event_id=None,
-        accepted=None,
-        gds_path=str(final_dir / "layout.gds"),
-        gds_sha256=original.gds_sha256,
-        report_path=report_copy,
-        report_sha256=report_sha,
+        accepted_event_id=event_id,
+        accepted=latest,
+        gds_path=str(gds),
+        gds_sha256=digest,
+        report_path=str(report),
+        report_sha256=record.report_sha256,
         failures=state.failures,
     )
