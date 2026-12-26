@@ -20,7 +20,7 @@ from rsi_eda.runtime.binding import (
     Verification,
     bind,
 )
-from rsi_eda.runtime.budget import Balance, Charge, Ledger, reserve
+from rsi_eda.runtime.budget import Balance, BudgetExhausted, Charge, Ledger, reserve
 from rsi_eda.runtime.draft import Move
 from rsi_eda.runtime.history import EditOperation, EditRejected
 from rsi_eda.runtime.history import revise as revise_state
@@ -32,7 +32,9 @@ from rsi_eda.synthetic.repair_fixture import (
     draft_for,
     inspect_layout,
     layout_digest,
+    parse_repair_profile,
     prepare_repair_fixture,
+    read_repair_gds,
     round_trip,
 )
 
@@ -384,7 +386,8 @@ def test_second_rejected(tmp_path: Path) -> None:
     assert verdict.residual == ((new_loc, 1),)
     assert verdict.target_status == ((loc_a, 0), (loc_b, 0))
 
-    untouched = draft_for(fixture, "t-b", xor_limit_dbu2=1000)
+    untouched = draft_for(fixture, "t-b", xor_limit_dbu2=1000, parent_digest=parent_digest)
+    assert untouched.accepted_digest == parent_digest and not untouched.permits(verification)
     with pytest.raises(EditRejected, match="only right_route") as caught_role:
         revise_state(
             untouched, EditOperation(kind="apply", move=Move(role="left_b", dx=1))
@@ -395,7 +398,7 @@ def test_second_rejected(tmp_path: Path) -> None:
             untouched, EditOperation(kind="apply", move=Move(role="right_route", dx=20))
         )
     assert untouched.revision == draft_for(
-        fixture, "t-b", xor_limit_dbu2=1000
+        fixture, "t-b", xor_limit_dbu2=1000, parent_digest=parent_digest
     ).revision
 
     bad_layout = _layout(fixture, {"left_a": Rect(1, 0, 11, 12)})
@@ -403,3 +406,148 @@ def test_second_rejected(tmp_path: Path) -> None:
     assert bad_checks.status == "REJECTED"
     assert bad_checks.authorization.status == "REJECTED"
     assert bad_checks.protection.status == "REJECTED"
+
+
+def test_two_targets_require_connected_registered_nets(tmp_path: Path) -> None:
+    fixture = prepare_repair_fixture(_profile(tmp_path), tmp_path / "fixture")
+    rules = replace(
+        fixture.rules, partitions=(("left_a", "left_b"), ("right_a",), ("right_b",))
+    )
+    checks = inspect_layout(rules, fixture.parent_digest, fixture.layout)
+    assert checks.partitions.status == "REJECTED"
+    assert checks.no_shorts.status == "PASSED"
+    assert checks.status == "REJECTED"
+
+
+@pytest.mark.parametrize("fault", ["shared", "extra", "fixed", "editable"])
+def test_two_targets_cover_exactly_four_roles(tmp_path: Path, fault: str) -> None:
+    path = _profile(tmp_path)
+    profile = json.loads(path.read_bytes())
+    if fault == "shared":
+        profile["targets"][1]["object_roles"][0] = "left_a"
+    elif fault == "extra":
+        profile["layout"]["objects"]["spare"] = profile["layout"]["objects"]["left_a"]
+    else:
+        group = profile[f"{fault}_roles"]
+        group.append(group[0])
+    path.write_text(json.dumps(profile))
+    out = tmp_path / "fixture"
+    with pytest.raises(ValueError, match="four distinct roles|exactly two distinct"):
+        prepare_repair_fixture(path, out)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("fault", ["catalog", "hard", "admission", "launch"])
+def test_two_targets_archive_initial_fees_on_failure(tmp_path: Path, fault: str) -> None:
+    path = _profile(tmp_path)
+    data = json.loads(path.read_bytes())
+    env = tmp_path / "fixture-env"
+    if fault == "catalog":
+        data["catalog"].append("OTHER")
+    elif fault == "hard":
+        data["partitions"] = [["left_a", "left_b"], ["right_a"], ["right_b"]]
+    elif fault == "admission":
+        _write_report(env / "current.lyrdb", INITIAL_ROWS[:1])
+    else:
+        (env / "current.lyrdb").unlink()
+    path.write_text(json.dumps(data))
+    out = tmp_path / "fixture"
+    with pytest.raises(ValueError, match="catalog" if fault == "catalog" else "initial"):
+        prepare_repair_fixture(path, out)
+    assert not (out / "fixture.json").exists()
+    fees = json.loads((out / "initial" / "fees.json").read_bytes())
+    assert fees["balance"]["charged"] == 1 and fees["balance"]["reserved"] == 0
+    assert [event["state"] for event in fees["events"]] == [
+        "reserved", "charged", "started", "failed" if fault == "launch" else "completed"
+    ]
+    digest = sha256((out / "initial" / "layout.gds").read_bytes()).hexdigest()
+    for event in fees["events"]:
+        assert event["request"]["input_digest"] == digest
+        assert event["request"]["batch_id"] == data["task"]["batch_id"]
+        assert event["timestamp"] and event["elapsed_seconds"] >= 0
+
+
+def test_second_rejected_when_initial_consumes_budget(tmp_path: Path) -> None:
+    path = _profile(tmp_path)
+    data = json.loads(path.read_bytes())
+    data["assignment"].reverse()
+    data["budget"] = {"max_drc": 1, "timeout_s": 50}
+    path.write_text(json.dumps(data))
+    fixture = prepare_repair_fixture(path, tmp_path / "fixture")
+    assert fixture.assignment == ("t-b", "t-a")
+    with pytest.raises(BudgetExhausted):
+        reserve(fixture.ledger, Charge("drc", "m20", "fixture", 1, 1, "next", "draft"))
+    assert fixture.ledger.balance("drc") == fixture.initial_balance
+    assert fixture.ledger.events[:-1] == fixture.initial_charges
+    assert fixture.ledger.events[-1].state == "denied"
+
+
+def test_second_rejected_if_readback_moves_both_roles(tmp_path: Path) -> None:
+    fixture = prepare_repair_fixture(_profile(tmp_path), tmp_path / "fixture")
+    expected = _layout(fixture, {
+        "right_a": Rect(19, 2, 31, 14), "right_b": Rect(15, 22, 27, 34)
+    })
+    mixed = replace(expected, objects={
+        **expected.objects, "right_a": Rect(20, 2, 32, 14)
+    })
+    file = round_trip(mixed, tmp_path / "mixed.gds")
+    assert read_repair_gds(file.path, mixed) == file
+    with pytest.raises(ValueError, match="geometry mismatch"):
+        read_repair_gds(file.path, expected)
+    assert sha256(file.path.read_bytes()).hexdigest() == file.sha256
+
+
+def test_two_targets_bind_drafts_to_registered_profile(tmp_path: Path) -> None:
+    profile = _profile(tmp_path)
+    fixture = prepare_repair_fixture(profile, tmp_path / "fixture")
+    first = draft_for(fixture, "t-a", xor_limit_dbu2=1000)
+    data = json.loads(profile.read_bytes())
+    data["budget"]["timeout_s"] += 1
+    profile.write_text(json.dumps(data))
+    revised = prepare_repair_fixture(profile, tmp_path / "revised")
+    changed = draft_for(revised, "t-a", xor_limit_dbu2=1000)
+    assert first.revision != changed.revision
+    assert changed.origin.profile.material_digest == revised.profile_sha256
+    assert changed.origin.profile.budget.timeout_s == 31
+    assert changed.origin.profile.budget.max_drc == revised.initial_balance.limit
+
+
+def test_two_targets_recover_registration_without_running_tool(tmp_path: Path) -> None:
+    path = _profile(tmp_path)
+    out = tmp_path / "fixture"
+    fixture = prepare_repair_fixture(path, out)
+    (tmp_path / "fixture-env" / "batch").unlink()
+    registration = parse_repair_profile((out / "profile.json").read_bytes())
+    bound = read_repair_gds(out / "initial" / "layout.gds", registration.layout)
+    assert bound == fixture.bound
+    assert registration.rules == fixture.rules
+    assert registration.assignment == fixture.assignment
+    assert registration.preflight == fixture.preflight
+    assert registration.catalog == fixture.catalog
+    for target_id in registration.assignment:
+        assert registration.case_for(target_id) == draft_for(
+            fixture, target_id, xor_limit_dbu2=1000
+        ).origin
+    assert inspect_layout(registration.rules, fixture.parent_digest, bound.layout) == (
+        fixture.initial_checks
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        parse_repair_profile(b'{"task":1,"task":2}')
+
+
+@pytest.mark.parametrize("fault", ["no_space", "wrong_pair"])
+def test_two_targets_require_usable_draft_before_charging(tmp_path: Path, fault: str) -> None:
+    path = _profile(tmp_path)
+    profile = json.loads(path.read_bytes())
+    if fault == "no_space":
+        profile["bounds"]["x1"] = BASE_OBJECTS["right_b"]["x1"]
+    else:
+        first, second = profile["targets"]
+        first["object_roles"], second["object_roles"] = (
+            second["object_roles"], first["object_roles"]
+        )
+    path.write_text(json.dumps(profile))
+    out = tmp_path / "fixture"
+    with pytest.raises(ValueError, match="draft"):
+        prepare_repair_fixture(path, out)
+    assert not out.exists()

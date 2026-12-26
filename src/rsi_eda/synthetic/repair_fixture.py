@@ -3,7 +3,7 @@
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from math import isfinite
@@ -148,6 +148,14 @@ def _readback(raw: bytes, expected: RepairLayout, units: bytes) -> RepairLayout:
     return RepairLayout(
         cell.name, expected.dbu, expected.layer, expected.datatype, objects
     )
+
+
+def read_repair_gds(path: Path, expected: RepairLayout) -> RepairBound:
+    """Recheck archived bytes against the expected full layout without writing."""
+    raw = path.read_bytes()
+    units = _stream_units(_encode(expected), len(expected.objects))
+    actual = _readback(raw, expected, units)
+    return RepairBound(path, sha256(raw).hexdigest(), actual)
 
 
 def round_trip(layout: RepairLayout, out: Path) -> RepairBound:
@@ -381,18 +389,14 @@ def inspect_layout(
                     candidate.objects[first], candidate.objects[second]
                 )
             ]
-            passed = not contacts
+            connected = set(map(frozenset, components)) == set(map(frozenset, nets))
             partitions = CheckEvidence(
-                "PASSED" if passed else "REJECTED",
-                (
-                    f"required nets {nets!r}; components {components!r}",
-                )
-                if passed
-                else (f"cross-net contact: {contacts!r}",),
+                "PASSED" if connected else "REJECTED",
+                (f"required nets {nets!r}; components {components!r}",),
             )
             no_shorts = CheckEvidence(
-                "PASSED" if passed else "REJECTED",
-                (f"cross-net contact={not passed}",),
+                "REJECTED" if contacts else "PASSED",
+                (f"cross-net contact={bool(contacts)}",),
             )
     return RepairChecks(
         parent_digest,
@@ -443,6 +447,8 @@ class RepairFixture:
     parent_digest: str
     initial_balance: Balance
     initial_charges: tuple[Event, ...]
+    ledger: Ledger
+    budget: Budget
 
     def target(self, target_id: str) -> FixtureTarget:
         for item in self.targets:
@@ -618,7 +624,8 @@ def _docker(data: object) -> DockerConfig | None:
 
 
 @dataclass(frozen=True)
-class _Registration:
+class RepairRegistration:
+    profile_sha256: str
     registration: str
     config_version: str
     attempt_id: int
@@ -630,7 +637,7 @@ class _Registration:
     dbu_pm: int
     layer: int
     datatype: int
-    objects: dict[str, Rect]
+    objects: Mapping[str, Rect]
     targets: tuple[Target, ...]
     assignment: tuple[str, ...]
     fixed_roles: tuple[str, ...]
@@ -643,8 +650,50 @@ class _Registration:
     max_drc: int
     timeout_s: int
 
+    @property
+    def layout(self) -> RepairLayout:
+        return RepairLayout(
+            self.top_cell,
+            self.dbu_pm / 1_000_000,
+            self.layer,
+            self.datatype,
+            self.objects,
+        )
 
-def _load_profile(data: object) -> _Registration:
+    @property
+    def rules(self) -> RepairRules:
+        layout = self.layout
+        return RepairRules(
+            top_cell=layout.top_cell,
+            dbu=layout.dbu,
+            layer=layout.layer,
+            datatype=layout.datatype,
+            roles=tuple(layout.objects),
+            fixed_roles=self.fixed_roles,
+            editable_roles=self.editable_roles,
+            base=MappingProxyType(dict(layout.objects)),
+            max_dx=self.max_dx,
+            grid_step=self.grid_step,
+            grid_origin=cast(tuple[int, int], self.preflight.profile.grid_origin_dbu),
+            bounds=self.bounds,
+            endpoints=self.endpoints,
+            partitions=self.partitions,
+        )
+
+    @property
+    def budget(self) -> Budget:
+        return Budget(max_actions=1, max_drc=self.max_drc, timeout_s=self.timeout_s)
+
+    def case_for(self, target_id: str) -> PairCase:
+        for target in self.targets:
+            if target.target_id == target_id:
+                return _pair_case(
+                    self.task, self.layout, self.rules, target, self.profile_sha256, self.budget
+                )
+        raise ValueError(f"unknown target: {target_id}")
+
+
+def _load_profile(data: object, profile_sha256: str) -> RepairRegistration:
     if not isinstance(data, dict):
         raise ValueError("profile must be an object")
     raw = dict(cast(dict[str, Any], data))
@@ -712,6 +761,9 @@ def _load_profile(data: object) -> _Registration:
     targets = tuple(_target(item, layout_roles, catalog) for item in targets_raw)
     if len(targets) != 2:
         raise ValueError("M20 requires exactly two targets")
+    pair_roles = {role for target in targets for role in target.object_roles}
+    if len(pair_roles) != 4 or pair_roles != layout_roles:
+        raise ValueError("two pairs must cover four distinct roles")
     target_ids = [target.target_id for target in targets]
     if len(set(target_ids)) != len(target_ids):
         raise ValueError("duplicate target ids")
@@ -734,6 +786,8 @@ def _load_profile(data: object) -> _Registration:
         raise ValueError("roles must come from the layout objects")
     fixed_roles = tuple(cast(list[str], fixed_raw))
     editable_roles = tuple(cast(list[str], editable_raw))
+    if len(fixed_roles) != 2 or len(editable_roles) != 2:
+        raise ValueError("fixed and editable groups each require exactly two distinct roles")
     if set(fixed_roles) & set(editable_roles) or (
         set(fixed_roles) | set(editable_roles)
     ) != layout_roles:
@@ -829,7 +883,8 @@ def _load_profile(data: object) -> _Registration:
             grid.check_interval(target.interval)
     except ValueError as exc:
         raise ValueError(f"layout is off the registered grid: {exc}") from exc
-    return _Registration(
+    return RepairRegistration(
+        profile_sha256=profile_sha256,
         registration=cast(str, registration),
         config_version=config_version,
         attempt_id=attempt_id,
@@ -841,7 +896,7 @@ def _load_profile(data: object) -> _Registration:
         dbu_pm=dbu_pm,
         layer=layer,
         datatype=datatype,
-        objects=objects,
+        objects=MappingProxyType(objects),
         targets=targets,
         assignment=assignment,
         fixed_roles=fixed_roles,
@@ -862,9 +917,8 @@ def _write_json(path: Path, payload: object) -> None:
         stream.write(raw)
 
 
-def prepare_repair_fixture(profile: Path, out: Path) -> RepairFixture:
-    """Materialize the four-object fixture, run its initial check and admit it."""
-    raw = profile.read_bytes()
+def parse_repair_profile(raw: bytes) -> RepairRegistration:
+    """Decode the predeclared layout and checks offline without launching a tool."""
     try:
         data = json.loads(
             raw,
@@ -875,51 +929,71 @@ def prepare_repair_fixture(profile: Path, out: Path) -> RepairFixture:
     except (ValueError, InvalidOperation) as exc:
         raise ValueError(f"invalid profile: {exc}") from exc
     try:
-        registration = _load_profile(data)
+        registration = _load_profile(data, sha256(raw).hexdigest())
     except (KeyError, TypeError, InvalidOperation) as exc:
         raise ValueError(f"invalid profile: {exc}") from exc
+    for target_id in registration.assignment:
+        try:
+            registration.case_for(target_id)
+        except ValueError as exc:
+            raise ValueError(f"unusable draft for {target_id}: {exc}") from exc
+    return registration
+
+
+def prepare_repair_fixture(profile: Path, out: Path) -> RepairFixture:
+    """Materialize the four-object fixture, run its initial check and admit it."""
+    raw = profile.read_bytes()
+    registration = parse_repair_profile(raw)
     out = out.absolute()
     out.mkdir(mode=0o700)
     (out / "profile.json").write_bytes(raw)
-    profile_sha256 = sha256(raw).hexdigest()
-    declared_layout = RepairLayout(
-        registration.top_cell,
-        registration.dbu_pm / 1_000_000,
-        registration.layer,
-        registration.datatype,
-        registration.objects,
-    )
+    profile_sha256 = registration.profile_sha256
     initial_dir = out / "initial"
     initial_dir.mkdir(mode=0o700)
-    bound = round_trip(declared_layout, initial_dir / "layout.gds")
+    bound = round_trip(registration.layout, initial_dir / "layout.gds")
     layout = bound.layout
     ledger = Ledger(
         "M20", {"drc": registration.max_drc}, seconds=registration.timeout_s
     )
-    permit = reserve(
-        ledger,
-        Charge(
-            "drc",
-            registration.task.run_id,
-            registration.task.task_id,
-            registration.task.revision,
-            registration.attempt_id,
-            "initial",
-            "initial",
-            bound.sha256,
-        ),
-    )
-    evidence = check(
-        bound,
-        registration.preflight,
-        out / "checks",
-        permit=permit,
-        docker=registration.docker,
-    )
+    try:
+        permit = reserve(
+            ledger,
+            Charge(
+                "drc",
+                registration.task.run_id,
+                registration.task.task_id,
+                registration.task.revision,
+                registration.attempt_id,
+                "initial",
+                "initial",
+                bound.sha256,
+                batch_id=registration.task.batch_id,
+            ),
+        )
+        evidence = check(
+            bound,
+            registration.preflight,
+            out / "checks",
+            permit=permit,
+            docker=registration.docker,
+        )
+    finally:
+        _write_json(
+            initial_dir / "fees.json",
+            {
+                "balance": asdict(ledger.balance("drc")),
+                "events": [
+                    {**asdict(event), "timestamp": event.timestamp.isoformat()}
+                    for event in ledger.events
+                ],
+            },
+        )
     if evidence.status != "VERIFIED":
         raise ValueError(
             f"initial check unverified: {evidence.reason or 'missing report'}"
         )
+    if sorted(evidence.categories) != sorted(registration.catalog):
+        raise ValueError("initial report does not match the registered rule catalog")
     report_copy = initial_dir / "report.lyrdb"
     with report_copy.open("xb") as stream:
         stream.write(evidence.report.read_bytes())
@@ -929,22 +1003,7 @@ def prepare_repair_fixture(profile: Path, out: Path) -> RepairFixture:
     ):
         raise ValueError("copied report digest mismatch")
     parent_digest = layout_digest(layout)
-    rules = RepairRules(
-        top_cell=layout.top_cell,
-        dbu=layout.dbu,
-        layer=layout.layer,
-        datatype=layout.datatype,
-        roles=tuple(layout.objects),
-        fixed_roles=registration.fixed_roles,
-        editable_roles=registration.editable_roles,
-        base=MappingProxyType(dict(layout.objects)),
-        max_dx=registration.max_dx,
-        grid_step=registration.grid_step,
-        grid_origin=cast(tuple[int, int], registration.preflight.profile.grid_origin_dbu),
-        bounds=registration.bounds,
-        endpoints=registration.endpoints,
-        partitions=registration.partitions,
-    )
+    rules = registration.rules
     checks = inspect_layout(rules, parent_digest, layout)
     if checks.status != "PASSED":
         raise ValueError(f"initial hard checks failed: {checks.status}")
@@ -1055,55 +1114,65 @@ def prepare_repair_fixture(profile: Path, out: Path) -> RepairFixture:
         parent_digest=parent_digest,
         initial_balance=balance,
         initial_charges=charges,
+        ledger=ledger,
+        budget=registration.budget,
     )
 
 
 def pair_case_for(fixture: RepairFixture, target_id: str) -> PairCase:
     """Build an M15 draft case for one target pair inside the four-object fixture."""
-    item = fixture.target(target_id)
-    target = item.target
+    return _pair_case(
+        fixture.task, fixture.layout, fixture.rules, fixture.target(target_id).target,
+        fixture.profile_sha256, fixture.budget,
+    )
+
+
+def _pair_case(
+    task: Task, layout: RepairLayout, rules: RepairRules, target: Target,
+    profile_sha256: str, budget: Budget,
+) -> PairCase:
     left_role, right_role = target.object_roles
-    left = fixture.layout.objects[left_role]
-    right = fixture.layout.objects[right_role]
-    dx = -fixture.rules.grid_step
+    left = layout.objects[left_role]
+    right = layout.objects[right_role]
+    dx = -rules.grid_step
     declared_right = Rect(right.x0 - dx, right.y0, right.x1 - dx, right.y1)
     grid = Grid(
-        dbu_pm=round(fixture.layout.dbu * 1_000_000),
-        step=fixture.rules.grid_step,
-        origin_x=fixture.rules.grid_origin[0],
-        origin_y=fixture.rules.grid_origin[1],
+        dbu_pm=round(layout.dbu * 1_000_000),
+        step=rules.grid_step,
+        origin_x=rules.grid_origin[0],
+        origin_y=rules.grid_origin[1],
         rounding="exact",
     )
     profile = PairProfile(
-        cell_id=fixture.task.task_id,
+        cell_id=task.task_id,
         template_version="pair-v1",
         sampler_version="declared-v1",
         source="synthetic",
         source_license="fixture",
-        material_digest="ab" * 32,
+        material_digest=profile_sha256,
         grid=grid,
         rule_bundle="fixture",
-        top=fixture.layout.top_cell,
-        layer=fixture.layout.layer,
-        datatype=fixture.layout.datatype,
+        top=layout.top_cell,
+        layer=layout.layer,
+        datatype=layout.datatype,
         rule=target.rule,
         tolerance_dbu=target.tolerance_dbu,
         grant=Grant(
-            owner=fixture.layout.top_cell,
+            owner=layout.top_cell,
             definition="rect",
-            layer=fixture.layout.layer,
-            datatype=fixture.layout.datatype,
+            layer=layout.layer,
+            datatype=layout.datatype,
             action="translate_x",
             placements=("right_route",),
         ),
         partitions=("net-a", "net-b"),
-        bounds=fixture.rules.bounds,
-        max_dx=fixture.rules.max_dx,
-        budget=Budget(max_actions=1, max_drc=1, timeout_s=30),
+        bounds=rules.bounds,
+        max_dx=rules.max_dx,
+        budget=budget,
         allowed_incidental=(),
     )
     spec = PairSpec(
-        task=fixture.task,
+        task=task,
         profile=profile,
         left=left,
         right=declared_right,
