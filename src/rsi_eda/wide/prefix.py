@@ -1,11 +1,14 @@
 """Seal an ordered sequence of Wide batches before branching. No live pointer reads."""
 import json
 import os
+from collections import Counter
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from rsi_eda.actor.request import decode
+from rsi_eda.actor.session import Message, Request
 from rsi_eda.memory.binding import BindingRequest
 from rsi_eda.memory.request import canonical_digest
 from rsi_eda.memory.history import Pointer, load_commit, read_history
@@ -57,6 +60,29 @@ def _index(index: dict[str, str], path: Path, expected: str) -> None:
         raise ValueError(f"conflicting evidence: {path}")
 
 
+def _edit_decision(row: dict[str, Any]) -> None:
+    turn = row.get("decision") or {}
+    body = turn.get("request") or {}
+    asked = turn.get("decision") or {}
+    if (turn.get("outcome") != "ANSWERED" or turn.get("state") != "completed"
+            or asked.get("kind") != "edit" or body.get("phase") != "act"
+            or not body.get("messages") or not row.get("action")):
+        raise ValueError("missing edit decision")
+    request = Request(frozen=turn["frozen"], phase="act", grammar=body.get("grammar"),
+                      messages=tuple(Message(**m) for m in body["messages"]))
+    visible = json.loads(request.messages[-1].content)
+    choice = decode(json.loads(turn["response"]), "act")
+    completed = [e["request"] for e in row["events"] if e["state"] == "completed"]
+    if (not choice.program or choice.kind != "edit" or choice.program.source != asked["program"]["source"]
+            or visible["task_id"] != row["task_id"] or visible["parent"] != row["action"]["parent"]
+            or body["digest"] != request.digest or not any(
+                c["resource"] == "api" and c["event_id"] == turn["event_id"]
+                and c["purpose"] == "wide-act" and c["input_digest"] == request.digest for c in completed)
+            or not any(c["resource"] == "program" and c["input_digest"] ==
+                       sha256(asked["program"]["source"].encode()).hexdigest() for c in completed)):
+        raise ValueError("edit decision mismatch")
+
+
 def _batch(decision: WideDecision, index: dict[str, str]) -> dict[str, Any]:
     samples = []
     visible = []
@@ -74,6 +100,8 @@ def _batch(decision: WideDecision, index: dict[str, str]) -> dict[str, Any]:
             if placement["split"] != "development" or placement["key"]["digest"] != step.signature:
                 raise ValueError(f"sample mismatch: {task.task_id}")
             samples.append(dict(placement, task_id=task.task_id))
+        if row["status"] in {"SIMULATED_PASS", "REJECTED"} or row.get("action"):
+            _edit_decision(row)
         visible.append({k: row[k] for k in ("task_id", "status", "observations", "query", "decision",
                                               "action", "verdict", "events", "spent", "provider_usage")
                         if k in row})
@@ -106,6 +134,7 @@ def _settled_commit(d: WideDecision, store: ObjectStore, index: dict[str, str]) 
                 or sealed["inputs"] != [task.archive.digest, task.steps[-1].signature]):
             raise ValueError(f"settlement binding: {task.task_id}")
         _index(index, proof.path, proof.digest)
+        _index(index, intent.with_suffix(".closed"), canonical_digest(dict(terminal=proof.digest)))
         _index(index, intent, terminal["intent"])
         envelope = json.loads(read_proof(intent, terminal["intent"]))
         started = intent.with_suffix(".started")
@@ -122,10 +151,12 @@ def _settled_commit(d: WideDecision, store: ObjectStore, index: dict[str, str]) 
                 raise ValueError("invalid early settlement")
             continue
         path = f"audit/settlements/{receipt.event_id}.json"
-        raw = store.read_path(path)
-        _index(index, store.root / path, sha256(raw).hexdigest())
-        audit = json.loads(raw)
-        if (any(value != sealed[k] for k, value in audit["sealed_task"].items())
+        pinned = terminal["evidence"].get(str(store.root / path))
+        if not pinned:
+            raise ValueError("missing original settlement audit")
+        audit = json.loads(read_proof(store.root / path, pinned))
+        required = ("task_id", "run_id", "revision", "origin", "split", "sealed", "evidence")
+        if (audit["sealed_task"] != {key: sealed[key] for key in required}
                 or audit["event_id"] != receipt.event_id or audit["request_digest"] != receipt.request_digest
                 or audit["original_base"] != plan.previous.commit):
             raise ValueError(f"settlement identity: {task.task_id}")
@@ -148,12 +179,47 @@ def _verify_index(index: dict[str, str]) -> None:
         read_proof(path, digest)
 
 
+def _balance(d: WideDecision, previous: dict[str, int] | None) -> dict[str, int]:
+    plan = d.report.plan
+    start, end = asdict(plan.remaining), asdict(d.remaining)
+    if (previous is not None and previous != start) or start.keys() != end.keys():
+        raise ValueError("discontinuous Wide budget")
+    used: Counter[str] = Counter()
+    held: Counter[str] = Counter()
+    for task, pick, calls in zip(d.report.tasks, plan.selected, d.settlement.calls, strict=True):
+        actual: Counter[str] = Counter()
+        for step in task.steps:
+            charges = Counter(c.purpose for c in step.charges)
+            if (step.cost.initial != charges["initial"] or step.cost.baseline != charges["baseline"]
+                    or step.cost.generation != int(step.attempt_id == 0)):
+                raise ValueError("admission budget mismatch")
+            actual.update(asdict(step.cost))
+        actual["settlement"] = calls
+        actual["candidate"] = task.spent.get("drc", 0) - actual["baseline"] - actual["initial"]
+        for key, amount in task.spent.items():
+            if (key not in {"drc", "api", "program", "measure", "preview", "sanity"}
+                    or type(amount) is not int or amount < 0):
+                raise ValueError("invalid worker budget field")
+            if key != "drc":
+                actual[key] = amount
+        reserved = asdict(pick.reserved)
+        if any(n < 0 or n > reserved.get(k, 0) for k, n in actual.items()):
+            raise ValueError(f"task exceeds budget: {task.task_id}")
+        used.update(actual)
+        held.update(reserved)
+    if (held != Counter(asdict(plan.reserved)) or any(n > start.get(k, 0) for k, n in held.items())
+            or any(start[k] - used[k] != end[k] for k in start)):
+        raise ValueError("inconsistent Wide budget")
+    return end
+
+
 def seal_prefix(ref: Path, decisions: tuple[WideDecision, ...], store: ObjectStore,
                 registry: FactRegistry) -> Prefix:
     if not decisions or decisions[-1].open_next:
         raise ValueError("unfinished Wide phase")
     index: dict[str, str] = {}
     progress = Progress()
+    balance = None
     commit = decisions[0].report.plan.previous.commit
     for number, decision in enumerate(decisions):
         if (decision.prior != progress or (number and not decisions[number-1].open_next)
@@ -164,6 +230,7 @@ def seal_prefix(ref: Path, decisions: tuple[WideDecision, ...], store: ObjectSto
                              suggestion=decision.suggestion)
         if checked != decision:
             raise ValueError("inconsistent Wide decision")
+        balance = _balance(decision, balance)
         progress = decision.history
         commit = _settled_commit(decision, store, index)
     batches = [_batch(decision, index) for decision in decisions]
