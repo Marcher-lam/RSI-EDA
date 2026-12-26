@@ -159,7 +159,9 @@ class ControlledParser:
         return str(json.dumps(violation, sort_keys=True))
 
 
-def _original_gds(path: Path) -> str:
+def _original_gds(
+    path: Path, *, extra_path: bool = False, mirror: bool = False
+) -> str:
     layout = db.Layout()
     layout.dbu = 0.00025
     via = layout.create_cell("VIA_V1")
@@ -167,7 +169,11 @@ def _original_gds(path: Path) -> str:
     layer = layout.layer(20, 0)
     via.shapes(layer).insert(db.Box(0, 0, 20, 20))
     top.shapes(layer).insert(db.Box(0, 0, 100, 20))
-    top.insert(db.CellInstArray(via.cell_index(), db.Trans(0, False, db.Vector(50, 0))))
+    if extra_path:
+        top.shapes(layer).insert(
+            db.Path([db.Point(200, 80), db.Point(240, 190)], 4)
+        )
+    top.insert(db.CellInstArray(via.cell_index(), db.Trans(0, mirror, db.Vector(50, 0))))
     layout.write(str(path))
     raw = bytearray(path.read_bytes())
     marker = raw.find(b"\x00\x1c\x01\x02")
@@ -177,11 +183,19 @@ def _original_gds(path: Path) -> str:
     return sha256(bytes(raw)).hexdigest()
 
 
-def _bench(root: Path, *, golden_json: str) -> tuple[Path, str]:
+def _bench(
+    root: Path,
+    *,
+    golden_json: str,
+    extra_path: bool = False,
+    mirror: bool = False,
+) -> tuple[Path, str]:
     root.mkdir(parents=True, exist_ok=True)
     original = root / "testcase/asap7/block/gds/Block2.gds"
     original.parent.mkdir(parents=True, exist_ok=True)
-    original_digest = _original_gds(original)
+    original_digest = _original_gds(
+        original, extra_path=extra_path, mirror=mirror
+    )
     content = {
         "testcase/asap7/asap7.lydrc": _DECK,
         "testcase/asap7/block/layout_script/Block2.py": SOURCE.encode(),
@@ -371,3 +385,38 @@ def test_dac_roundtrip_shift(tmp_path: Path) -> None:
     assert no_key.status == "MISMATCH"
     assert "cannot map" in no_key.reason
     assert not (tmp_path / "no-key" / "cal" / "calibration.json").exists()
+
+
+def test_dac_roundtrip_structure_extras(tmp_path: Path) -> None:
+    parser = ControlledParser()
+    raw = _raw_xml([("M1.S.1", [_poly_um(4000, 4000, 8000, 8000)])])
+    golden_json = _parse_raw_text(parser, raw, tmp_path, "golden-source")
+
+    for name, extra in (
+        ("path", {"extra_path": True}),
+        ("mirror", {"mirror": True}),
+    ):
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        bench, original_digest = _bench(
+            case_dir / "bench", golden_json=golden_json, **extra
+        )
+        assets = inventory(bench, _CASE)
+        profile = _profile(
+            case_dir,
+            parser,
+            original_raw=raw,
+            candidate_raw=raw,
+            original_digest=original_digest,
+        )
+        (case_dir / "golden.lyrpt").write_text(raw)
+        calibration = calibrate_case(
+            assets, profile, RoundtripPolicy(required_rules=("M1.S.1",))
+        )
+        assert calibration.status == "MISMATCH", name
+        assert calibration.calibration_id is None
+        assert any(
+            "shapes differ" in item or "instances differ" in item
+            for item in calibration.differences
+        ), (name, calibration.differences)
+        assert not (case_dir / "cal" / "calibration.json").exists()
