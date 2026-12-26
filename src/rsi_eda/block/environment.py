@@ -95,7 +95,14 @@ def check_install(
         issues.append(f"mismatch.install_roots@{phase}")
     if not _same_path(measured.fixed_install, str(assets.root)):
         issues.append(f"mismatch.install_root@{phase}")
-    if measured.fixed_deck_sha256 != assets.entries["deck"].sha256:
+    if not _same_path(measured.benchmark_arg, expected.benchmark_arg):
+        issues.append(f"mismatch.install_roots@{phase}")
+    if not _same_path(measured.fixed_install, expected.fixed_install):
+        issues.append(f"mismatch.install_root@{phase}")
+    if (
+        measured.fixed_deck_sha256 != expected.fixed_deck_sha256
+        or measured.fixed_deck_sha256 != assets.entries["deck"].sha256
+    ):
         issues.append(f"mismatch.deck_sha256@{phase}")
 
     if phase == "after":

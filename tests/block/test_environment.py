@@ -119,3 +119,18 @@ def test_dac_tag_drift(tmp_path: Path) -> None:
     assert deck.phase == "after"
     assert not deck.valid
     assert any("deck_sha256" in issue and "@after" in issue for issue in deck.issues)
+
+    # The registered deck digest stays authoritative even when the measured
+    # value and the re-inventoried manifest agree on the changed bytes.
+    (root / "testcase/asap7/asap7.lydrc").write_bytes(b"changed-deck")
+    refreshed = inventory(root, _CASE)
+    new_digest = sha256(b"changed-deck").hexdigest()
+    assert refreshed.entries["deck"].sha256 == new_digest
+    changed = replace(before, fixed_deck_sha256=new_digest)
+    profile = replace(base, measured={**base.measured, "B:before": changed})
+    registered = check_install(refreshed, profile, "B", "before")
+    assert registered.phase == "before"
+    assert not registered.valid
+    assert any(
+        "deck_sha256" in issue and "@before" in issue for issue in registered.issues
+    )
