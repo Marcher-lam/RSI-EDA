@@ -413,3 +413,41 @@ def test_wide_reject_false_new_location(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="location|G2"):
         run_wide(batch, store, policy=policy, output=output, expected_digest=digest(batch), workers=2)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("change", [{"submit": True}, {"references": ["unseen"]},
+                                    {"submit": 0}, {"reason": "different"}, {"part": "stop"}])
+def test_wide_reject_conflicting_decision(tmp_path: Path, change: dict[str, object]) -> None:
+    from unittest.mock import patch
+    from rsi_eda.memory.learn import propose
+    from rsi_eda.wide import settlement
+
+    batch, store, policy = recording(tmp_path)
+    first, second = batch.tasks
+    path = second.archive.path
+    row = json.loads(path.read_bytes())
+    response = row["decision"]["response"]
+    row["decision"]["decision"].update(change)
+    second = replace(second, archive=replace(second.archive, digest=seal(path, row)))
+    assert json.loads(path.read_bytes())["decision"]["response"] == response
+    resealed = replace(batch, tasks=(first, second))
+    output = tmp_path / "untrusted"
+    with patch.object(settlement, "propose", wraps=propose) as learn:
+        with pytest.raises(ValueError, match="decision"):
+            run_wide(resealed, store, policy=policy, output=output, expected_digest=digest(resealed), workers=2)
+        learn.assert_not_called()
+    assert not output.exists()
+
+
+def test_wide_accept_explicit_decision_defaults(tmp_path: Path) -> None:
+    batch, store, policy = recording(tmp_path)
+    first, second = batch.tasks
+    path = second.archive.path
+    row = json.loads(path.read_bytes())
+    row["decision"]["decision"].update(part=None, reason="", submit=False, references=[])
+    second = replace(second, archive=replace(second.archive, digest=seal(path, row)))
+    batch = replace(batch, tasks=(first, second))
+    result = run_wide(batch, store, policy=policy, output=tmp_path / "complete",
+                      expected_digest=digest(batch), workers=2)
+    assert result.decision.settlement.calls == (1, 1)
+    assert result.prefix.state["batches"][0]["decisions"][1]["decision"] == row["decision"]

@@ -142,15 +142,20 @@ def _ledger(row: dict[str, Any], gate: GatePolicy) -> None:
     request = Request(frozen="fixture", phase="act", messages=(message,))
     expected = dict(phase=request.phase, digest=request.digest, messages=[asdict(message)])
     decision = turn["decision"]
-    source = decision["program"]["source"]
     response = json.loads(turn["response"])
     choice = decode(response, "act")
     if (turn["outcome"] != "ANSWERED" or turn["state"] != "completed"
             or turn["frozen"] != request.frozen or body != expected
-            or choice.kind != "edit" or decision["kind"] != "edit"
-            or choice.references or choice.submit or not choice.program or choice.program.source != source
-            or response["edit"] != decision["program"]["basis"]):
+            or choice.kind != "edit" or choice.references or choice.submit or not choice.program
+            or not isinstance(decision, dict)):
         raise ValueError("unbound recorded decision")
+    # Compact recordings omit the empty fields. Never infer a value from the saved decision.
+    source = choice.program.source
+    parsed = dict(kind=choice.kind, part=choice.part, reason=choice.reason, submit=choice.submit,
+                  references=list(choice.references), program=dict(source=source, basis=response["edit"]))
+    saved = {"part": None, "reason": "", "submit": False, "references": [], **decision}
+    if _encode(saved) != _encode(parsed):
+        raise ValueError("saved decision contradicts recorded response")
     basis = choice.program.basis
     if (not basis or basis.target not in {f"{t.rule}@{t.key}" for t in gate.targets}
             or row["action"]["role"] + ".delta" not in basis.parameters):
