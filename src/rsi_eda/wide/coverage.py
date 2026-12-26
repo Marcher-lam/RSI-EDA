@@ -1,14 +1,20 @@
 """Read immutable W09/W10 envelopes in planned order, without running a worker."""
 import json
+import re
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from rsi_eda.actor.request import decode
+from rsi_eda.actor.session import Message, Request
+from rsi_eda.gates.g2 import Policy, judge
+from rsi_eda.gates.locations import Location
+from rsi_eda.runtime.binding import ActionRecord, MarkerFact, Verification
 from rsi_eda.runtime.budget import Charge
 from rsi_eda.wide.allocation import BatchPlan, Funds, Pick
-from rsi_eda.wide.workers import TaskArchive
+from rsi_eda.wide.workers import TaskArchive, archive_locations
 
 
 def read_proof(path: Path, expected: str) -> bytes:
@@ -152,6 +158,122 @@ class CoverageReport:
         return sum(s.status == "UNVERIFIED" for t in self.tasks for s in t.steps)
 
 
+_FINISHED = (["denied"], ["reserved", "cancelled"], ["reserved", "charged", "not_started"],
+             ["reserved", "charged", "started", "completed"], ["reserved", "charged", "started", "failed"])
+
+
+def _events(row: dict[str, Any], source: dict[str, Any], steps: list[Attempt],
+            batch: str) -> dict[Charge, list[str]]:
+    original = [c for step in steps for c in step.charges]
+    origin = Charge(**source["slot"]["binding"]["charge"])
+    identity = (origin.run_id, batch, row["task_id"])
+    states: dict[Charge, list[str]] = {}
+    charged = []
+    for event in row["events"]:
+        request = Charge(**event["request"])
+        states.setdefault(request, []).append(event["state"])
+        if event["state"] == "charged":
+            charged.append(request)
+    last = steps[-1]
+    if (not origin.run_id or not batch or len({c.event_id for c in states}) != len(states)
+            or any((c.run_id, c.batch_id, c.task_id) != identity or not c.event_id
+                   for c in [origin, *original, *states])
+            or any(sequence not in _FINISHED for sequence in states.values())
+            or any((c.revision, c.attempt_id) != (last.revision, last.attempt_id)
+                   for c in states if c not in original and c.purpose not in ("initial", "baseline"))):
+        raise ValueError("incomplete or foreign worker event")
+    # Non-isolated W10 has no worker ledger when admission fails.
+    if not states and last.status != "ADMITTED":
+        charged = original
+    if (charged[:len(original)] != original or Counter(c.resource for c in charged) != Counter(row["spent"])
+            or any(c.resource == "drc" and c.purpose in ("initial", "baseline") for c in charged[len(original):])):
+        raise ValueError("admission event or charge mismatch")
+    return states
+
+
+def _stop(row: dict[str, Any], states: dict[Charge, list[str]]) -> None:
+    decision = row.get("decision") or {}
+    body = decision.get("request") or {}
+    if (decision.get("outcome") != "ANSWERED" or decision.get("state") != "completed"
+            or body.get("phase") != "act" or not body.get("messages") or row.get("candidate")
+            or any(c.purpose.startswith("candidate-") for c in states)):
+        raise ValueError("missing or contradictory stop decision")
+    request = Request(frozen=decision["frozen"], phase="act", grammar=body.get("grammar"),
+                      messages=tuple(Message(**m) for m in body["messages"]))
+    shown = json.loads(request.messages[-1].content)
+    stop = decode(json.loads(decision["response"]), "act")
+    asked = decision.get("decision") or {}
+    if (stop.kind != "stop" or asked.get("kind") != "stop" or asked.get("reason") != stop.reason
+            or shown.get("task_id") != row["task_id"] or shown.get("mode") != "wide"
+            or body["digest"] != request.digest or not any(
+                c.resource == "api" and c.purpose == "wide-act" and c.event_id == decision["event_id"]
+                and c.input_digest == request.digest and seq[-1] == "completed" for c, seq in states.items())):
+        raise ValueError("unbound stop decision")
+
+
+def _marker_key(raw: str) -> str:
+    # Same undirected spacing pair as the sealed W16/W17 observation.
+    edges = re.findall(r"\((-?\d+),(-?\d+);(-?\d+),(-?\d+)\)", raw)
+    if len(edges) != 2:
+        raise ValueError("invalid candidate marker")
+    return repr(sorted(tuple(sorted(((int(x), int(y)), (int(u), int(v))))) for x, y, u, v in edges))
+
+
+def _success(row: dict[str, Any], source: dict[str, Any], states: dict[Charge, list[str]]) -> bool:
+    if not all(row.get(k) for k in ("candidate", "verification", "action", "verdict")):
+        raise ValueError("missing candidate")
+    candidate = row["candidate"]
+    charge = Charge(**candidate["charge"])
+    parent = source["ready"]["parent"]
+    before = parent["report"]
+    action = row["action"]
+    proof = row["artifacts"]
+    if (charge.resource != "drc" or charge.input_digest != candidate["gds_sha256"]
+            or charge.purpose != f"candidate-{action['number']}-{action['parent']}"
+            or states.get(charge, []) != _FINISHED[3] or action["parent"] != before["gds_sha256"]
+            or any(proof.get(candidate[k]) != candidate[k + "_sha256"] for k in ("report", "gds"))):
+        raise ValueError("unbound or unfinished candidate")
+    read_proof(Path(candidate["gds"]), candidate["gds_sha256"])
+    path = Path(candidate["report"])
+    report = json.loads(read_proof(path, candidate["report_sha256"]))
+    events = path.with_name("events.json")
+    if json.loads(read_proof(events, proof.get(str(events), ""))) != [
+            e for e in row["events"] if e["request"] == candidate["charge"]]:
+        raise ValueError("candidate event mismatch")
+    path = path.with_name("verification.json")
+    saved = json.loads(read_proof(path, proof.get(str(path), "")))
+    raw = row["verification"]
+    act = ActionRecord(**saved["action"])
+    policy = parent["policy"]
+    rule, = report["rules"]
+    if (raw["status"] != "VERIFIED" or raw["verification_id"] != candidate["report_sha256"]
+            or raw["candidate_facts"] != [asdict(MarkerFact(rule["name"], _marker_key(m), 1))
+                                          for m in report["markers"]]
+            or report["charge"] != asdict(charge) or report["scope"] != "full" or report["exit_code"] != 0
+            or report["gds"] != charge.input_digest or report["after_sha256"] != charge.input_digest
+            or report["markers"] != candidate["markers"] or raw != saved["verification"]
+            or policy != saved["policy"] or act.inputs != json.dumps(action, sort_keys=True)
+            or act.parent_digest != action["parent"] or act.sha256 != raw["action_sha256"]
+            or act.revision != raw["revision"] or act.revision != sha256(act.inputs.encode()).hexdigest()
+            or raw["candidate_digest"] != charge.input_digest or raw["parent_digest"] != action["parent"]
+            or raw["parent_gds_sha256"] != before["gds_sha256"]
+            or raw["parent_report_sha256"] != before["report_sha256"]
+            or raw["candidate_path"] != candidate["gds"] or raw["report_path"] != candidate["report"]
+            or raw["report_sha256"] != candidate["report_sha256"]):
+        raise ValueError("candidate proof mismatch")
+    facts = {k: tuple(MarkerFact(**f) for f in raw[k]) for k in ("parent_facts", "candidate_facts")}
+    assigned = policy["assigned"]
+    gate = Policy(policy["strategy"], tuple(Location(**x) for x in policy["targets"]),
+                  None if assigned is None else tuple(Location(**x) for x in assigned))
+    result = judge(Verification(**{**raw, **facts}), gate)
+    expected = asdict(replace(result, delta=None))
+    if result.delta:
+        expected["delta"] = {name: archive_locations(items) for name, items in vars(result.delta).items()}
+    if not result.advance or json.loads(json.dumps(expected)) != row["verdict"]:
+        raise ValueError("candidate verdict mismatch")
+    return result.task_complete
+
+
 def _facts(plan: BatchPlan, pick: Pick, archive: TaskArchive) -> TaskFacts:
     row = read_archive(archive)
     raw = row["steps"]
@@ -189,26 +311,9 @@ def _facts(plan: BatchPlan, pick: Pick, archive: TaskArchive) -> TaskFacts:
     if (source["steps"] != raw or source["slot"]["pick"] != json.loads(json.dumps(asdict(pick)))
             or source["plan"] != json.loads(json.dumps(asdict(plan)))):
         raise ValueError("unbound task or plan")
-    original = [c for step in steps for c in step.charges]
-    events: list[Charge] = []
-    for event in row["events"]:
-        request = Charge(**event["request"])
-        if request.task_id != archive.task_id:
-            raise ValueError("foreign ledger event")
-        if event["state"] == "charged":
-            if request in events or (len(events) >= len(original) and (
-                    request.revision != last.revision or request.attempt_id != last.attempt_id)):
-                raise ValueError("duplicate or stale worker event")
-            events.append(request)
-        if event["state"] in {"started", "completed", "failed", "not_started"} and request not in events:
-            raise ValueError("unfunded event")
-    if (events or last.status == "ADMITTED") and events[:len(original)] != original:
-        raise ValueError("admission event mismatch")
-    costs = Counter(c.resource for c in events)
-    if not events and last.status != "ADMITTED":
-        costs.update(c.resource for step in steps for c in step.charges)
-    if costs != Counter(row["spent"]):
-        raise ValueError("wrong task costs")
+    states = _events(row, source, steps, plan.policy.batch_id)
+    if archive.status == "STOPPED":
+        _stop(row, states)
     admitted = last.status == "ADMITTED"
     if admitted != ("ready" in source):
         raise ValueError("inconsistent admission")
@@ -217,7 +322,9 @@ def _facts(plan: BatchPlan, pick: Pick, archive: TaskArchive) -> TaskFacts:
         raise ValueError("missing family")
     sent = any(e["state"] == "started" and e["request"]["resource"] == "drc"
                and e["request"]["purpose"].startswith("candidate") for e in row["events"])
-    complete = archive.status == "SIMULATED_PASS" and row["verdict"]["task_complete"] is True
+    if archive.status == "SIMULATED_PASS" and (not admitted or not sent):
+        raise ValueError("candidate not sent")
+    complete = archive.status == "SIMULATED_PASS" and _success(row, source, states)
     reference = row.get("reference_passed")
     if reference is not None and type(reference) is not bool:
         raise ValueError("invalid reference outcome")

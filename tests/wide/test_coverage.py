@@ -1,5 +1,6 @@
 """Deterministic, synthetic W09/W10 envelopes. No tool or Actor execution."""
 import json
+from collections import Counter
 from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
@@ -7,7 +8,9 @@ from typing import Any
 
 import pytest
 
+from rsi_eda.actor.session import Message, Request
 from rsi_eda.gates.g1 import Admission, GoalResult, Status
+from rsi_eda.runtime.binding import ActionRecord
 from rsi_eda.runtime.budget import Charge
 from rsi_eda.wide.admission import Step
 from rsi_eda.wide.allocation import BatchPlan, Funds
@@ -35,23 +38,81 @@ def stage(task: str, revision: int, status: Status = "ADMITTED", attempt: int = 
                 Funds(generation=int(not attempt), initial=1), result, (charge,))
 
 
+def _success(root: Path, initial: Charge, extra: dict[str, Any], source: dict[str, Any],
+             artifacts: dict[str, str]) -> Charge:
+    parent = initial.input_digest
+    assert parent
+    action = dict(parent=parent, number=1, role="edge", kind="translate_x", delta=4)
+    name = "candidate-1-" + parent
+    gds, report = root / name / "layout.gds", root / name / "report.json"
+    digest = seal(gds, {"controlled": initial.task_id})
+    charge = replace(initial, purpose=name, input_digest=digest, event_id=initial.event_id + "/trial")
+    report_id = seal(report, dict(scope="full", charge=asdict(charge), exit_code=0, markers=[], rules=[dict(name="gap")],
+                                  gds=digest, after_sha256=digest))
+    body = json.dumps(action, sort_keys=True)
+    act = ActionRecord(parent, sha256(body.encode()).hexdigest(), body)
+    target = dict(rule="gap", key="old")
+    policy = dict(strategy="target_strict", targets=[target], assigned=None)
+    source["ready"]["parent"] = dict(policy=policy, report=dict(gds_sha256=parent, report_sha256=parent))
+    verification = dict(status="VERIFIED", reason="", parent_digest=parent, parent_gds_sha256=parent,
+                        parent_report_sha256=parent, candidate_digest=digest, candidate_path=str(gds),
+                        report_path=str(report), report_sha256=report_id, verification_id=report_id,
+                        action_sha256=act.sha256, revision=act.revision, hard_status="PASSED",
+                        parent_facts=[dict(target, multiplicity=1)], candidate_facts=[])
+    path = report.with_name("verification.json")
+    artifacts[str(path)] = seal(path, dict(action=asdict(act), verification=verification, policy=policy))
+    artifacts.update({str(gds): digest, str(report): report_id})
+    candidate = dict(gds=str(gds), gds_sha256=digest, report=str(report), report_sha256=report_id,
+                     charge=asdict(charge), markers=[])
+    verdict = dict(decision="ADVANCE", reason="target_removed", strategy="target_strict", task_complete=True,
+                   delta=dict(removed=[dict(target, count=1)], added=[], retained=[]), removed=1, added=0,
+                   retained=0, residual=[], target_status=[[target, 0]], assigned_status=[[target, 0]])
+    extra.update(candidate=candidate, action=action, verification=verification, verdict=verdict)
+    return charge
+
+
 def archived(root: Path, plan: BatchPlan, index: int, steps: tuple[Step, ...],
              family: str = "shared", status: str = "STOPPED", **extra: Any) -> TaskArchive:
     pick = plan.selected[index]
     task = pick.seed.task_id
     folder = root / task
+    batch = plan.policy.batch_id
+    steps = tuple(replace(s, charges=tuple(replace(c, batch_id=batch, input_digest=s.input_digest)
+                                             for c in s.charges)) for s in steps)
     last = steps[-1]
+    origin = steps[0].charges[0]
     admission = folder / f"admission-v{last.revision}-t{last.attempt_id}.json"
     values = [asdict(s) for s in steps]
-    source: dict[str, Any] = dict(plan=asdict(plan), slot=dict(pick=asdict(pick)), steps=values)
+    source: dict[str, Any] = dict(plan=asdict(plan), slot=dict(pick=asdict(pick), binding=dict(charge=asdict(origin))), steps=values)
     if last.result.status == "ADMITTED":
         source["ready"] = dict(sample=dict(placement=dict(family_id=family)))
-    events = [dict(state="charged", request=asdict(c)) for s in steps for c in s.charges]
+    calls = [c for s in steps for c in s.charges]
     archive = folder / "worker/archive.json"
-    data = dict(mode="wide", task_id=task, status=status, accepted=False,
+    artifacts: dict[str, str] = {}
+    if status == "SIMULATED_PASS":
+        calls.append(_success(archive.parent, calls[-1], extra, source, artifacts))
+    if status == "STOPPED":
+        message = Message(role="user", content=json.dumps(dict(mode="wide", task_id=task, parent=last.input_digest)))
+        request = Request(frozen="fixture", phase="act", messages=(message,))
+        api = replace(calls[-1], resource="api", purpose="wide-act", event_id=task + "/act",
+                      input_digest=request.digest)
+        calls.append(api)
+        extra["decision"] = dict(outcome="ANSWERED", state="completed", event_id=api.event_id, frozen=request.frozen,
+                                 response=json.dumps({"stop": "done"}), decision=dict(kind="stop", reason="done"),
+                                 request=dict(digest=request.digest, phase="act", messages=[asdict(message)]))
+    if "events" in extra:
+        calls.extend(replace(Charge(**e["request"]), batch_id=batch)
+                     for e in extra.pop("events") if e["request"]["resource"] != "drc")
+    events = [dict(state=state, request=asdict(c)) for c in calls
+              for state in ("reserved", "charged", "started", "completed")]
+    data: dict[str, Any] = dict(mode="wide", task_id=task, status=status, accepted=False,
                 commit=plan.previous.commit, snapshot=plan.previous.snapshot_digest, steps=values,
                 artifacts={str(admission): seal(admission, source)}, events=events,
-                spent={"drc": len(events)})
+                spent=dict(Counter(c.resource for c in calls)))
+    if status == "SIMULATED_PASS":
+        events_path = Path(extra["candidate"]["report"]).with_name("events.json")
+        artifacts[str(events_path)] = seal(events_path, events[-4:])
+    data["artifacts"].update(artifacts)
     data.update(extra)
     return TaskArchive(task, status, archive, seal(archive, data))
 
@@ -144,3 +205,66 @@ def test_no_goals_still_counts_registered_target(tmp_path: Path) -> None:
     report = summarize_batch(plan, (row, b))
     assert report.cells[0].targets == ((a.task_id, plan.selected[0].cell.cell_id),)
     assert report.target_hit == 0.5
+
+
+@pytest.mark.parametrize("fault", ["batch_id", "run_id", "dangling", "unordered", "missing_stop"])
+def test_complete_worker_identity(tmp_path: Path, fault: str) -> None:
+    plan, (a, b) = pair(tmp_path)
+    row = json.loads(a.path.read_bytes())
+    if fault == "missing_stop":
+        row.pop("decision", None)
+    elif fault == "dangling":
+        row["events"] = [e for e in row["events"] if e["state"] != "completed"]
+    elif fault == "unordered":
+        row["events"].reverse()
+    else:
+        worker = dict(row["events"][0]["request"], resource="measure", event_id="survey", purpose="check")
+        worker[fault] = "other"
+        row["events"].extend(dict(state=s, request=worker) for s in ("reserved", "charged", "started", "completed"))
+        row["spent"]["measure"] = 1
+    with pytest.raises(ValueError, match="event|decision"):
+        summarize_batch(plan, (replace(a, digest=seal(a.path, row)), b))
+
+
+@pytest.mark.parametrize("fault", ["absent", "identity", "failed", "gds", "g2", "verification", "audit", "stale", "status", "id", "markers"])
+def test_success_requires_completed_candidate(tmp_path: Path, fault: str) -> None:
+    plan, (a, b) = pair(tmp_path)
+    ok = archived(tmp_path, plan, 0, (stage(a.task_id, 0),), status="SIMULATED_PASS",
+                  verdict=dict(task_complete=True))
+    row = json.loads(ok.path.read_bytes())
+    if fault == "absent":
+        row["events"] = row["events"][:4]
+        row["spent"] = {"drc": 1}
+    elif fault == "markers":
+        trial = row["candidate"]
+        p = Path(trial["report"])
+        trial["markers"] = ["(1,0;1,9) (3,9;3,0)"]
+        digest = seal(p, dict(json.loads(p.read_bytes()), markers=trial["markers"]))
+        trial["report_sha256"] = row["artifacts"][str(p)] = digest
+        row["verification"].update(report_sha256=digest, verification_id=digest)
+        p = p.with_name("verification.json")
+        row["artifacts"][str(p)] = seal(p, dict(json.loads(p.read_bytes()), verification=row["verification"]))
+    elif fault == "audit":
+        Path(row["candidate"]["report"]).with_name("events.json").write_bytes(b"[]")
+    elif fault == "stale":
+        row["events"].extend(dict(state=e["state"], request=dict(e["request"], attempt_id=7, event_id="foreign"))
+                             for e in row["events"][:4])
+        row["spent"]["drc"] += 1
+    elif fault in {"status", "id"}:
+        row["verification"]["status" if fault == "status" else "verification_id"] = "altered"
+        path = Path(row["candidate"]["report"]).with_name("verification.json")
+        proof = json.loads(path.read_bytes())
+        proof["verification"] = row["verification"]
+        row["artifacts"][str(path)] = seal(path, proof)
+    elif fault == "identity":
+        row["candidate"]["charge"]["event_id"] = "other"
+    elif fault == "failed":
+        row["events"][-1]["state"] = "failed"
+    elif fault == "gds":
+        Path(row["candidate"]["gds"]).write_bytes(b"replaced")
+    elif fault == "g2":
+        row["verdict"]["decision"] = "REJECTED"
+    else:
+        row["verification"]["candidate_digest"] = "0" * 64
+    with pytest.raises(ValueError, match="candidate|digest|verdict|event"):
+        summarize_batch(plan, (replace(ok, digest=seal(ok.path, row)), b))
