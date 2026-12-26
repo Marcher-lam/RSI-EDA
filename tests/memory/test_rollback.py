@@ -237,6 +237,26 @@ def test_rollback_commit(tmp_path: Path) -> None:
     assert committed.commit_id == c1.commit_id
     assert read_pointer(store).commit_id == settlement.commit_id
 
+    orphan_manifest = snapshot_manifest(
+        parent_snapshot_id=s1.snapshot_id, entries=[]
+    )
+    orphan_id = orphan_manifest["snapshot_id"]
+    assert isinstance(orphan_id, str)
+    orphan_ref = store.store(
+        ObjectIdentity("snapshot", orphan_id), manifest_bytes(orphan_manifest)
+    )
+    orphan_identity = RequestIdentity(
+        event_id="event-0004",
+        request_digest="d" * 64,
+        original_base=settlement.commit_id,
+    )
+    orphan = rollback(
+        store, orphan_identity, SnapshotRef(orphan_id, orphan_ref.sha256), _policy()
+    )
+    assert orphan.status == "REJECTED"
+    assert "history" in orphan.reason or "effective" in orphan.reason
+    assert read_pointer(store).commit_id == settlement.commit_id
+
 
 def test_rollback_tamper(tmp_path: Path) -> None:
     root, store, c1, s1, c2, s2, _ = _two_revisions(tmp_path)
