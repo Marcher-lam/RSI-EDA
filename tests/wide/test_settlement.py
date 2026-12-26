@@ -110,3 +110,69 @@ def test_explicitly_unsealed(tmp_path: Path) -> None:
     bad = replace(b, status="UNSEALED", digest="")
     assert not settlement.settle_batch(plan, (bad, a), pub, settlement.BatchLedger()).settled
     assert not seen
+
+
+def test_rejected_has_terminal_proof(tmp_path: Path) -> None:
+    plan, archives, pub = world(tmp_path, [])
+    denied = replace(pub, policy=replace(pub.policy, permits=()))
+    done = settlement.settle_batch(plan, archives, denied, settlement.BatchLedger())
+    assert done.settled and done.receipts[0].status == "DENIED"
+    assert len(done.proofs) == 2
+    assert done.proofs[0].path.is_file()
+
+
+def test_reused_slot_in_new_batch(tmp_path: Path) -> None:
+    plan, archives, pub = world(tmp_path, [])
+    first = settlement.settle_batch(plan, archives, pub, settlement.BatchLedger())
+    latest = read_pointer(pub.store)
+    updated = replace(plan, previous=replace(plan.previous, commit=latest.commit_id),
+                      policy=replace(plan.policy, batch_id="next"))
+    new = tuple(archived(tmp_path / "next", updated, i, (stage(p.seed.task_id, 0),),
+                         snapshot_id=latest.snapshot_id) for i, p in enumerate(updated.selected))
+    pub = replace(pub, request=replace(pub.request, expected_commit=latest.commit_id))
+    second = settlement.settle_batch(updated, new, pub, settlement.BatchLedger())
+    assert second.settled and first.receipts[0].event_id != second.receipts[0].event_id
+
+
+def test_nonterminal_sibling_blocks_all_learning(tmp_path: Path) -> None:
+    import pytest
+
+    seen: list[LearnContext] = []
+    plan, (b, a), pub = world(tmp_path, seen)
+    snapshot = pub.request.snapshot_ref
+    assert snapshot
+    running = archived(tmp_path, plan, 1, (stage(b.task_id, 0),), status="RUNNING",
+                       snapshot_id=snapshot.snapshot_id)
+    with pytest.raises(ValueError, match="terminal"):
+        settlement.settle_batch(plan, (a, running), pub, settlement.BatchLedger())
+    assert not seen
+
+
+def test_denied_restart_cannot_publish(tmp_path: Path) -> None:
+    plan, archives, pub = world(tmp_path, [])
+    blocked = replace(pub, policy=replace(pub.policy, permits=()))
+    settlement.settle_batch(plan, archives, blocked, settlement.BatchLedger())
+    pointer = read_pointer(pub.store)
+    again = settlement.settle_batch(plan, archives, pub, settlement.BatchLedger())
+    assert read_pointer(pub.store) == pointer
+    assert all(r.status == "DENIED" for r in again.receipts)
+
+
+def test_evidence_id_must_match_directory(tmp_path: Path) -> None:
+    from hashlib import sha256
+    from shutil import copytree
+
+    import pytest
+    from rsi_eda.memory.evidence import ArtifactRef, EvidenceRecord
+
+    plan, archives, pub = world(tmp_path, [])
+    ref = ArtifactRef("test.bin", sha256(b"test").hexdigest())
+    item = EvidenceRecord("evidence-00001", "controlled", "w-000001", 0, 0, "wide",
+                          "development", True, True, ref, replace(ref, path="c.bin"), None,
+                          "bundle", "translate", (1, 3), "dbu", "PASSED", "succeeded")
+    archive = pub.policy.archive
+    archive.seal(item, {"test.bin": b"test", "c.bin": b"test"})
+    copytree(archive.root / item.evidence_id, archive.root / "evidence-00002")
+    pub = replace(pub, evidence=((item.task_id, ("evidence-00002",)),))
+    with pytest.raises(ValueError, match="evidence"):
+        settlement.settle_batch(plan, archives, pub, settlement.BatchLedger())

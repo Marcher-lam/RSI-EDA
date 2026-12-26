@@ -1,12 +1,14 @@
 """Single-publisher Wide settlement."""
 import json
 import os
+from hashlib import sha256
 from pathlib import Path
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 from rsi_eda.memory.binding import BindingRequest, bind
 from rsi_eda.memory.commit import Settlement
+from rsi_eda.memory.history import read_history, read_pointer
 from rsi_eda.memory.learn import Claim, LearnBinding, LearnContext, Proposal, Proposer, ProposerDecision, SealedTask, propose
 from rsi_eda.memory.request import canonical_bytes, canonical_digest
 from rsi_eda.memory.objects import ObjectStore
@@ -28,11 +30,18 @@ class Publisher:
 
 
 @dataclass(frozen=True)
+class TerminalProof:
+    path: Path
+    digest: str
+
+
+@dataclass(frozen=True)
 class BatchSettlement:
     plan: BatchPlan
     archives: tuple[TaskArchive, ...]
     receipts: tuple[Settlement, ...]
     calls: tuple[int, ...]
+    proofs: tuple[TerminalProof, ...] = ()
 
     @property
     def settled(self) -> bool:
@@ -94,6 +103,9 @@ def _proposal(pub: Publisher, batch: str, task: SealedTask, binding: LearnBindin
         return result
 
     intent = propose(binding, task, once, budget)
+    # L99 includes the decision reason, but not batch_id, in the event identity.
+    # Scope the Runtime reason to the batch. Keep the original proposer reply intact.
+    intent = replace(intent, reason=json.dumps([batch, intent.reason], ensure_ascii=False))
     candidate = pub.revision(intent) if intent.admitted else None
     payload = dict(binding=expected, decision=cached, revision=canonical_digest(candidate))
     if revision_digest is None:
@@ -102,6 +114,29 @@ def _proposal(pub: Publisher, batch: str, task: SealedTask, binding: LearnBindin
         raise ValueError("revision builder changed during recovery")
     ledger.calls[task.task_id] = int(cached is not None)
     return SettlementProposal(intent, candidate)
+
+
+def receipt_identity(result: Settlement) -> dict[str, object]:
+    """L99 replay can change reason, attempt, and current base without a new effect."""
+    return dict(event=result.event_id, request=result.request_digest, commit=result.commit_id,
+                snapshot=result.snapshot_id, status=result.status)
+
+
+def _terminal(pub: Publisher, batch: str, sealed: SealedTask, binding: LearnBinding,
+              budget: int, result: Settlement, calls: int, evidence: dict[str, str]) -> TerminalProof:
+    key = canonical_digest((batch, sealed.run_id, sealed.task_id))
+    directory = pub.store.root / "audit" / "wide"
+    path = directory / (key + ".terminal")
+    identity = canonical_digest((sealed, binding, budget, pub.request.expected_commit))
+    # A replay changes the delivery flag. The original event and commit stay fixed.
+    data = dict(batch=batch, task=sealed, binding=identity, budget=budget, calls=calls,
+                receipt=receipt_identity(result), original=replace(result, replayed=False), evidence=evidence,
+                intent=sha256((directory / key).read_bytes()).hexdigest())
+    if not path.exists():
+        _write(path, data)
+    digest = canonical_digest(data)
+    read_proof(path, digest)
+    return TerminalProof(path, digest)
 
 
 def settle_batch(plan: BatchPlan, archives: tuple[TaskArchive, ...],
@@ -121,6 +156,12 @@ def settle_batch(plan: BatchPlan, archives: tuple[TaskArchive, ...],
         raise ValueError("wrong opening snapshot")
     view = tuple(json.dumps(dict(id=x.experience_id, revision=x.revision, guidance=asdict(x.guidance)),
                             sort_keys=True) for x in opening.entries)
+    for item in report.tasks:
+        valid = ({"STOPPED", "SIMULATED_PASS", "UNVERIFIED", "INVALID", "REJECTED"}
+                 if item.admitted else {"NOT_ADMITTED", "UNVERIFIED"})
+        if item.archive.status not in valid or read_archive(item.archive)["snapshot_id"] != opening.snapshot_id:
+            raise ValueError("invalid terminal status or task snapshot")
+    proofs = []
     receipts = []
     calls = []
     for facts, pick in zip(report.tasks, plan.selected):
@@ -142,23 +183,44 @@ def settle_batch(plan: BatchPlan, archives: tuple[TaskArchive, ...],
                             facts.archive.status, (facts.archive.digest, last.signature), actions,
                             dict(publisher.evidence).get(task, ()), facts.cell, (), ())
         intent = LearnBinding(task, last.revision, sealed.origin, sealed.split, plan.previous.snapshot_digest, view)
+        evidence = {}
         for ref in sealed.evidence:
             proof = publisher.policy.archive.load_record(ref)
-            if proof is None or (proof.run_id, proof.task_id, proof.revision, proof.attempt_id) != (
+            if proof is None or proof.evidence_id != ref or (proof.run_id, proof.task_id, proof.revision, proof.attempt_id) != (
                     run_id, task, last.revision, last.attempt_id):
                 raise ValueError("evidence belongs to another attempt")
+            directory = publisher.policy.archive.root / ref
+            record = directory / "record.json"
+            evidence[str(record)] = sha256(record.read_bytes()).hexdigest()
+            for artifact in (proof.input, proof.candidate, proof.report):
+                if artifact:
+                    raw = publisher.policy.archive.read_artifact(proof, artifact)
+                    if raw is None or sha256(raw).hexdigest() != artifact.sha256:
+                        raise ValueError("missing or corrupt settlement evidence")
+                    evidence[str(directory / artifact.path)] = artifact.sha256
         if task not in ledger.proposals:
             ledger.proposals[task] = _proposal(publisher, plan.policy.batch_id, sealed, intent,
                                                pick.reserved.settlement, ledger)
         candidate = ledger.proposals[task]
-        if task not in ledger.receipts:
-            result = settle_one(opening, sealed, candidate, publisher.store, publisher.policy)
-            if result.status not in PENDING:
-                ledger.receipts[task] = result
-        else:
+        token = canonical_digest((plan.policy.batch_id, run_id, task))
+        saved = publisher.store.root / "audit" / "wide" / (token + ".terminal")
+        if task in ledger.receipts:
             result = ledger.receipts[task]
+        elif saved.exists() or saved.is_symlink():
+            raw = publisher.store.read_path(f"audit/wide/{token}.terminal")
+            result = replace(Settlement(**json.loads(raw)["original"]), replayed=True)
+            if result.commit_id is not None:
+                history = read_history(publisher.store, read_pointer(publisher.store))
+                if not any((c.commit_id, c.event_id, c.request_digest) ==
+                           (result.commit_id, result.event_id, result.request_digest) for c in history.commits):
+                    raise ValueError("settlement missing from committed history")
+        else:
+            result = settle_one(opening, sealed, candidate, publisher.store, publisher.policy)
         receipts.append(result)
         calls.append(ledger.calls[task])
         if result.status in PENDING:
             break
-    return BatchSettlement(plan, ordered, tuple(receipts), tuple(calls))
+        proofs.append(_terminal(publisher, plan.policy.batch_id, sealed, intent, pick.reserved.settlement,
+                                result, ledger.calls[task], evidence))
+        ledger.receipts[task] = result
+    return BatchSettlement(plan, ordered, tuple(receipts), tuple(calls), tuple(proofs))
