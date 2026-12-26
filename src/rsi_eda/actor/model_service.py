@@ -111,6 +111,79 @@ class TransportReceipt:
     cleanup_failed: bool
 
 
+def _left(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("external deadline")
+    return remaining
+
+
+def _connect_until(conn: http.client.HTTPSConnection, deadline: float, fail: Callable[[], None]) -> None:
+    """Only connect in the helper. A late resolver can never send a request."""
+    def dial(address: tuple[str, int], timeout: float, source: object) -> socket.socket:
+        if address != (_FLASH_HOST, 443) or source is not None:
+            raise ValueError("external destination")
+        _left(deadline)
+        for family, kind, proto, _, target in socket.getaddrinfo(*address, 0, socket.SOCK_STREAM):
+            _left(deadline)
+            stream = socket.socket(family, kind, proto)
+            try:
+                stream.settimeout(_left(deadline))
+                stream.connect(target)
+                # HTTPSConnection wraps this socket immediately after dial.
+                stream.settimeout(_left(deadline))
+                return stream
+            except OSError:
+                stream.close()
+        _left(deadline)
+        raise ConnectionError("no reachable address")
+
+    # CPython's HTTPConnection uses this instance hook for the TCP leg.
+    setattr(conn, "_create_connection", dial)
+    finished = threading.Event()
+    errors: list[BaseException] = []
+
+    def connect() -> None:
+        try:
+            _left(deadline)
+            conn.connect()
+            _left(deadline)
+        except BaseException as exc:
+            fail()
+            errors.append(exc)
+            if time.monotonic() >= deadline:
+                conn.close()
+        finally:
+            finished.set()
+
+    threading.Thread(target=connect, daemon=True, name="flash-connect").start()
+    if not finished.wait(_left(deadline)):
+        raise TimeoutError("external connection deadline")
+    if errors:
+        raise errors[0]
+
+
+FLASH_INPUT_LIMIT = 16_384
+
+
+class DispatchGate:
+    """A batch shares only this bit. Entering POST commits one request to launch."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._failed = False
+
+    def fail(self) -> None:
+        with self._lock:
+            self._failed = True
+
+    def admit(self, deadline: float) -> None:
+        with self._lock:
+            _left(deadline)
+            if self._failed:
+                raise ConnectionError("batch closed before launch")
+
+
 class _ChatService:
     """One operator-approved request. The driver verifies assets and consumes the run slot."""
 
@@ -121,6 +194,8 @@ class _ChatService:
         self._task: str | None = None
         self._guard = threading.Lock()
         self._used = False
+        self._gate = DispatchGate()
+        self._input_limit: int | None = None
         self.started = False
         self.usage: dict[str, int] = {}
         self.received: str | None = None
@@ -145,11 +220,15 @@ class _ChatService:
 
     def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
         started_at = time.monotonic()
+        if not timeout or timeout <= 0 or not math.isfinite(timeout):
+            raise ValueError("invalid request timeout")
+        return self._launch(request, started_at, started_at + timeout)
+
+    def _launch(self, request: Request, started_at: float, deadline: float) -> Callable[[], Answer]:
         route, approval = self.route, self.approval
         provider = "DeepSeek" if isinstance(route, DeepSeekRoute) else "local"
         shown = request.messages[-1].content
-        if (not timeout or timeout <= 0 or not math.isfinite(timeout)
-                or (isinstance(route, LocalRoute) and not request.grammar)
+        if ((isinstance(route, LocalRoute) and not request.grammar)
                 or request.digest != approval.request_digest or request != route.request(shown)
                 or approval.manifest != approval.user or approval.manifest != approval.s0
                 or not re.fullmatch("[0-9a-f]{64}", approval.manifest)):
@@ -196,7 +275,6 @@ class _ChatService:
         headers = {"Content-Type": "application/json"}
         if self._secret:
             headers["Authorization"] = "Bearer " + self._secret
-        deadline = started_at + timeout
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             record("prepare", expired=True)
@@ -204,13 +282,17 @@ class _ChatService:
         conn: http.client.HTTPConnection | None = None
         try:
             if isinstance(route, DeepSeekRoute):
-                conn = http.client.HTTPSConnection(_FLASH_HOST, timeout=remaining)
+                self._gate.admit(deadline)
+                conn = http.client.HTTPSConnection(_FLASH_HOST, timeout=_left(deadline))
+                setattr(conn, "_rsi_deadline", deadline)
+                _connect_until(conn, deadline, self._gate.fail)
             else:
                 conn = http.client.HTTPConnection("127.0.0.1", route.port, timeout=remaining)
-            conn.connect()
+                conn.connect()
             if not conn.sock or time.monotonic() >= deadline:
                 raise TimeoutError("connection deadline")
         except Exception as exc:
+            self._gate.fail()
             if conn:
                 close(conn.close)
             record("connect", expired=isinstance(exc, TimeoutError) or time.monotonic() >= deadline)
@@ -218,27 +300,39 @@ class _ChatService:
         stream = conn.sock
 
         def expire() -> None:
+            self._gate.fail()
             try:
                 stream.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
 
-        timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
-        timer.daemon = True
-        timer.start()
-        if time.monotonic() >= deadline:
-            timer.cancel()
+        stopped = threading.Event()
+
+        def watchdog() -> None:
+            if not stopped.wait(max(0, deadline - time.monotonic())):
+                expire()
+
+        try:
+            threading.Thread(target=watchdog, daemon=True, name="request-deadline").start()
+            if external:
+                stream.settimeout(_left(deadline))
+            # This gate, immediately before entering request(), is the launch boundary.
+            self._gate.admit(deadline)
+        except Exception as exc:
+            self._gate.fail()
+            stopped.set()
             close(conn.close)
-            record("connect", expired=True)
-            raise ConnectionError("expired before launch")
+            record("connect", expired=isinstance(exc, TimeoutError))
+            raise ConnectionError("closed before launch") from None
         self.started = True
         send_error: Exception | None = None
         try:
             conn.request("POST", path, body, headers=headers)
         except Exception as exc:
             # A write may have reached the server. Never issue it a second time.
+            self._gate.fail()
             send_error = exc
-            timer.cancel()
+            stopped.set()
             close(conn.close)
         consumed = False
 
@@ -255,10 +349,13 @@ class _ChatService:
                     raise TimeoutError
                 if send_error:
                     raise send_error
+                if external:
+                    stream.settimeout(_left(deadline))
                 response = conn.getresponse()
                 try:
                     status = response.status
                     if status != 200:
+                        self._gate.fail()
                         stage = "http"
                         raise ValueError(f"{provider} service rejected request")
                     expected = response.length
@@ -277,9 +374,13 @@ class _ChatService:
                         raise TimeoutError
                     record("complete", status)
                     return result
+                except BaseException:
+                    self._gate.fail()
+                    raise
                 finally:
                     close(response.close)
             except Exception as exc:
+                self._gate.fail()
                 now = time.monotonic()
                 expired = isinstance(exc, TimeoutError) or now >= deadline
                 record(stage, status, expired=expired)
@@ -287,7 +388,7 @@ class _ChatService:
                     raise LateAnswer(self.usage) from None
                 raise RejectedAnswer(f"{provider} {stage} failure (HTTP {status})", self.usage) from None
             finally:
-                timer.cancel()
+                stopped.set()
                 if send_error is None:
                     close(conn.close)
         return wait
@@ -321,7 +422,8 @@ class _ChatService:
             raise ValueError("conflicting service error")
         if data["model"] != self.route.model or len(choices) != 1 or choices[0]["finish_reason"] != "stop":
             raise ValueError("model or answer mismatch")
-        if not self.usage or self.usage["completion_tokens"] > self.route.max_tokens:
+        if (not self.usage or self.usage["completion_tokens"] > self.route.max_tokens
+                or (self._input_limit is not None and self.usage["prompt_tokens"] > self._input_limit)):
             return None
         return Answer(raw=self.received, usage=self.usage)
 
@@ -334,9 +436,23 @@ class LocalService(_ChatService):
 
 
 class DeepSeekService(_ChatService):
-    def __init__(self, route: DeepSeekRoute, approval: DeepSeekApproval, *, secret: str) -> None:
+    def start_until(self, request: Request, deadline: float | None) -> Callable[[], Answer]:
+        if deadline is None or not math.isfinite(deadline):
+            raise ValueError("missing external deadline")
+        return self._launch(request, time.monotonic(), deadline)
+
+    def cancel_pending(self) -> None:
+        self._gate.fail()
+
+    def __init__(self, route: DeepSeekRoute, approval: DeepSeekApproval, *, secret: str,
+                 gate: DispatchGate | None = None, input_limit: int = FLASH_INPUT_LIMIT) -> None:
         if type(route) is not DeepSeekRoute or type(approval) is not DeepSeekApproval:
             raise ValueError("external route and approvals required")
         if not isinstance(secret, str) or not re.fullmatch(r"[!-~]+", secret):
             raise ValueError("invalid external credential")
         super().__init__(route, approval, secret=secret)
+        if type(input_limit) is not int or not 0 < input_limit <= FLASH_INPUT_LIMIT:
+            raise ValueError("invalid input ceiling")
+        self._input_limit = input_limit
+        if gate is not None:
+            self._gate = gate

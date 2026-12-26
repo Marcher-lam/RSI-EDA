@@ -1671,3 +1671,219 @@ def test_deepseek_immutable_options_and_no_canned_stop() -> None:
     assert frozen.sealed() == route.frozen.sealed()
     assert '{"stop":' not in frozen.prompt.replace(" ", "")
     assert "why it prevents a proposal" in frozen.prompt
+
+
+def _flash_charge(limit: float = 1.0) -> tuple[Session, ApiBudget, str]:
+    from rsi_eda.actor.model_service import DeepSeekApproval, DeepSeekRoute, DeepSeekService
+
+    route = DeepSeekRoute(512)
+    shown, _ = _wide_example()
+    proof = DeepSeekApproval("a"*64, "a"*64, "a"*64, route.request(shown).digest)
+    service = DeepSeekService(route, proof, secret="synthetic-header-only")
+    ledger = Ledger("task", {"api": 1}, seconds=10, api_timeout=limit)
+    return service.session("run-1", "task-1"), ApiBudget(ledger, _budget("clock")[0].charge), shown
+
+
+def test_flash_charge_to_send_deadline(monkeypatch: pytest.MonkeyPatch, flash_stub: MagicMock) -> None:
+    import time
+    from rsi_eda.actor import model_service
+
+    session, budget, shown = _flash_charge()
+    # A CPU pause between the ledger charge and the first service instruction.
+    clock = MagicMock()
+    clock.monotonic.side_effect = lambda: time.monotonic() + 2
+    monkeypatch.setattr(model_service, "time", clock)
+    result = ask(session, shown, budget)
+    assert result.state == "not_started"
+    assert not flash_stub.called and not session.recording
+    assert budget.ledger.balance("api").charged == 1
+
+
+@pytest.mark.parametrize("phase", ["dns", "addresses", "tls", "before-send"])
+def test_flash_bounded_connect(
+    phase: str, monkeypatch: pytest.MonkeyPatch, flash_stub: MagicMock
+) -> None:
+    import threading
+    import time
+    from rsi_eda.actor import model_service
+
+    session, budget, shown = _flash_charge(0.2)
+    conn = flash_stub.return_value
+    finished = threading.Event()
+    release = threading.Event()
+    attempts: list[float] = []
+    sock = MagicMock()
+    addr = ("192.0.2.1", 443)
+    ticks = [0.0]
+    clock = MagicMock()
+    clock.monotonic.side_effect = lambda: time.monotonic() + ticks[0]
+    monkeypatch.setattr(model_service, "time", clock)
+
+    def resolve(*args: object, **kwargs: object) -> list[object]:
+        if phase == "dns":
+            release.wait(2)
+        return [(2, 1, 6, "", addr)] * 3
+
+    def dial(address: object) -> None:
+        attempts.append(sock.settimeout.call_args.args[0])
+        if phase == "addresses":
+            ticks[0] += 0.12
+            raise OSError("offline unreachable")
+
+    def connect() -> None:
+        try:
+            if phase == "before-send":
+                ticks[0] += 1
+                return
+            conn._create_connection(("api.deepseek.com", 443), 0.2, None)
+            if phase == "tls":
+                release.wait(2)
+        finally:
+            finished.set()
+
+    sock.connect.side_effect = dial
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(socket, "socket", MagicMock(return_value=sock))
+    conn.connect.side_effect = connect
+    start = time.monotonic()
+    try:
+        result = ask(session, shown, budget)
+        assert time.monotonic() - start < 1.25
+        assert result.state == "not_started" and not conn.request.called
+    finally:
+        release.set()
+        assert finished.wait(1)
+    assert not conn.request.called
+    if phase == "addresses":
+        assert len(attempts) == 2 and 0 < attempts[1] < 0.09 < attempts[0] <= 0.2
+    else:
+        assert len(attempts) == int(phase == "tls")
+
+
+@pytest.mark.parametrize("point", ["connect", "send", "http", "protocol", "decision"])
+def test_flash_failed_request_closes_gate(point: str, flash_stub: MagicMock) -> None:
+    from rsi_eda.actor import model_service as ms
+
+    gate = ms.DispatchGate()
+    route = ms.DeepSeekRoute(512)
+    shown, _ = _wide_example()
+    proof = ms.DeepSeekApproval("a"*64, "a"*64, "a"*64, route.request(shown).digest)
+    first, second = [ms.DeepSeekService(route, proof, secret="fixture-only", gate=gate) for _ in range(2)]
+    conn = flash_stub.return_value
+    response = conn.getresponse.return_value
+    response.status = 500 if point == "http" else 200
+    response.read.return_value = b"bad" if point == "protocol" else json.dumps({
+        "model": route.model, "usage": dict(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        "choices": [{"message": {"content": "{}", "role": "assistant"}, "finish_reason": "stop"}],
+    }).encode()
+    if point == "connect":
+        conn.connect.side_effect = OSError()
+    if point == "send":
+        conn.request.side_effect = OSError()
+    for i, service in enumerate((first, second)):
+        _, budget, _ = _flash_charge()
+        result = ask(service.session("run-1", "task-1"), shown, budget)
+        if not i and point == "decision":
+            assert result.decision and result.decision.kind == "refused"
+        else:
+            assert not result.decision
+        if i:
+            assert result.state == "not_started" and not service.started
+    assert conn.request.call_count == int(point != "connect")
+
+
+@pytest.mark.parametrize("tokens", [16384, 16385])
+def test_flash_input_ceiling_blocks_action(tokens: int, flash_stub: MagicMock) -> None:
+    session, budget, shown = _flash_charge()
+    _, raw = _wide_example()
+    counts = dict(prompt_tokens=tokens, completion_tokens=8, total_tokens=tokens + 8)
+    flash_stub.return_value.getresponse.return_value.read.return_value = json.dumps({
+        "model": "deepseek-flash", "usage": counts,
+        "choices": [{"message": {"role": "assistant", "content": raw}, "finish_reason": "stop"}],
+    }).encode()
+    result = ask(session, shown, budget)
+    assert result.usage == counts and flash_stub.return_value.request.call_count == 1
+    if tokens > 16384:
+        assert result.state == "failed" and result.outcome == "FAILED"
+        assert result.decision is None and not session.recording
+        assert "usage" in result.reason
+    else:
+        assert result.decision and result.decision.kind == "edit"
+
+
+@pytest.mark.parametrize("at", ["connect", "protocol", "usage"])
+def test_flash_failure_precedes_cleanup(at: str, flash_stub: MagicMock) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from rsi_eda.actor import model_service as ms
+
+    gate = ms.DispatchGate()
+    route = ms.DeepSeekRoute(512)
+    shown, raw = _wide_example()
+    proof = ms.DeepSeekApproval("a"*64, "a"*64, "a"*64, route.request(shown).digest)
+    sessions = [ms.DeepSeekService(route, proof, secret="fixture-only", gate=gate)
+                .session("run-1", "task-1") for _ in range(2)]
+    failed, release = Event(), Event()
+
+    def cleanup() -> None:
+        failed.set()
+        assert release.wait(3)
+
+    first, late = MagicMock(), MagicMock()
+    flash_stub.side_effect = [first, late]
+    if at == "connect":
+        first.connect.side_effect = OSError()
+        first.close.side_effect = cleanup
+    else:
+        response = first.getresponse.return_value
+        response.status = 200
+        response.close.side_effect = cleanup
+        response.read.return_value = b"!" if at == "protocol" else json.dumps({
+            "model": route.model, "usage": dict(prompt_tokens=16385, completion_tokens=8, total_tokens=16393),
+            "choices": [{"message": {"role": "assistant", "content": raw}, "finish_reason": "stop"}],
+        }).encode()
+    with ThreadPoolExecutor(1) as pool:
+        early = pool.submit(ask, sessions[0], shown, _flash_charge(5)[1])
+        try:
+            assert failed.wait(2)
+            result = ask(sessions[1], shown, _flash_charge()[1])
+            assert not late.request.called and result.state == "not_started"
+        finally:
+            release.set()
+        assert early.result().outcome == "FAILED"
+
+
+@pytest.mark.parametrize("at", ["send", "receive"])
+def test_flash_delayed_watchdog(
+    at: str, flash_stub: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+    from rsi_eda.actor import model_service as ms
+
+    session, budget, shown = _flash_charge(3)
+    conn = flash_stub.return_value
+    shutdown = threading.Event()
+    conn.sock.shutdown.side_effect = lambda _: shutdown.set()
+    clock = MagicMock()
+    start_thread = threading.Thread.start
+    shift = [0.0]
+    clock.monotonic.side_effect = lambda: time.monotonic() + shift[0]
+    monkeypatch.setattr(ms, "time", clock)
+
+    def delayed(thread: threading.Thread) -> None:
+        if conn.connect.called:
+            shift[0] = 2.8  # Only 0.2s left by the time the watchdog runs.
+        start_thread(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", delayed)
+
+    def blocked(*args: object, **kwargs: object) -> None:
+        shutdown.wait(1)
+        raise OSError("interrupted")
+
+    (conn.request if at == "send" else conn.getresponse).side_effect = blocked
+    result = ask(session, shown, budget)
+    assert shutdown.is_set() and result.outcome == "TIMED_OUT"
+    assert conn.request.call_count == 1
+    assert 0 < conn.sock.settimeout.call_args.args[0] <= 0.2

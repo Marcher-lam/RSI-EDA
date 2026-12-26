@@ -23,7 +23,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from types import MappingProxyType
-from typing import Literal, Protocol, cast
+from typing import Literal, Protocol, cast, runtime_checkable
 
 from rsi_eda.actor.request import Phase, ProgramRequest, decode
 from rsi_eda.runtime.budget import (
@@ -435,6 +435,15 @@ class Service(Protocol):
     ) -> Callable[[], Answer]: ...
 
 
+@runtime_checkable
+class DeadlineService(Protocol):
+    """Transport with a monotonic cutoff fixed at the point of charge."""
+
+    def start_until(self, request: Request, deadline: float | None) -> Callable[[], Answer]: ...
+
+    def cancel_pending(self) -> None: ...
+
+
 @dataclass(frozen=True, kw_only=True)
 class Frozen:
     """What a run froze before it asked: the service route, parameters and prompt.
@@ -680,7 +689,7 @@ class _Unstarted(Exception):
 
 
 def _launching(
-    session: Session, request: Request, timeout: float | None
+    session: Session, request: Request, timeout: float | None, deadline: float | None
 ) -> Callable[[], Answer]:
     """Start the request at the service.
 
@@ -688,6 +697,8 @@ def _launching(
     says of the failure is cut clear of secrets first.
     """
     try:
+        if isinstance(session.service, DeadlineService):
+            return session.service.start_until(request, deadline)
         return session.service.start(request, timeout)
     except (Exception, SystemExit) as wrong:
         raise _Unstarted(_hide(_said(wrong), session._secrets)) from wrong
@@ -728,6 +739,10 @@ def ask(
         answer: Answer | None = None,
         decision: ProgramRequest | None = None,
     ) -> RecordedDecision:
+        if (outcome != "ANSWERED" or decision is None or decision.kind == "refused") and isinstance(
+            session.service, DeadlineService
+        ):
+            session.service.cancel_pending()
         seconds, state = _spent(budget.ledger, charge)
         return RecordedDecision(
             outcome=outcome,
@@ -747,7 +762,7 @@ def ask(
     except BudgetExhausted as exc:
         return done("NOT_BOOKED", f"the task cannot pay for this call: {exc}")
     try:
-        waiting = permit.start(lambda timeout: _launching(session, request, timeout))
+        waiting = permit.start(lambda timeout: _launching(session, request, timeout, permit.deadline))
     except BudgetExhausted as exc:
         return done("NOT_STARTED", f"the task ran out of time before this call: {exc}")
     except Exception as wrong:
