@@ -218,3 +218,24 @@ def test_dac_score_tamper(tmp_path: Path) -> None:
         assert "agent_runtime_seconds" in result["costs"]
         assert result["anomalies"]
         assert json.loads((dest / "result.json").read_text()) == result
+
+
+def test_dac_original_report_rechecked(tmp_path: Path) -> None:
+    case_dir = tmp_path / "official"
+    case_dir.mkdir()
+    assets, files, sealed, _ = _sealed(case_dir)
+    calls: list[tuple[str, ...]] = []
+    first = score_handoff(assets, sealed, case_dir / "audit-1", run=_runner(calls))  # type: ignore[arg-type]
+    assert first.status == "SCORED" and len(calls) == 1
+
+    original_report = assets.entries["drc_report"].path
+    original_report.write_text('{"rules": {"x": 1}, "total": 99}')
+
+    second = score_handoff(assets, sealed, case_dir / "audit-2", run=_runner(calls))  # type: ignore[arg-type]
+
+    assert second.status == "INVALID"
+    assert "drc_report" in second.changes
+    assert "official" in second.reason and "drc_report" in second.reason
+    assert len(calls) == 1
+    assert second.official_score_path is None
+    assert not (case_dir / "audit-2" / "official_score.json").exists()
