@@ -326,6 +326,14 @@ def resolve_evidence(
                 EvidenceProblem(ref, "missing", "evidence not found in sealed archive")
             )
             continue
+        if record.evidence_id != ref:
+            problems.append(
+                EvidenceProblem(
+                    ref, "misbound_record",
+                    "record identity does not match the requested evidence",
+                )
+            )
+            continue
         record_problems = _check_artifacts(record, archive, ref)
         if not record.sealed:
             record_problems.append(

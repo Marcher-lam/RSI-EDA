@@ -169,3 +169,26 @@ def test_misbound_report(tmp_path: Path) -> None:
     assert [p.code for p in rehearsal_review.problems] == ["rehearsal"]
     assert rehearsal_review.problems[0].ref == "evidence-00011"
     assert rehearsal_review.facts == ()
+
+    # A record whose own identity differs from its directory cannot be cited.
+    failed, failed_artifacts = _record(
+        "evidence-00020", attempt_id=1, outcome="failed", hard_status="REJECTED"
+    )
+    other, other_artifacts = _record(
+        "evidence-00021", attempt_id=2, outcome="succeeded", hard_status="PASSED"
+    )
+    archive.seal(failed, failed_artifacts)
+    archive.seal(other, other_artifacts)
+    (archive.root / "evidence-00020" / "record.json").write_bytes(
+        (archive.root / "evidence-00021" / "record.json").read_bytes()
+    )
+    misbound = resolve_evidence(
+        ["evidence-00020"],
+        archive,
+        (_permit("evidence-00020"), _permit("evidence-00021")),
+    )
+    assert misbound.publishable is False
+    assert misbound.facts == ()
+    assert len(misbound.problems) == 1
+    assert misbound.problems[0].ref == "evidence-00020"
+    assert misbound.problems[0].code == "misbound_record"
