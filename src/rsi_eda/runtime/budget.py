@@ -107,9 +107,15 @@ class Ledger:
             self._deadline = min(self._deadline, parent._deadline)
             self._api_timeout = min(self._api_timeout, parent._api_timeout)
 
+        self._closed = False
         self._events: list[Event] = []
         self._counts: defaultdict[Resource, Counter[State]] = defaultdict(Counter)
         self._active: dict[Permit, tuple[State, float]] = {}
+
+    def close(self) -> None:
+        """Stop new charges here and in descendants. Already charged calls can settle."""
+        with self._lock:
+            self._closed = True
 
     @property
     def remaining_seconds(self) -> float:
@@ -159,6 +165,10 @@ class Ledger:
             if active is None or active[0] != expected:
                 raise RuntimeError(f"permit is not {expected}")
 
+            if state == "charged" and any(scope._closed for scope in self._path):
+                self._record(permit.request, "cancelled", "ledger closed")
+                del self._active[permit]
+                raise BudgetExhausted("ledger closed")
             now = self._clock()
             # Waiting for launch occupies a slot but is not tool time.
             charged_at = now if expected == "reserved" else active[1]
@@ -237,6 +247,9 @@ class Permit:
 def reserve(ledger: Ledger, request: Charge) -> Permit:
     """Hold one slot atomically across all scopes or raise BudgetExhausted."""
     with ledger._lock:
+        if any(scope._closed for scope in ledger._path):
+            ledger._record(request, "denied", "ledger closed")
+            raise BudgetExhausted("ledger closed")
         now = ledger._clock()
         if ledger._timeout(request.resource, now, 0) <= 0:
             ledger._record(request, "denied", "time exhausted")
