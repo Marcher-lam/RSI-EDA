@@ -277,7 +277,7 @@ and why it prevents a proposal. A stop never requests an edit.
 
 
 def _opening_direction(view: dict[str, object], role: str, action: str) -> int | None:
-    """Slope of one visible rectangular gap. No inference about other sites or passing."""
+    """Slope of one visible gap, checked on the edited role's own facing edge."""
     facts = view.get("target_edge_facts")
     objects = view.get("objects")
     if (not isinstance(facts, list) or len(facts) != 1 or not isinstance(objects, list)
@@ -290,13 +290,15 @@ def _opening_direction(view: dict[str, object], role: str, action: str) -> int |
     left, right = by_role[gap["left_role"]], by_role[gap["right_role"]]
     if left["source"] == right["source"] or role not in (left["role"], right["role"]):
         return None
-    for item, facing, edge in ((left, max, "left_x"), (right, min, "right_x")):
-        points = item["points"]
-        xs = {p[0] for p in points}
-        ys = {p[1] for p in points}
-        if (len(points) != 4 or len(xs) != 2 or len(ys) != 2 or facing(xs) != gap[edge]
-                or {tuple(p) for p in points} != {(x, y) for x in xs for y in ys}):
-            return None
+    item, facing, edge = (left, max, "left_x") if role == left["role"] else (right, min, "right_x")
+    # Only the edited role must be a four-point axis-aligned rectangle whose
+    # facing edge matches the gap. The other side may be a polygon.
+    points = item["points"]
+    xs = {p[0] for p in points}
+    ys = {p[1] for p in points}
+    if (len(points) != 4 or len(xs) != 2 or len(ys) != 2 or facing(xs) != gap[edge]
+            or {tuple(p) for p in points} != {(x, y) for x in xs for y in ys}):
+        return None
     if role == left["role"]:
         return -1 if action in ("translate_x", "move_right") else 0
     return 1 if action in ("translate_x", "move_left") else 0

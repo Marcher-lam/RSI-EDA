@@ -2103,3 +2103,118 @@ def test_studio_opening_direction_keeps_magnitude_choice_and_stop() -> None:
     decision = ask(Session(Scripted(closing), api.LMSTUDIO_ROUTE, api.LMSTUDIO_PROMPT),
                    shown, _budget("closing")[0])
     assert decision.outcome == "FAILED" and decision.usage["tokens"] == len(closing)
+
+
+def _v7_transfer_view() -> dict[str, Any]:
+    """The v7 transfer gap: a protected six-point wall left, a pad rectangle right."""
+    target = "LOCAL.S.1@[((12, 0), (12, 12)), ((17, 0), (17, 12))]"
+    bounds = {"move_left": [-10, 10], "move_right": [-10, 10]}
+    return {
+        "mode": "wide", "targets": [target], "max_delta": 10,
+        "objects": [
+            {"role": "wall", "protected": True, "source": "wall",
+             "points": [[0, 0], [12, 0], [12, 4], [8, 4], [8, 12], [0, 12]],
+             "actions": []},
+            {"role": "i0001_pad", "protected": False, "source": "i0001_pad",
+             "points": [[17, 0], [27, 0], [27, 12], [17, 12]],
+             "actions": ["move_edge"]},
+        ],
+        "endpoint_constraints": {"status": "known", "delta_bounds": {"i0001_pad": bounds}},
+        "target_edge_facts": [{"target": target, "x_spacing_dbu": {
+            "left_x": 12, "right_x": 17, "left_role": "wall", "right_role": "i0001_pad",
+            "measured": 5, "minimum": 8}}],
+    }
+
+
+def test_studio_opening_direction_uses_only_the_edited_rectangular_edge() -> None:
+    from rsi_eda.actor import session as api
+    from rsi_eda.actor.model_service import lmstudio_payload
+
+    view = _v7_transfer_view()
+    assert api._opening_direction(view, "i0001_pad", "move_left") == 1
+    assert api._opening_direction(view, "i0001_pad", "move_right") == 0
+    assert api._opening_direction(view, "i0001_pad", "translate_x") == 1
+    assert api._opening_direction(view, "wall", "translate_x") is None
+    shown = json.dumps(view)
+    payload = lmstudio_payload(api.LMSTUDIO_PROMPT, shown, 512)
+    schema = cast(dict[str, Any], payload["response_format"])["json_schema"]["schema"]
+    branch, stop = schema["anyOf"]
+    assert stop["required"] == ["stop"]
+    programs = set(branch["properties"]["program"]["enum"])
+    # Only the opening direction remains: positive move_left steps 1..10, never -7.
+    assert programs == {
+        f"edit('i0001_pad', 'move_left', {d})\nverify()" for d in range(1, 11)}
+    assert not any(re.search(r", -\d+\)", program) for program in programs)
+    closing = json.dumps({
+        "program": "edit('i0001_pad', 'move_left', -7)\nverify()",
+        "edit": {"target": view["targets"][0], "checkpoint": "measured 5 < minimum 8",
+                 "parameters": {"i0001_pad.delta": "-7"}, "expected": "gap 12",
+                 "recheck": ["spacing", "endpoints"]}, "references": [], "submit": True})
+    decision = ask(Session(Scripted(closing), api.LMSTUDIO_ROUTE, api.LMSTUDIO_PROMPT),
+                   shown, _budget("closing")[0])
+    assert decision.outcome == "FAILED" and decision.usage["tokens"] == len(closing)
+
+
+def test_studio_opening_direction_accepts_rectangular_left_when_right_is_polygon() -> None:
+    from rsi_eda.actor import session as api
+
+    view = _v7_transfer_view()
+    view["objects"][0] = {"role": "wall", "protected": False, "source": "wall",
+                          "points": [[0, 0], [10, 0], [10, 12], [0, 12]],
+                          "actions": ["translate_x", "move_edge"]}
+    view["objects"][1]["points"] = [[17, 0], [27, 0], [27, 4], [22, 4], [22, 12], [17, 12]]
+    gap = view["target_edge_facts"][0]["x_spacing_dbu"]
+    gap["left_x"], gap["right_x"] = 10, 17
+    assert api._opening_direction(view, "wall", "translate_x") == -1
+    assert api._opening_direction(view, "wall", "move_right") == -1
+    assert api._opening_direction(view, "wall", "move_left") == 0
+    assert api._opening_direction(view, "i0001_pad", "translate_x") is None
+    assert api._opening_direction(view, "i0001_pad", "move_left") is None
+
+
+def test_studio_opening_direction_keeps_rectangular_pair_semantics() -> None:
+    from rsi_eda.actor import session as api
+
+    view = _v7_transfer_view()
+    view["objects"][0] = {"role": "wall", "protected": False, "source": "wall",
+                          "points": [[0, 0], [12, 0], [12, 12], [0, 12]],
+                          "actions": ["translate_x", "move_edge"]}
+    assert api._opening_direction(view, "wall", "translate_x") == -1
+    assert api._opening_direction(view, "wall", "move_right") == -1
+    assert api._opening_direction(view, "wall", "move_left") == 0
+    assert api._opening_direction(view, "i0001_pad", "translate_x") == 1
+    assert api._opening_direction(view, "i0001_pad", "move_left") == 1
+    assert api._opening_direction(view, "i0001_pad", "move_right") == 0
+
+
+def test_studio_opening_direction_rejects_unbound_or_invalid_edited_role() -> None:
+    from copy import deepcopy
+
+    from rsi_eda.actor import session as api
+
+    base = _v7_transfer_view()
+
+    def variant(change: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+        view = deepcopy(base)
+        change(view)
+        return view
+
+    bad = [
+        variant(lambda v: v["objects"][1].__setitem__(
+            "points", [[17, 0], [27, 0], [27, 12]])),
+        variant(lambda v: v["objects"][1].__setitem__(
+            "points", [[17, 0], [27, 0], [27, 12], [17, 12], [22, 6]])),
+        variant(lambda v: v["objects"][1].__setitem__(
+            "points", [[18, 0], [27, 0], [27, 12], [18, 12]])),
+        variant(lambda v: v["target_edge_facts"][0].pop("x_spacing_dbu")),
+        variant(lambda v: v["target_edge_facts"].append(dict(v["target_edge_facts"][0]))),
+        variant(lambda v: v.__setitem__("targets", ["other"])),
+        variant(lambda v: v["objects"][1].__setitem__("source", "wall")),
+    ]
+    for view in bad:
+        assert api._opening_direction(view, "i0001_pad", "move_left") is None
+    off_edge_left = variant(lambda v: v["objects"][0].__setitem__(
+        "points", [[0, 0], [11, 0], [11, 12], [0, 12]]))
+    assert api._opening_direction(off_edge_left, "wall", "translate_x") is None
+    assert api._opening_direction(off_edge_left, "i0001_pad", "move_left") == 1
+    assert api._opening_direction(base, "stranger", "translate_x") is None
