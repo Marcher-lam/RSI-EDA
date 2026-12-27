@@ -576,6 +576,7 @@ def _turn(turn: Round, policy: Policy | None) -> list[dict[str, object]]:
                 "decision": None if answer is None else answer.kind,
                 "reason": deciding.reason,
                 "response": deciding.response,
+                "usage": dict(deciding.usage),
             }
         )
     if turn.accepted and turn.read is not None:

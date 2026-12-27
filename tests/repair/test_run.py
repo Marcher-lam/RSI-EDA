@@ -1046,6 +1046,7 @@ def test_what_the_record_holds(tmp_path: Path) -> None:
         "decision": "submit",
         "reason": "",
         "response": '{"submit": true}',
+        "usage": {"input": 12, "output": 7},
     }
     standing = cast(str, result.report_sha256)
     assert events[5] == {
@@ -1926,3 +1927,46 @@ def test_unanswered_submit_replays_without_applying(tmp_path: Path, timeout: boo
     assert submit["decision"] is None and run.trace.accepted == 0
     assert run.cost.charged["api"] == quota and run.parent_digest == _ORIGINAL
     assert replay(run.archive.parent).ok
+
+
+@pytest.mark.parametrize("failure", ("rejected", "late", "unknown"))
+def test_failed_submit_keeps_its_own_usage(tmp_path: Path, failure: str) -> None:
+    from rsi_eda.actor.session import LateAnswer, RejectedAnswer
+
+    measured = {"input": 19, "output": 3}
+
+    class MeteredSubmit(_Scripted):
+        def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+            if request.phase != "submit":
+                return super().start(request, timeout)
+
+            def failed() -> Answer:
+                if failure == "late":
+                    raise LateAnswer(measured)
+                if failure == "rejected":
+                    raise RejectedAnswer("truncated answer", measured)
+                raise TimeoutError("no receipt")
+
+            return failed
+
+    actor = Recorded()
+    service = MeteredSubmit(_move("B", 4, "S.1@B@117", apply=False), _stop("done"))
+    actor.session = Session(service, "frozen-model@v1")
+    run = run_repair(_binding("S.1"), actor, Bench(), _budget(), tmp_path / "repair")
+    record = _record_of(run)
+    submit = _event(record, "submit", 1)
+    assert submit["outcome"] == ("FAILED" if failure == "rejected" else "TIMED_OUT")
+    assert submit["event_id"] == "task-1:1.submit" and submit["response"] is None
+    assert submit["usage"] == ({} if failure == "unknown" else measured)
+    for turn in (1, 2):
+        assert _event(record, "ask", turn)["usage"] == {"input": 12, "output": 7}
+    assert run.cost.charged["api"] == 3 and run.cost.failed["api"] == 1
+    assert run.trace.accepted == 0 and run.parent_digest == _ORIGINAL
+    assert replay(run.archive.parent).ok
+
+    # Older archives did not include per-submit token counts.
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    del submit["usage"]
+    (legacy / run.archive.name).write_text(json.dumps(record), encoding="utf-8")
+    assert replay(legacy).ok
