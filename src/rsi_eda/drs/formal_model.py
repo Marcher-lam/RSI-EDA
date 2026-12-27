@@ -449,5 +449,6 @@ class FormalRunResult:
     pending: str = ""
     published: bool = False
     usage: dict[str, int] = field(default_factory=dict)
+    supported_policy: str = ""
     formal: Literal[True] = True
     controlled: Literal[False] = False

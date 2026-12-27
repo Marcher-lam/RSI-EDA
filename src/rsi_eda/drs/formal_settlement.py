@@ -24,7 +24,7 @@ from rsi_eda.memory.binding import Binding, bind
 from rsi_eda.memory.commit import Settlement
 from rsi_eda.memory.eligibility import SealedSource, admit_learning
 from rsi_eda.memory.evidence import EvidenceArchive, resolve_evidence
-from rsi_eda.memory.g3 import ExperimentProtocol, PairedArm
+from rsi_eda.memory.g3 import ExperimentProtocol, PairedArm, review_claims
 from rsi_eda.memory.history import Pointer, pointer_bytes, read_history
 from rsi_eda.memory.learn import Claim as Lesson
 from rsi_eda.memory.learn import LearnBinding, ProposerDecision, SealedTask, propose
@@ -57,6 +57,7 @@ class FormalSettlement:
     pending: str = ""
     published: bool = False
     replay: ReplayReport | None = None
+    audit_path: str = ""
 
 
 def fork_formal(prefix: FormalPrefix, root: Path, registry: FactRegistry) -> ObjectStore:
@@ -180,6 +181,17 @@ def settle_formal(prefix: FormalPrefix, claim: FormalClaim, design: FormalDesign
         return FormalSettlement(None, "learn source not permitted: " + decision.reason)
     if claim.opening_revision is None or claim.experience_id is None:
         return FormalSettlement(None, "add path requires a separate formal G3 path")
+    if learn.archive.root != learn.policy.archive.root:
+        raise ValueError("formal learn archive differs from settlement policy")
+    for index in (0, 1):
+        initial, final = stages[index]
+        if (initial.side != ("C", "T")[index]
+                or final.side != ("C", "T")[index]
+                or initial.status != "ADMITTED"
+                or final.status != "REPORTED"):
+            raise ValueError("formal settlement requires admitted and reported stages")
+        if final.hard_status != "PASSED":
+            raise ValueError("formal settlement requires passed final hard checks")
     refs = _approved(claim, design, booking, plan_identity, stages, verdict, learn)
     unit = design.unit
     scope = _scope(design.variable, claim.scope.lo, claim.scope.hi, unit)
@@ -241,6 +253,12 @@ def settle_formal(prefix: FormalPrefix, claim: FormalClaim, design: FormalDesign
     lesson = Lesson(claim.proposition, "counterexample", span)
     proposal_decision = ProposerDecision("refine", revision.change_reason, refs, (lesson,))
     proposal = propose(view, task, lambda _: proposal_decision, 1)
+    review = resolve_evidence(refs, learn.archive, learn.policy.permits)
+    g3_decision = review_claims(proposal, review, protocol)
+    if (not proposal.admitted or g3_decision.outcome != "publish"
+            or not g3_decision.publishable):
+        detail = "; ".join(g3_decision.reasons) or g3_decision.outcome
+        raise ValueError(f"formal G3 rejected: {detail}")
     key = canonical_digest((claim.claim_id, design.pair_id, claim_digest(claim),
                             verdict.status, list(refs)))
     relative = f"audit/formal-drs/{key}.json"
@@ -268,4 +286,4 @@ def settle_formal(prefix: FormalPrefix, claim: FormalClaim, design: FormalDesign
         detail = "missing" if report is None else (report.first_mismatch or "mismatch")
         return FormalSettlement(receipt, f"settlement replay not ok: {detail}", False,
                                 report)
-    return FormalSettlement(receipt, "", True, report)
+    return FormalSettlement(receipt, "", True, report, relative)

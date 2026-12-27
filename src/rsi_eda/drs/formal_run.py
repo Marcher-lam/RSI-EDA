@@ -47,9 +47,12 @@ from rsi_eda.drs.formal_source import (
     verify_claim_evidence,
 )
 from rsi_eda.drs.formal_validation import (
+    FormalP09Plan,
     IndependentCase,
     IndependentCheck,
     IndependentRow,
+    RescoreResult,
+    check_formal_independent,
     check_independent,
 )
 from rsi_eda.memory.commit import Settlement
@@ -57,6 +60,7 @@ from rsi_eda.memory.commit import Settlement
 SIDES: tuple[Literal["C", "T"], ...] = ("C", "T")
 _COUNT_KEYS = ("planned", "valid", "supported", "refuted", "inconclusive",
                "confounded", "invalid", "stalled")
+SUPPORTED_POLICY = "no_widen_no_append"
 
 
 def _plain(value: object) -> object:
@@ -206,13 +210,24 @@ def run_formal_drs(
     validation: tuple[IndependentCase, ...] = (),
     published: tuple[str, ...] = (),
     touched: tuple[str, ...] = (),
-    rescore: Callable[[tuple[IndependentRow, ...]], str] | None = None,
+    rescore: Callable[[tuple[IndependentRow, ...]], str | RescoreResult]
+    | None = None,
+    append_supported: bool = False,
+    p09: FormalP09Plan | None = None,
 ) -> FormalRunResult:
     """Run one registered formal pair; STALLED/INVALID rows preserve the ledger."""
     policy.validate()
     design.validate()
     booking.validate()
     freeze.validate()
+    if append_supported:
+        raise ValueError(
+            "SUPPORTED evidence append is disabled; conservative no-append "
+            "requires an S0 decision")
+    if p09 is not None and not isinstance(p09, FormalP09Plan):
+        raise ValueError("invalid formal P09 plan")
+    if p09 is not None and validation:
+        raise ValueError("choose either formal P09 plan or static validation cases")
     output = Path(output)
     if (not output.is_absolute() or output != output.resolve()
             or str(output) != booking.output):
@@ -272,6 +287,7 @@ def run_formal_drs(
                receipt: Settlement | None = None,
                learn_info: dict[str, object] | None = None) -> FormalRunResult:
         verdict = verdict or FormalVerdict(status, reasons)
+        supported_policy = SUPPORTED_POLICY if status == "SUPPORTED" else ""
         if not output.exists():
             output.mkdir(mode=0o700)
         with (output / "ledger.json").open("xb") as stream:
@@ -291,7 +307,7 @@ def run_formal_drs(
             spent=ledger.spent, remaining=ledger.remaining, held=ledger.held,
             reasons=reasons, missing=missing, hits=hits, excluded=excluded,
             pending=pending, published=published, check=check,
-            learn=learn_info,
+            supported_policy=supported_policy, learn=learn_info,
             stages=None if stages is None else {
                 side: dict(initial=stages[side][0], final=stages[side][1])
                 for side in SIDES},
@@ -310,7 +326,7 @@ def run_formal_drs(
             spent=ledger.spent, remaining=ledger.remaining, held=ledger.held,
             receipt=receipt, check=check, reasons=reasons, missing=missing,
             hits=hits, excluded=excluded, pending=pending, published=published,
-            usage=ledger.resources())
+            usage=ledger.resources(), supported_policy=supported_policy)
 
     if design.pair_id != booking.pair_id:
         reason = "design pair mismatch"
@@ -457,10 +473,16 @@ def run_formal_drs(
         pending = f"frozen evidence changed: {evidence_problem}"
     check: IndependentCheck
     try:
-        check = check_independent(
-            validation, registration_digest=reg_digest,
-            frozen_digest=freeze.registration_sha256, published=published,
-            touched_families=touched, rescore=rescore)
+        if p09 is not None:
+            check = check_formal_independent(
+                p09, registration_digest=reg_digest,
+                frozen_digest=freeze.registration_sha256, published=published,
+                touched_families=touched, rescore=rescore)
+        else:
+            check = check_independent(
+                validation, registration_digest=reg_digest,
+                frozen_digest=freeze.registration_sha256, published=published,
+                touched_families=touched, rescore=rescore)
     except BaseException as exc:
         if interrupted is None:
             interrupted = exc
@@ -491,7 +513,7 @@ def run_formal_drs(
                         first_mismatch=settled.replay.first_mismatch,
                         checked=list(settled.replay.checked)),
                     receipt=None if settled.receipt is None
-                    else settled.receipt.event_id)
+                    else settled.receipt.event_id, audit=settled.audit_path)
                 if settled.published and settled.receipt is not None:
                     receipt = settled.receipt
                     published_flag = True

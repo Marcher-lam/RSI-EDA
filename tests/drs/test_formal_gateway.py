@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -1234,6 +1235,10 @@ def _calibration_executor(root: Path) -> tuple[Fixture, FakeExecutor, bytes, byt
 
 def test_gateway_calibration_accounting_budget_and_failures(
         tmp_path: Path) -> None:
+    shared = Ledger("shared", {"drc": 4, "sanity": 4})
+    with pytest.raises(ValueError, match="separate"):
+        _config(catalog=("S.1",), ledger=shared, calibration_ledger=shared,
+                calibration_charge=_calibration_charge()).validate()
     root = tmp_path.resolve() / "cal-missing"
     built, executor, clean, raw, _digest = _calibration_executor(root)
     gateway = _gateway(built, executor, config=_config(catalog=("S.1",)))
@@ -1284,7 +1289,22 @@ def test_gateway_calibration_accounting_budget_and_failures(
     assert ledger4.balance("drc").completed == 2
     assert ledger4.balance("sanity").charged == 1
     assert ledger4.balance("sanity").failed == 1
-    _ = (clean, raw, clean2, raw2, clean3, raw3, clean4, raw4)
+    root5 = tmp_path.resolve() / "cal-sanity-reject"
+    built5, executor5, clean5, raw5, _d5 = _calibration_executor(root5)
+    executor5.sanity_modes[("?", "calibration")] = "reject"
+    ledger5 = Ledger("calibration", {"drc": 2, "sanity": 1})
+    gateway5 = _gateway(
+        built5, executor5,
+        config=_config(catalog=("S.1",), calibration_ledger=ledger5,
+                       calibration_charge=_calibration_charge()))
+    result5 = gateway5.calibrate(root5 / "calibration", ("S.1",))
+    assert result5.status == "MISMATCH"
+    assert "no-mod sanity failed" in result5.reason
+    assert ledger5.balance("drc").charged == 2
+    assert ledger5.balance("drc").completed == 2
+    assert ledger5.balance("sanity").charged == 1
+    assert ledger5.balance("sanity").failed == 1
+    _ = (clean, raw, clean2, raw2, clean3, raw3, clean4, raw4, clean5, raw5)
 
 
 def test_real_executor_container_command_construction(
@@ -1487,9 +1507,22 @@ def test_real_executor_docker_validation_semantics(
                        original_script="/benchmark/s.py",
                        modified_script="/out/layout.py")
     with pytest.raises(ValueError):
+        sanity_command(original_gds="/benchmark/gds", modified_gds="/out/gds",
+                       original_script="/benchmark/s.py",
+                       modified_script="/out/layout.py",
+                       script="/benchmark/../sanity.py")
+    with pytest.raises(ValueError):
+        drc_command("/benchmark/../deck", "/input/input.gds",
+                    "/out/report.lyrpt")
+    with pytest.raises(ValueError):
         container_create_args(
             docker="docker", name="rsi-test", image_digest=digest,
             command=("klayout",), mounts=((Path("/tmp"), "/out,x", True),),
+            uid=1, gid=1)
+    with pytest.raises(ValueError):
+        container_create_args(
+            docker="docker", name="rsi-test", image_digest=digest,
+            command=("klayout",), mounts=((Path("/tmp"), "/out/../x", True),),
             uid=1, gid=1)
     with pytest.raises(ValueError):
         container_create_args(
@@ -1561,3 +1594,102 @@ def test_real_executor_create_cleanup_on_bad_identity(
     assert calls[2][:4] == ["docker", "inspect", "--format", "{{.Id}}"]
     assert calls[3][:3] == ["docker", "rm", "--force"]
     assert calls[3][3] == "c" * 64
+
+
+def test_gateway_d10_hard_rejected_maps_adapter_status(tmp_path: Path) -> None:
+    touching = _two_poly_script(50)
+    split = _two_poly_script(150)
+    root = tmp_path.resolve() / "hard-rejected"
+    root.mkdir()
+    built = _fixture(root, layout_script=touching,
+                     scripts={"C": touching, "T": touching})
+    executor = FakeExecutor(built)
+    executor.candidate_scripts["C"] = split
+    gateway = _gateway(built, executor)
+    adapter = _adapter(built, gateway)
+    spec = _spec("C", _design())
+    _prepare(adapter, spec)
+    initial = adapter.initial_drc(spec)
+    assert initial.status == "ADMITTED"
+    final = adapter.final_drc(spec, initial, "translate_x")
+    assert final.hard_status == "REJECTED"
+    assert final.status == "REJECTED"
+    assert final.reason and "partitions" in final.reason
+    assert adapter.g2(spec, initial, final) == "REJECTED"
+
+
+def test_real_executor_timeout_kills_started_child(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path.resolve()
+    (base / "bench").mkdir()
+    (base / "root").mkdir()
+    digest = "sha256:" + "a" * 64
+    executor = RealToolExecutor(
+        bench=base / "bench", root=base / "root", case=CASE,
+        image_tag="drc-benchmark:latest", image_digest=digest,
+        allowed_roots=(base,), uid=1000, gid=1000)
+    container = "a" * 64
+    events: list[str] = []
+    state = {"name": ""}
+
+    class Completed:
+        def __init__(self, stdout: str = "", returncode: int = 0) -> None:
+            self.stdout = stdout
+            self.stderr = ""
+            self.returncode = returncode
+
+    class FakeProcess:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, None]:
+            if self.returncode is None:
+                _ = timeout
+                raise subprocess.TimeoutExpired(["docker", "start"], 1)
+            events.append("reaped")
+            return "", None
+
+        def kill(self) -> None:
+            events.append("killed")
+            self.returncode = -9
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Completed:
+        _ = kwargs
+        events.append("run:" + cmd[1])
+        if cmd[1] == "image":
+            return Completed(digest + "\n")
+        if cmd[1] == "create":
+            state["name"] = cmd[cmd.index("--name") + 1]
+            return Completed(container + "\n")
+        if cmd[1] == "inspect":
+            item = {
+                "Id": container, "Image": digest, "Path": "klayout",
+                "Args": ["-b"], "Name": "/" + state["name"],
+                "Config": {"User": "1000:1000"},
+                "HostConfig": {
+                    "NetworkMode": "none", "ReadonlyRootfs": True,
+                    "CapDrop": ["ALL"],
+                    "SecurityOpt": ["no-new-privileges:true"],
+                    "Privileged": False, "NanoCpus": 2_000_000_000,
+                    "Memory": 2 * 1024 ** 3,
+                    "MemorySwap": 2 * 1024 ** 3, "PidsLimit": 128,
+                },
+                "Mounts": [{
+                    "Type": "bind", "Source": str(base / "root"),
+                    "Destination": "/out", "RW": True,
+                }],
+            }
+            return Completed(json.dumps([item]))
+        return Completed()
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> FakeProcess:
+        _ = cmd, kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("subprocess.Popen", fake_popen)
+    with pytest.raises(TimeoutError, match="container timeout"):
+        executor._run_container(
+            "x", ("klayout", "-b"), [(base / "root", "/out", True)], 5.0)
+    assert "killed" in events and "reaped" in events
+    assert events.count("run:rm") == 1

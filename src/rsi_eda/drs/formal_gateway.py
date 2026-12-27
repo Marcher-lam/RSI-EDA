@@ -234,6 +234,9 @@ class GatewayConfig:
         if (self.calibration_charge is not None
                 and not isinstance(self.calibration_charge, Charge)):
             raise ValueError("invalid calibration charge")
+        if (self.calibration_ledger is not None
+                and self.calibration_ledger is self.ledger):
+            raise ValueError("calibration ledger must be separate from pair ledger")
 
 
 @dataclass(frozen=True)
@@ -1193,7 +1196,7 @@ class FormalToolGateway:
                     or not isinstance(result.log, str)):
                 self._fail_permit(permit, "invalid sanity process result")
                 return ProcessResult(254, "invalid sanity process result")
-            if result.exit_code in (0, 1):
+            if result.exit_code == 0:
                 try:
                     permit.complete()
                 except BudgetExhausted as exc:
@@ -1217,6 +1220,13 @@ _DEFAULT_CPUS = 2
 _DEFAULT_MEMORY = 2 * 1024 ** 3
 _GUEST_PATH = re.compile(r"/[A-Za-z0-9._/-]+")
 _RELATIVE_SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
+def _guest_path_ok(value: object) -> bool:
+    if not isinstance(value, str) or not _GUEST_PATH.fullmatch(value):
+        return False
+    parts = value.split("/")[1:]
+    return bool(parts) and all(part not in ("", ".", "..") for part in parts)
 
 
 def container_create_args(
@@ -1246,9 +1256,9 @@ def container_create_args(
     seen: set[str] = set()
     for source, destination, writable in mounts:
         if (not isinstance(source, Path) or not source.is_absolute()
-                or not isinstance(destination, str) or not _GUEST_PATH.fullmatch(destination)
-                or destination in seen or "," in str(source)
-                or "\n" in str(source) or type(writable) is not bool):
+                or not _guest_path_ok(destination) or destination in seen
+                or "," in str(source) or "\n" in str(source)
+                or type(writable) is not bool):
             raise ValueError("invalid container mount")
         seen.add(destination)
         rule = f"type=bind,src={source},dst={destination}"
@@ -1281,8 +1291,7 @@ def drc_command(deck_guest: str, gds_guest: str, report_guest: str
     """The frozen KLayout batch DRC command used inside the container."""
     for value, label in ((deck_guest, "deck"), (gds_guest, "gds"),
                          (report_guest, "report")):
-        if (not isinstance(value, str) or not _GUEST_PATH.fullmatch(value)
-                or ".." in value.split("/")):
+        if not _guest_path_ok(value):
             raise ValueError(f"invalid {label} guest path")
     return ("klayout", "-b", "-r", deck_guest, "-rd", f"in_gds={gds_guest}",
             "-rd", f"report_file={report_guest}")
@@ -1299,8 +1308,7 @@ def sanity_command(
             (original_script, "original script"),
             (modified_script, "modified script"),
             (output_json, "sanity output"), (script, "sanity script")):
-        if (not isinstance(value, str) or not _GUEST_PATH.fullmatch(value)
-                or ".." in value.split("/")):
+        if not _guest_path_ok(value):
             raise ValueError(f"invalid {label} guest path")
     return (
         "klayout", "-b", "-r", script,
@@ -1612,11 +1620,21 @@ class RealToolExecutor:
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True)
             try:
-                output, _ = process.communicate(timeout=remaining())
+                left = remaining()
+            except TimeoutError:
+                process.kill()
+                process.communicate()
+                raise
+            try:
+                output, _ = process.communicate(timeout=left)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate()
                 raise TimeoutError("container timeout") from None
+            except BaseException:
+                process.kill()
+                process.communicate()
+                raise
             try:
                 state = subprocess.run(
                     [self.docker, "inspect", "--format", "{{json .State}}",

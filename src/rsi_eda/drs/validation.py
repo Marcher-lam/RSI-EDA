@@ -11,7 +11,7 @@ from rsi_eda.drs.protocol import PairPlan
 from rsi_eda.drs.selection import Selection
 from rsi_eda.drs.settlement import Experiment
 from rsi_eda.memory.binding import Binding
-from rsi_eda.memory.match import LocalFacts, Target
+from rsi_eda.memory.match import LocalFacts, Target, match_target
 from rsi_eda.memory.retrieval import Retrieval, retrieve
 from rsi_eda.memory.eligibility import SealedSource
 from rsi_eda.memory.request import canonical_digest
@@ -47,6 +47,86 @@ class Row:
 class RevisionCheck:
     rows: tuple[Row, ...]
     passed: bool
+
+
+@dataclass(frozen=True)
+class RetrievalScope:
+    """Shared old/new retrieval outcome for one independent case."""
+
+    old: Retrieval
+    new: Retrieval
+    old_hit: bool
+    new_hit: bool
+    new_excluded: bool
+    correct: bool
+
+
+def observations_complete(required: tuple[str, ...],
+                          observations: tuple[str, ...]) -> bool:
+    """True when every registered required observation was observed."""
+    return not required or set(required).issubset(set(observations))
+
+
+def retrieval_scope(old_binding: Binding, new_binding: Binding, target: Target,
+                    facts: LocalFacts, *, experience_id: str,
+                    old_revision: int, new_revision: int, claim: str,
+                    retain: bool, budget: int = 1) -> RetrievalScope:
+    """Query old/new bindings with main-line retrieval and match logic."""
+    old = retrieve(old_binding, target, facts, budget)
+    new = retrieve(new_binding, target, facts, budget)
+    old_hit = any(
+        suggestion.experience_id == experience_id
+        and suggestion.revision == old_revision
+        and suggestion.claim == claim
+        for suggestion in old.suggestions)
+    new_hit = any(
+        suggestion.experience_id == experience_id
+        and suggestion.revision == new_revision
+        for suggestion in new.suggestions)
+    revision = next(
+        (entry for entry in new_binding.entries
+         if entry.experience_id == experience_id
+         and entry.revision == new_revision), None)
+    expected: tuple[str, ...] = ()
+    if revision is not None:
+        decision = match_target(new_binding, target, facts, revision)
+        if decision.outcome == "filtered":
+            expected = decision.reasons
+    new_excluded = bool(expected) and any(
+        rejection.experience_id == experience_id
+        and rejection.revision == new_revision
+        and rejection.reasons == expected
+        for rejection in new.rejections)
+    correct = bool(old_hit and (new_hit if retain
+                                else new_excluded and not new_hit))
+    return RetrievalScope(old, new, old_hit, new_hit, new_excluded, correct)
+
+
+def independence_problem(name: str, family: str, aliases: tuple[str, ...],
+                         identities: tuple[str, ...], *, seen_names: set[str],
+                         seen_families: set[str], seen_identities: set[str],
+                         touched_families: tuple[str, ...],
+                         touched_identities: tuple[str, ...]) -> str:
+    """Shared family/alias/near-duplicate identity isolation check."""
+    if not isinstance(name, str) or not name.strip() or name in seen_names:
+        return "duplicate or empty case name"
+    if not isinstance(family, str) or not family.strip():
+        return "missing family"
+    if (not isinstance(aliases, tuple)
+            or any(not isinstance(item, str) or not item.strip()
+                   for item in aliases)):
+        return "invalid aliases"
+    labels = {family, *aliases}
+    if labels & set(touched_families) or labels & seen_families:
+        return "not independent"
+    if (not isinstance(identities, tuple)
+            or any(not isinstance(item, str) or not item.strip()
+                   for item in identities)):
+        return "invalid identities"
+    values = set(identities)
+    if values & set(touched_identities) or values & seen_identities:
+        return "not independent"
+    return ""
 
 
 def _recorded_scene(row: dict[str, Any]) -> Scene:
@@ -237,15 +317,13 @@ def check_scope(old_binding: Binding, new_binding: Binding, independent: tuple[I
         isolated = (placement.independent and bool(case.name) and case.name not in seen
                     and touched.isdisjoint(identity))
         seen.add(case.name)
-        old = retrieve(old_binding, case.target, case.facts, 1)
-        new = retrieve(new_binding, case.target, case.facts, 1)
-        before = any(s.experience_id == claim.experience and s.revision == claim.revision
-                     and s.claim == claim.proposition for s in old.suggestions)
-        after = any(s.experience_id == claim.experience and s.revision == claim.revision + 1
-                    for s in new.suggestions)
-        excluded = any(r.experience_id == claim.experience and r.revision == claim.revision + 1
-                       and r.reasons == ("condition not met: margin",) for r in new.rejections)
-        correct = same_advice and before and (after if case.retain else excluded and not after)
+        outcome = retrieval_scope(
+            old_binding, new_binding, case.target, case.facts,
+            experience_id=claim.experience, old_revision=claim.revision,
+            new_revision=claim.revision + 1, claim=claim.proposition,
+            retain=case.retain, budget=1)
+        old, new = outcome.old, outcome.new
+        correct = same_advice and outcome.correct
         reason = "" if correct and _observed(case, plan, baseline) else "scope not reproduced"
         seal = SealedSource(case.material.input_digest, "acceptance", "acceptance", True, reserved=True)
         rows.append(Row(case, old, new, reason if isolated else "not independent", seal))

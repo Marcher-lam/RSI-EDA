@@ -564,8 +564,12 @@ class FormalAdapter:
         prior_counts = {(rule, key): mult for rule, key, mult in prior}
         new_via = any(_via_rule(rule) and mult > prior_counts.get((rule, key), 0)
                       for rule, key, mult in markers)
-        status = ("REPORTED" if report.hard_status == "PASSED" and not report.reason
-                  else "UNVERIFIED")
+        if report.hard_status == "PASSED" and not report.reason:
+            status = "REPORTED"
+        elif report.hard_status == "REJECTED":
+            status = "REJECTED"
+        else:
+            status = "UNVERIFIED"
         return FormalStageResult(
             request.side, "final", status, report.report_sha256, report.gds_sha256,
             action_digest=sha256(action.encode()).hexdigest(),
@@ -613,7 +617,10 @@ class FormalAdapter:
         reason = ""
         if stored_final.hard_status == "INVALID":
             status, reason = "INVALID", stored_final.reason or "invalid report"
-        elif stored_final.reason or final.status != "REPORTED":
+        elif stored_final.hard_status == "REJECTED":
+            status, reason = "VERIFIED", stored_final.reason
+        elif (stored_final.hard_status == "UNVERIFIED"
+              or stored_final.reason or final.status != "REPORTED"):
             status = "UNVERIFIED"
             reason = stored_final.reason or "final report unverified"
         verification = Verification(
