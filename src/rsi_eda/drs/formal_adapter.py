@@ -163,6 +163,18 @@ def _resolved_root(root: Path) -> Path:
     return resolved
 
 
+def resolved_roots(allowed_roots: tuple[Path, ...]) -> tuple[Path, ...]:
+    """Validate and resolve one frozen allowed-roots tuple."""
+    if not isinstance(allowed_roots, tuple) or not allowed_roots:
+        raise PermissionError("missing allowed roots")
+    return tuple(_resolved_root(root) for root in allowed_roots)
+
+
+def verify_materials(materials: AdapterMaterials, roots: tuple[Path, ...]) -> None:
+    """Re-check every frozen material path, type and digest against pinned roots."""
+    _verify_materials(materials, roots)
+
+
 def _safe_pair_id(value: object) -> str:
     if not valid_pair_id(value):
         raise FormalAdapterError("unsafe pair id")
@@ -344,14 +356,12 @@ class FormalAdapter:
 
     def __init__(self, gateway: ToolGateway, grant: AdapterGrant,
                  materials: AdapterMaterials) -> None:
-        if not isinstance(grant.allowed_roots, tuple) or not grant.allowed_roots:
-            raise PermissionError("missing allowed roots")
-        roots = tuple(_resolved_root(root) for root in grant.allowed_roots)
+        roots = resolved_roots(grant.allowed_roots)
         self._roots = roots
         self._gateway = gateway
         self._grant = grant
         self._materials = materials
-        _verify_materials(materials, roots)
+        verify_materials(materials, roots)
         self._installs: dict[str, dict[str, Installation]] = {}
         self._identities: dict[str, str] = {}
         self._official: dict[str, OfficialReport] = {}
@@ -461,6 +471,9 @@ class FormalAdapter:
                                     self._materials.gds[request.side].path)
         check = run_sanity(self._materials.assets, candidate, out,
                            run=self._gateway.sanity_run)
+        observer = getattr(self._gateway, "sanity_checked", None)
+        if callable(observer):
+            observer(request, check)
         if check.status != "PASSED":
             raise FormalAdapterError(f"sanity {check.status}: {check.reason}")
         return "clean"
