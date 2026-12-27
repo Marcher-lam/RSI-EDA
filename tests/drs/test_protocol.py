@@ -62,3 +62,19 @@ def test_zero_reserve_cannot_be_relabelled(tmp_path: Path) -> None:
         replace(plan, reason="").verify()
     with pytest.raises(ValueError):
         replace(plan, reason="", reserved=4).verify()
+
+
+def test_stalled_continuation_does_not_reserve_a_funded_pair(tmp_path: Path) -> None:
+    from rsi_eda.drs.protocol import Ledger, Policy, register_pair
+    from .test_derive import design
+    from .test_settlement import seeded
+
+    prefix, branch, rules, _ = seeded(tmp_path)
+    claim, = branch.candidates
+    rest = replace(branch, history=("wide", "paired_drs"), candidates=(replace(claim, revision=2),))
+    pick = select_claim(prefix, rest, Budget(5), policy=rules, design=design())
+    ledger = Ledger(5)
+    plan = register_pair(pick, design(), Policy(), ledger)
+    assert plan.status == "STALLED" and "eligible claim" in plan.reason
+    assert plan.reserved == ledger.spent == ledger.held == 0
+    assert ledger.registration is None and plan.selection.balance == Budget(5)
