@@ -138,3 +138,19 @@ def test_initial_selection_respects_explicit_opening(tmp_path: Path) -> None:
     assert result.claim == good and result.rejected[0][0] == "stale"
     assert select_claim(prefix, mixed, Budget(5), policy=rules).status == "STALLED"
     assert select_claim(prefix, mixed, Budget(5), design=design()).status == "STALLED"
+
+
+def test_selection_restores_contacts_from_the_pinned_prefix(tmp_path: Path) -> None:
+    from rsi_eda.drs.selection import Branch, Budget, select_claim
+
+    prefix = controlled(tmp_path)
+    selection = select_claim(prefix, Branch(prefix.digest, (), ()), Budget(4))
+    batches = prefix.state["batches"]
+    batches[0]["samples"].clear()
+    restored = selection.restore()
+    assert {row["family_id"] for row in restored.state["batches"][0]["samples"]} >= {"mechanism"}
+    with pytest.raises(ValueError):
+        replace(selection, snapshot="a" * 64).restore()
+    prefix.ref.write_bytes(b"{}")
+    with pytest.raises(ValueError):
+        selection.restore()

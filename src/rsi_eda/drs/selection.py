@@ -53,6 +53,18 @@ class Selection:
     missing: tuple[str, ...] = ()
     next_wide: tuple[str, ...] = ()
     route: tuple[str, ...] = ("wide", "paired_drs")
+    prefix_ref: str = ""
+
+    def restore(self) -> Prefix:
+        """Reload the sealed development history for downstream isolation checks."""
+        ref = Path(self.prefix_ref)
+        if not ref.is_absolute():
+            raise ValueError("missing Wide prefix reference")
+        prefix = restore_prefix(ref, self.prefix_digest)
+        if (prefix.state["commit"] != self.commit
+                or prefix.state["snapshot"]["sha256"] != self.snapshot):
+            raise ValueError("selection differs from its opening")
+        return prefix
 
     @property
     def controlled(self) -> Literal[True]:
@@ -140,4 +152,4 @@ def select_claim(prefix: Prefix, branch: Branch, budget: Budget, *,
         chosen = None
     return Selection(prefix.digest, state["snapshot"]["sha256"], state["commit"],
                      chosen, tuple(rejected), budget, "SELECTED" if chosen else "STALLED",
-                     tuple(missing) if not chosen else (), tuple(backlog))
+                     tuple(missing) if not chosen else (), tuple(backlog), prefix_ref=str(prefix.ref.absolute()))
