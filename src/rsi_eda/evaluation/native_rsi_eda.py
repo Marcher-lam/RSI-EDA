@@ -11,7 +11,7 @@ from time import monotonic
 
 from rsi_eda import SYSTEM_NAME
 from rsi_eda.actor.request import Phase
-from rsi_eda.actor.session import ApiBudget, Frozen, RecordedDecision, Session
+from rsi_eda.actor.session import ApiBudget, Frozen, RecordedDecision, Session, Take, Turn
 from rsi_eda.block.assets import AssetSet
 from rsi_eda.block.handoff import BindingBundle, seal_handoff
 from rsi_eda.block.sanity import SanityCheck
@@ -27,7 +27,7 @@ from rsi_eda.evaluation.manifest import RepairLimits, checked_path, check_locati
 from rsi_eda.memory.binding import bind
 from rsi_eda.memory.request import canonical_digest
 from rsi_eda.runtime.binding import MarkerFact, Verification
-from rsi_eda.runtime.budget import Charge, Ledger, Permit
+from rsi_eda.runtime.budget import Charge, Event, Ledger, Permit
 from rsi_eda.repair.diagnose import Actor, MeteredTools, Opening, RepairBudget
 from rsi_eda.repair.guidance import GuidanceBinding, repair_with_guidance
 from rsi_eda.repair.initial import InitialReport, MarkerView
@@ -133,20 +133,45 @@ class RsiEdaDriver:
     service: str
 
 
+def _one_booking(reply: RecordedDecision, events: tuple[Event, ...]) -> bool:
+    """R10 returns exactly one API reservation or denial per invocation."""
+    states = tuple(e.state for e in events)
+    if reply.outcome == "NOT_BOOKED":
+        return states == ("denied",)
+    if reply.outcome == "NOT_STARTED":
+        return states in (("reserved", "cancelled"), ("reserved", "charged", "not_started"))
+    if reply.outcome == "ANSWERED":
+        return states == ("reserved", "charged", "started", "completed")
+    if reply.outcome == "FAILED" and states == ("reserved", "charged", "not_started"):
+        return True
+    return (reply.outcome in ("FAILED", "TIMED_OUT", "EXPIRED")
+            and states == ("reserved", "charged", "started", "failed"))
+
+
 class _CheckedActor:
     """Check the actual R10 session on both act and submit."""
 
     def __init__(self, actor: Actor, scope: RunScope) -> None:
         session = getattr(actor, "session", None)
-        if not isinstance(session, Session) or session.history or session.recording:
+        if (not isinstance(session, Session) or session.history or session.recording
+                or session.last_decision is not None):
             raise ValueError("missing or reused RSI-EDA actor session")
         self.actor = actor
         self.scope = scope
         self.session = session
         self.service = session.service
+        self.bookings: list[Event] = []
+        self.last: RecordedDecision | None = None
+        self.history: tuple[Turn, ...] = ()
+        self.recording: tuple[Take, ...] = ()
         self.check()
 
-    def check(self) -> None:
+    def check(self, ledger: Ledger | None = None) -> None:
+        if ledger is not None and self.bookings != [e for e in ledger.events if e.request.resource == "api"]:
+            raise ValueError("unreported RSI-EDA actor cost")
+        if (self.session.last_decision is not self.last or self.session.history != self.history
+                or self.session.recording != self.recording):
+            raise ValueError("RSI-EDA actor history or recording changed")
         actual = self.session.frozen
         profile = self.scope.frozen.profile
         # Recompute from live fields, including any nested parameter values.
@@ -161,15 +186,31 @@ class _CheckedActor:
     def __call__(self, visible_input: str, budget: ApiBudget, *, phase: Phase = "act") -> RecordedDecision:
         self.check()
         self.scope.verify()
+        # Reuse R10's redaction and grammar, before control passes to the adapter.
+        expected = Session.request_for(self.session, visible_input, phase)
         start = len(budget.ledger.events)
         decision = self.actor(visible_input, budget, phase=phase)
+        if (decision is self.last or self.session.last_decision is not decision
+                or decision.request != expected):
+            raise ValueError("RSI-EDA actor changed the request or returned another receipt")
+        self.last = decision
+        if decision.outcome == "ANSWERED":
+            raw = decision.response
+            if raw is None or decision.decision is None:
+                raise ValueError("RSI-EDA actor decision differs from response")
+            self.history += (Turn(shown=expected.messages[-1].content, response=raw),)
+            self.recording += (Take(request=expected.digest, response=raw, usage=decision.usage),)
+        elif decision.decision is not None:
+            raise ValueError("RSI-EDA actor returned an unanswered decision")
         self.check()
-        charge = replace(budget.charge, resource="api", input_digest=decision.request.digest)
+        charge = replace(budget.charge, resource="api", input_digest=expected.digest)
         events = budget.ledger.events[start:]
         if (not events or any(e.request != charge for e in events)
                 or decision.event_id != charge.event_id or events[-1].state != decision.state
-                or (decision.outcome == "ANSWERED" and decision.state != "completed")):
+                or events[-1].elapsed_seconds != decision.seconds
+                or not _one_booking(decision, events)):
             raise ValueError("unbound actor cost")
+        self.bookings.extend(events)
         if (decision.frozen != self.session.frozen.digest or decision.request.frozen != decision.frozen
                 or decision.request.phase != phase):
             raise ValueError("unbound RSI-EDA decision")
@@ -391,7 +432,7 @@ def _repair(scope: RunScope, profile: RsiEdaDriver, ledger: Ledger, files: RunFi
     checked_path(work)
     result = repair_with_guidance(replace(profile.guidance, repair=repair), actor,
                                   backend, budget, work)
-    actor.check()
+    actor.check(ledger)
     if ledger.balance("drc").completed != 1 + result.trace.formal_checks:
         raise ValueError("DRC evidence differs from the attempt ledger")
     status = _terminal(result)
@@ -457,8 +498,9 @@ def _repair(scope: RunScope, profile: RsiEdaDriver, ledger: Ledger, files: RunFi
         raise ValueError("changed initial official report")
     trace = create_record(files.case_dir / "accepted.json", json.dumps(history, sort_keys=True).encode())
     repair_files[trace] = file_digest(trace)
+    actor.check(ledger)
     delivery = _seal(scope, files, profile, export, tuple(accepted), repair_files)
-    actor.check()
+    actor.check(ledger)
     seconds = delivery.verify(scope)
     return ArmRun(scope, status, profile.service, _cost(ledger, seconds), result.reason, delivery,
                   (scope.memory.source_digest, scope.memory.visible_digest, suggestions), tuple(accepted))

@@ -233,6 +233,7 @@ def test_rsi_eda_controlled_failures_are_distinct(tmp_path: Path) -> None:
 @pytest.mark.parametrize("fault", (
     "wrong_parent_facts", "wrong_candidate_facts", "none", "parent", "missing_parent", "wrong_candidate", "wrong_report", "wrong_verification",
     "unsettled_drc", "no_sanity_charge", "missing_sanity", "failed_sanity", "missing_script", "missing_raw",
+    "submit_input", "submit_history", "submit_clean",
 ))
 def test_rsi_eda_commit_is_bound_to_actual_parent(tmp_path: Path, fault: str) -> None:
     from rsi_eda.block.handoff import BindingBundle
@@ -333,14 +334,30 @@ def test_rsi_eda_commit_is_bound_to_actual_parent(tmp_path: Path, fault: str) ->
         return ReportExport(binding.verification_id, binding.gds_sha256, b"",
                             binding.official_report_sha256, b"0", binding, sanity)
 
-    actor = Recorded(_move("B", 4, "S.1@B@117"))
+    from rsi_eda.actor.request import Phase
+    from rsi_eda.actor.session import ApiBudget, RecordedDecision
+
+    class Submitter(Recorded):
+        def __call__(self, visible_input: str, budget: ApiBudget, *,
+                     phase: Phase = "act") -> RecordedDecision:
+            if phase == "submit":
+                if fault == "submit_input":
+                    visible_input = "{}"
+                if fault == "submit_history":
+                    self.session._turns.clear()
+            return super().__call__(visible_input, budget, phase=phase)
+
+    separate = fault.startswith("submit_")
+    actor = Submitter(_move("B", 4, "S.1@B@117", apply=not separate), '{"submit":true}')
     config = replace(driver, actor=lambda s: actor, backend=Cleared, official_report=exported)
     result = run_rsi_eda(scope, config, scope.memory.view_id, scope.memory.view_digest)
     assert result.cost.drc_completed == (1 if fault == "unsettled_drc" else 2)
     assert result.cost.attempts == 1
     if fault == "wrong_candidate_facts":
         assert result.reason == "G2 facts do not match the actual reports"
-    if fault == "none":
+    if separate:
+        assert result.cost.api == 2
+    if fault in ("none", "submit_clean"):
         assert result.status == "improved" and len(result.accepted) == 1, result.reason
         assert result.cost.sanity == 1
         assert result.delivery and result.delivery.gds == digest(b"updated")
@@ -586,3 +603,170 @@ def test_a_decision_charged_to_a_foreign_ledger_is_invalid(tmp_path: Path) -> No
                       scope.memory.view_id, scope.memory.view_digest)
     assert other.balance("api").completed == 1 and run.cost.api == 0
     assert run.status == "invalid" and not (scope.output / "score").exists()
+
+
+@pytest.mark.parametrize("fault", ("act_input", "response", "hidden_session", "hidden_failure", "decision"))
+def test_actor_request_and_reply_must_match_the_bound_session(tmp_path: Path, fault: str) -> None:
+    from rsi_eda.actor.request import Phase
+    from rsi_eda.actor.session import ApiBudget, RecordedDecision
+
+    scope, driver, _, _ = setup_rsi_eda(tmp_path)
+
+    class Swapped(Recorded):
+        def __call__(self, visible_input: str, budget: ApiBudget, *,
+                     phase: Phase = "act") -> RecordedDecision:
+            if fault == "hidden_failure":
+                return Recorded()(visible_input, budget, phase=phase)
+            if fault == "hidden_session":
+                return Recorded(_stop("done"))(visible_input, budget, phase=phase)
+            shown = "{}" if fault == "act_input" else visible_input
+            result = super().__call__(shown, budget, phase=phase)
+            if fault == "decision":
+                from rsi_eda.actor.request import decode
+                return replace(result, decision=decode(None, phase))
+            return replace(result, response=_stop("other")) if fault == "response" else result
+
+    actor = Swapped(_stop("done"))
+    run = run_rsi_eda(scope, replace(driver, actor=lambda s: actor),
+                      scope.memory.view_id, scope.memory.view_digest)
+    assert run.cost.api == run.cost.drc_completed == 1
+    assert run.status == "invalid" and run.delivery is None
+    assert not (scope.output / "score").exists()
+
+
+@pytest.mark.parametrize("fault", ("denied", "expired", "timeout", "raw", "usage", "ordinary", "actual_timeout"))
+def test_unanswered_decision_matches_actual_failure(tmp_path: Path, fault: str) -> None:
+    from collections.abc import Callable
+    from rsi_eda.actor.request import Phase
+    from rsi_eda.actor.session import Answer, ApiBudget, RecordedDecision, Request
+
+    class Broken:
+        def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+            if fault in ("denied", "raw", "usage"):
+                raise RuntimeError("failed to start")
+
+            def waiting() -> Answer:
+                if fault == "actual_timeout":
+                    raise TimeoutError("no reply")
+                raise RuntimeError("service failed")
+
+            return waiting
+
+    class Adapter(Recorded):
+        def __call__(self, visible_input: str, budget: ApiBudget, *,
+                     phase: Phase = "act") -> RecordedDecision:
+            answer = super().__call__(visible_input, budget, phase=phase)
+            if fault == "raw":
+                return replace(answer, response=_stop("other"))
+            if fault == "usage":
+                return replace(answer, usage={"input": 37})
+            if fault == "denied":
+                return replace(answer, outcome="NOT_BOOKED")
+            if fault == "expired":
+                return replace(answer, outcome="EXPIRED")
+            if fault == "timeout":
+                return replace(answer, outcome="TIMED_OUT")
+            return answer
+
+    scope, driver, _, _ = setup_rsi_eda(tmp_path)
+    actor = Adapter()
+    actor.session = Session(Broken(), "local")
+    run = run_rsi_eda(scope, replace(driver, actor=lambda s: actor),
+                      scope.memory.view_id, scope.memory.view_digest)
+    assert run.cost.api == run.cost.drc_completed == 1
+    if fault in ("ordinary", "actual_timeout"):
+        assert run.status == "model_failed" and run.delivery
+    else:
+        assert run.status == "invalid" and run.delivery is None
+        assert not (scope.output / "score").exists()
+
+
+@pytest.mark.parametrize("advance, expected", ((2, "TIMED_OUT"), (6, "EXPIRED")))
+def test_rsi_eda_request_and_task_timeouts(
+    tmp_path: Path, advance: int, expected: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Callable
+    from collections.abc import Mapping
+    from rsi_eda.actor.session import Answer, Request
+    from rsi_eda.runtime.budget import Ledger, Resource
+
+    now = 0
+
+    class Slow:
+        def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+            def waiting() -> Answer:
+                nonlocal now
+                now += advance
+                return Answer(raw=_stop("late"))
+
+            return waiting
+
+    def timed(name: str, limits: Mapping[Resource, int], *, seconds: float,
+              api_timeout: float | None) -> Ledger:
+        return Ledger(name, limits, seconds=5, api_timeout=1, clock=lambda: now)
+
+    scope, driver, actor, _ = setup_rsi_eda(tmp_path)
+    actor.session = Session(Slow(), "local")
+    monkeypatch.setattr("rsi_eda.evaluation.native_rsi_eda.Ledger", timed)
+    run = run_rsi_eda(scope, driver, scope.memory.view_id, scope.memory.view_digest)
+    assert run.status == ("budget_exhausted" if expected == "EXPIRED" else "model_failed")
+    assert run.cost.api == run.cost.drc_completed == 1
+    assert run.delivery and not actor.session.history
+    record = json.loads((scope.output / "case/repair/repair-record.json").read_bytes())
+    reply, = (e for e in record["events"] if e["kind"] == "ask")
+    assert reply["outcome"] == expected
+
+
+def test_failed_session_cannot_be_reused_as_fresh(tmp_path: Path) -> None:
+    from rsi_eda.actor.session import ApiBudget
+
+    scope, driver, _, _ = setup_rsi_eda(tmp_path)
+    actor = Recorded()
+    previous = _budget()
+    failure = actor("{}", ApiBudget(previous.ledger, previous.charge))
+    assert failure.outcome == "FAILED" and actor.session.last_decision is failure
+    assert not actor.session.history and not actor.session.recording
+    run = run_rsi_eda(scope, replace(driver, actor=lambda s: actor),
+                      scope.memory.view_id, scope.memory.view_digest)
+    assert run.status == "invalid" and run.cost == Resources()
+    assert not scope.output.exists() and actor.shown == ["{}"]
+
+
+@pytest.mark.parametrize("second", ("answered", "failed"))
+def test_one_actor_invocation_cannot_hide_a_second_booking(tmp_path: Path, second: str) -> None:
+    from rsi_eda.actor.request import Phase
+    from rsi_eda.actor.session import ApiBudget, RecordedDecision
+
+    class Twice(Recorded):
+        def __call__(self, visible_input: str, budget: ApiBudget, *,
+                     phase: Phase = "act") -> RecordedDecision:
+            other = self if second == "failed" else Recorded()
+            first = Recorded.__call__(other, visible_input, budget, phase=phase)
+            assert first.outcome == "FAILED"
+            return super().__call__(visible_input, budget, phase=phase)
+
+    scope, driver, _, _ = setup_rsi_eda(tmp_path)
+    actor = Twice(_stop("done")) if second == "answered" else Twice()
+    run = run_rsi_eda(scope, replace(driver, actor=lambda s: actor),
+                      scope.memory.view_id, scope.memory.view_digest)
+    assert run.cost.api == 2 and run.cost.drc_completed == 1
+    assert run.status == "invalid" and run.delivery is None
+    assert not (scope.output / "score").exists()
+
+
+def test_backend_cannot_book_an_unreported_model_call(tmp_path: Path) -> None:
+    from rsi_eda.actor.session import ApiBudget
+    from rsi_eda.repair.diagnose import RepairBudget
+
+    scope, driver, _, _ = setup_rsi_eda(tmp_path)
+
+    def backend(budget: RepairBudget) -> Unchanged:
+        request = replace(budget.charge, event_id="outside-actor", purpose="act")
+        Recorded()("{}", ApiBudget(budget.ledger, request))
+        return Unchanged()
+
+    run = run_rsi_eda(scope, replace(driver, backend=backend),
+                      scope.memory.view_id, scope.memory.view_digest)
+    assert run.cost.api == 2 and run.cost.drc_completed == 1
+    assert run.status == "invalid" and run.delivery is None
+    assert not (scope.output / "score").exists()
