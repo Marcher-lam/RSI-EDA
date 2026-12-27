@@ -879,3 +879,51 @@ def test_early_close_is_not_budget_exhaustion(tmp_path: Path) -> None:
     assert run.cost.api == 0 and run.cost.drc_completed == 1
     assert run.status == "invalid" and run.delivery is None
     assert not (scope.output / "score").exists()
+
+
+def expiring_actor(monkeypatch: pytest.MonkeyPatch) -> Recorded:
+    """Let the first API reservation succeed and the task expire before launch."""
+    from collections.abc import Iterator, Mapping
+    from itertools import chain, repeat
+    from rsi_eda.actor.request import Phase
+    from rsi_eda.actor.session import ApiBudget, RecordedDecision
+    from rsi_eda.runtime.budget import Ledger, Resource
+
+    ticks: Iterator[float] = repeat(0.0)
+
+    def timed(name: str, limits: Mapping[Resource, int], *, seconds: float,
+              api_timeout: float | None) -> Ledger:
+        return Ledger(name, limits, seconds=5, api_timeout=api_timeout,
+                      clock=lambda: next(ticks))
+
+    class Expiring(Recorded):
+        def __call__(self, visible_input: str, budget: ApiBudget, *,
+                     phase: Phase = "act") -> RecordedDecision:
+            nonlocal ticks
+            ticks = chain([0.0], repeat(6.0))
+            return super().__call__(visible_input, budget, phase=phase)
+
+    monkeypatch.setattr("rsi_eda.evaluation.native_rsi_eda.Ledger", timed)
+    return Expiring(_stop("not called"))
+
+
+@pytest.mark.parametrize("expires", (True, False))
+def test_prelaunch_deadline_differs_from_a_failed_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expires: bool,
+) -> None:
+    scope, driver, _, _ = setup_rsi_eda(tmp_path)
+    # An empty recording fails inside start, after the API slot has been charged.
+    actor = expiring_actor(monkeypatch) if expires else Recorded()
+    run = run_rsi_eda(scope, replace(driver, actor=lambda _: actor),
+                      scope.memory.view_id, scope.memory.view_digest)
+    answer = actor.session.last_decision
+    assert answer and not actor.session.history and not actor.session.recording
+    assert run.delivery and run.cost.drc_completed == 1
+    record = json.loads((scope.output / "case/repair/repair-record.json").read_bytes())
+    states = [e["state"] for e in record["events"] if e["kind"] == "spend" and e["resource"] == "api"]
+    if expires:
+        assert states == ["reserved", "cancelled"] and run.cost.api == 0
+        assert answer.outcome == "NOT_STARTED" and run.status == "budget_exhausted"
+    else:
+        assert states == ["reserved", "charged", "not_started"] and run.cost.api == 1
+        assert answer.outcome == "FAILED" and run.status == "model_failed"

@@ -371,7 +371,7 @@ def _terminal(result: RepairResult) -> str | None:
     if result.trace.rounds:
         last = result.trace.rounds[-1]
         answer = last.submit or last.decision
-        if answer.outcome in ("NOT_BOOKED", "EXPIRED"):
+        if answer.outcome in ("NOT_BOOKED", "NOT_STARTED", "EXPIRED"):
             return "budget_exhausted"
         if answer.outcome != "ANSWERED" or answer.decision is None:
             return "model_failed"
