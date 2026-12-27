@@ -1,17 +1,27 @@
 """Read-only acceptance queries over a fixed case and two committed views."""
+import json
 from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
 from types import MappingProxyType
 
-from rsi_eda.drs.derive import Baseline
+from rsi_eda.core.geometry import Interval, Rect
+from rsi_eda.drs.derive import Baseline, start_measurements
+from rsi_eda.drs.protocol import PairPlan
+from rsi_eda.drs.selection import Selection
 from rsi_eda.drs.settlement import Experiment
 from rsi_eda.memory.binding import Binding
 from rsi_eda.memory.match import LocalFacts, Target
 from rsi_eda.memory.retrieval import Retrieval, retrieve
 from rsi_eda.memory.eligibility import SealedSource
 from rsi_eda.memory.request import canonical_digest
+from rsi_eda.memory.revision import Match, Observation
+from rsi_eda.synthetic.pair import Incidental
 from rsi_eda.synthetic.signature import GridPolicy
 from rsi_eda.wide.catalog import Provenance
+from rsi_eda.wide.coverage import read_proof
 from rsi_eda.wide.mechanism_backend import box
+from rsi_eda.wide.signature import Feature, Goal, Instance, Scene, scene_signature
 from rsi_eda.wide.partition import Material, Registry, place_family
 
 
@@ -39,7 +49,75 @@ class RevisionCheck:
     passed: bool
 
 
-def _registry(experiment: Experiment, cases: tuple[Independent, ...], baseline: Baseline) -> Registry:
+def _recorded_scene(row: dict[str, Any]) -> Scene:
+    def feature(f: dict[str, Any]) -> Feature:
+        return Feature(**{**f, "path": tuple(Instance(**i) for i in f["path"]),
+                          "points": tuple((x, y) for x, y in f["points"]), "actions": tuple(f["actions"])})
+
+    def goal(g: dict[str, Any]) -> Goal:
+        incidental = tuple(Incidental(**{**i, "region": Rect(**i["region"])}) for i in g["allowed_incidental"])
+        return Goal(**{**g, "roles": tuple(g["roles"]), "window": Rect(**g["window"]),
+                       "interval": Interval(**g["interval"]) if g["interval"] else None,
+                       "allowed_incidental": incidental})
+
+    return Scene(**{**row, "features": tuple(map(feature, row["features"])),
+                    "goals": tuple(map(goal, row["goals"])),
+                    "bounds": Rect(**row["bounds"]) if row["bounds"] else None})
+
+
+def development_history(selection: Selection) -> tuple[tuple[Material, ...], set[str]]:
+    """Include all attempts, even when only the final accepted scene was placed."""
+    state = selection.restore().state
+    touched: set[str] = set()
+    materials = []
+    for batch in state["batches"]:
+        actual = []
+        for pick, task in zip(batch["plan"]["selected"], batch["tasks"], strict=True):
+            seed, archive = pick["seed"], task["archive"]
+            path = Path(archive["path"])
+            row = json.loads(read_proof(path, state["evidence"][str(path)]))
+            if (archive["digest"] != state["evidence"][str(path)] or seed["task_id"] != task["task_id"]
+                    or task["task_id"] != row["task_id"]):
+                raise ValueError("unbound development task")
+            touched.update((seed["purpose"], task["task_id"], archive["digest"], *row["artifacts"].values()))
+            final = task["steps"][-1]
+            name = f'admission-v{final["revision"]}-t{final["attempt_id"]}.json'
+            ref = path.parent.parent / name
+            proof = json.loads(read_proof(ref, row["artifacts"][str(ref)]))
+            admitted = final["status"] == "ADMITTED"
+            if (proof["plan"] != batch["plan"] or proof["slot"]["pick"] != pick
+                    or proof["steps"] != row["steps"] or admitted != ("ready" in proof)
+                    or task["family"] != (seed["purpose"] if admitted else "")):
+                raise ValueError("unbound development history")
+            for raw, step in zip(proof["steps"], task["steps"], strict=True):
+                if (raw["signature"] != step["signature"] or raw["result"]["status"] != step["status"]
+                        or raw["charges"] != step["charges"]):
+                    raise ValueError("unbound development attempt")
+                touched.update((raw["signature"], raw["input_digest"]))
+                touched.update(c["input_digest"] for c in raw["charges"])
+            if not admitted:
+                continue
+            placed = proof["ready"]["sample"]["placement"]
+            if (placed["split"] != "development" or placed["family_id"] != task["family"]
+                    or placed["key"]["digest"] != final["signature"]):
+                raise ValueError("unbound development material")
+            actual.append(dict(placed, task_id=task["task_id"]))
+            sample = placed["sample"]
+            scene = _recorded_scene(sample["scene"])
+            key = scene_signature(scene, GridPolicy(**placed["key"]["grid"]), placed["key"]["version"])
+            if canonical_digest(key) != canonical_digest(placed["key"]):
+                raise ValueError("changed development geometry")
+            digest = canonical_digest(scene)
+            provenance = (Provenance(**sample["source"]) if "source" in sample
+                          else Provenance(task["task_id"], task["family"], digest, "development", "offline"))
+            touched.update((digest, provenance.source, provenance.family_id, provenance.material_digest))
+            materials.append(Material(provenance, scene, sample.get("input_digest", digest), 0))
+        if actual != batch["samples"]:
+            raise ValueError("changed development samples")
+    return tuple(materials), touched
+
+
+def _registry(experiment: Experiment, cases: tuple[Independent, ...], baseline: Baseline) -> tuple[Registry, set[str]]:
     d = experiment.plan.design
     arms = experiment.admission.scenes.arms
     if any(arm.baseline != baseline.digest or arm.family != baseline.family for arm in arms):
@@ -51,18 +129,32 @@ def _registry(experiment: Experiment, cases: tuple[Independent, ...], baseline: 
                        if f.role == d.role else f for f in arm.scene.features)
         scenes.append(replace(arm.scene, features=shapes))
     source = Provenance("discovery", baseline.family, baseline.digest, "development", "offline")
-    discovery = tuple(Material(source, s, canonical_digest(s), 0) for s in scenes)
+    previous, touched = development_history(experiment.plan.selection)
+    discovery = previous + tuple(Material(source, s, canonical_digest(s), 0) for s in scenes)
     sources = tuple(m.source for m in discovery) + tuple(c.material.source for c in cases)
     registry = Registry(GridPolicy(rule_bundle=d.bundle, x_period=1, y_period=1), "v1", 1, sources)
+    for pair in experiment.admission.signatures:
+        touched.update(pair)
+    starts = (*experiment.admission.history, *experiment.admission.starts)
+    reports = [start.report for start in starts] + [end.report for end in experiment.evidence.ends]
+    for report in reports:
+        touched.add(report.gds.sha256)
+        if report.report_sha256 is not None:
+            touched.add(report.report_sha256)
     for sample in discovery:
         placement = place_family(sample, "development", "new", registry)
+        touched.update((sample.input_digest, placement.key.digest))
         if not placement.allowed and placement.reason != "duplicate":
             raise ValueError("invalid discovery family")
-    return registry
+    return registry, touched
 
 
-def _observed(case: Independent) -> bool:
+def _observed(case: Independent, plan: PairPlan, baseline: Baseline) -> bool:
     scene = case.material.scene
+    try:
+        _, measured = start_measurements(scene, plan.design)
+    except (ValueError, LookupError):
+        return False
     parent = canonical_digest(scene)
     target = case.target
     shapes = {f.role: f for f in scene.features}
@@ -71,14 +163,36 @@ def _observed(case: Independent) -> bool:
     via, metal = shapes["via"], shapes["right"]
     goal = scene.goals[0]
     margin = case.facts.values.get("margin")
-    return (case.material.input_digest == parent == target.parent_digest
+    delta = plan.design.delta
+    return (not metal.protected and "translate_x" in metal.actions
+            and scene.edit_step > 0 and delta % scene.edit_step == 0
+            and scene.max_delta is not None and scene.max_delta >= delta
+            and scene.max_actions is not None and scene.max_actions >= 1
+            and scene.bounds is not None and box(metal).x1 + delta <= scene.bounds.x1
+            and not any(f.path or f is not metal and f.source == metal.source for f in scene.features)
+            and goal.relation == "spacing" and (goal.layer, goal.datatype) == (1, 0)
+            and case.material.input_digest == parent == target.parent_digest
             and target.report_digest == canonical_digest(("accepted", parent))
             and goal.interval is not None and target.interval == (goal.interval.lo, goal.interval.hi)
             and target.rule_id == goal.rule == "SPACE" and via.net == metal.net
             and case.facts.target_net == metal.net and goal.roles == ("left", "right")
-            and via.layer != metal.layer and goal.axis == "y"
-            and case.facts.dbu == scene.dbu_pm and case.facts.rule_bundle == scene.rule_bundle
-            and type(margin) is int and margin == box(via).x0 - box(metal).x0)
+            and (via.layer, via.datatype) == (2, 0) and goal.axis == "y"
+            and goal.expect == "violation" and goal.min_count <= 1 <= goal.max_count
+            and case.facts.protected is False and case.facts.placements_modifiable is True
+            and case.facts.source_permitted is True and type(case.retain) is bool
+            and case.facts.dbu == scene.dbu_pm == baseline.scene.dbu_pm
+            and case.facts.rule_bundle == scene.rule_bundle == plan.design.bundle
+            and type(margin) is int and margin == measured)
+
+
+def freeze_cases(cases: tuple[Independent, ...]) -> tuple[Independent, ...]:
+    """Copy the two mutable fact mappings before registering or replaying a trial."""
+    frozen = []
+    for case in cases:
+        facts = replace(case.facts, values=MappingProxyType(dict(case.facts.values)),
+                        registered_dbu=MappingProxyType(dict(case.facts.registered_dbu)))
+        frozen.append(replace(case, facts=facts))
+    return tuple(frozen)
 
 
 def check_scope(old_binding: Binding, new_binding: Binding, independent: tuple[Independent, ...],
@@ -90,16 +204,29 @@ def check_scope(old_binding: Binding, new_binding: Binding, independent: tuple[I
             or not new_binding.commit_id or old_binding.commit_id == new_binding.commit_id
             or old_binding.retrieval_strategy != new_binding.retrieval_strategy):
         raise ValueError("wrong read bindings")
+    previous = next((r for r in old_binding.entries if r.experience_id == claim.experience), None)
+    revision = next((r for r in new_binding.entries if r.experience_id == claim.experience), None)
+    d = plan.design
+    original = Match(d.bundle, "spacing", "via", (
+        Observation("margin", "gte", d.scope.lo, "dbu"), Observation("margin", "lte", d.scope.hi, "dbu")))
+    narrowed = replace(original, required_observations=(
+        Observation("margin", "gte", d.margins[0], "dbu"), original.required_observations[1]))
+    same_advice = (previous is not None and revision is not None and previous.match == original
+                   and revision.match == narrowed and revision.guidance == previous.guidance
+                   and revision.previous_revision == claim.revision
+                   and revision.evidence_refs == tuple(sorted(set(experiment.refs))))
     rows = []
-    registry = _registry(experiment, independent, baseline)
+    independent = freeze_cases(independent)
+    registry, touched = _registry(experiment, independent, baseline)
     seen: set[str] = set()
     for case in independent:
         placement = place_family(case.material, "acceptance", "new", registry)
-        isolated = placement.independent and bool(case.name) and case.name not in seen
+        origin = case.material.source
+        identity = {origin.source, origin.family_id, origin.material_digest,
+                    placement.key.digest, case.material.input_digest}
+        isolated = (placement.independent and bool(case.name) and case.name not in seen
+                    and touched.isdisjoint(identity))
         seen.add(case.name)
-        facts = replace(case.facts, values=MappingProxyType(dict(case.facts.values)),
-                        registered_dbu=MappingProxyType(dict(case.facts.registered_dbu)))
-        case = replace(case, facts=facts)
         old = retrieve(old_binding, case.target, case.facts, 1)
         new = retrieve(new_binding, case.target, case.facts, 1)
         before = any(s.experience_id == claim.experience and s.revision == claim.revision
@@ -108,8 +235,8 @@ def check_scope(old_binding: Binding, new_binding: Binding, independent: tuple[I
                     for s in new.suggestions)
         excluded = any(r.experience_id == claim.experience and r.revision == claim.revision + 1
                        and r.reasons == ("condition not met: margin",) for r in new.rejections)
-        correct = before and (after if case.retain else excluded and not after)
-        reason = "" if correct and _observed(case) else "scope not reproduced"
+        correct = same_advice and before and (after if case.retain else excluded and not after)
+        reason = "" if correct and _observed(case, plan, baseline) else "scope not reproduced"
         seal = SealedSource(case.material.input_digest, "acceptance", "acceptance", True, reserved=True)
         rows.append(Row(case, old, new, reason if isolated else "not independent", seal))
     passed = {row.case.retain for row in rows} == {True, False} and not any(row.reason for row in rows)
