@@ -459,3 +459,277 @@ def test_unregistered_target_cannot_narrow_a_block(tmp_path: Path) -> None:
         assert group.paired.arms[1].known_cost == Resources()
         assert group.paired.arms[0].needed == 2 and not group.paired.effective
         assert all(not r.attempt.scope.output.exists() for r in group.rows if r.attempt.scope.index)
+
+
+def test_matching_wrong_bills_cannot_displace_actual_stalled_spend(tmp_path: Path) -> None:
+    plans, views, driver, proof = setup_groups(tmp_path)
+    spent = views.drs.bill.spent
+    assert views.drs.stalled and spent and spent.api == 1 and spent.drc == 4
+    bills = views.wide.bill, replace(views.drs.bill, spent=Resources())
+
+    def hide(plan: FrozenPlan) -> FrozenPlan:
+        ledger = plan.plan.allocation
+        wrong = allocate_budget(ledger.mode, bills, ledger.blocks, ledger.policy)
+        return frozen(tmp_path / "understated" / plan.ref.key, plan.profile,
+                      replace(plan.plan, allocation=wrong))
+
+    changed = hide(plans[0]), hide(plans[1])
+    with pytest.raises(ValueError, match="learning bill"):
+        run_e2(changed, views, Drivers(observe, driver, proof))
+    with pytest.raises(ValueError, match="learning bill"):
+        read_e2(changed, views, proof)
+    for plan in changed:
+        root = plan.registry.archive / plan.ref.key
+        assert not (root / "sessions").exists() and not (root / "results/e2").exists()
+    views.verify()
+    assert views.drs.bill.spent == spent
+
+
+@pytest.mark.parametrize("contact", (
+    "mechanism", "transfer", "via-family", "hold", "excluded", "alias",
+    "wide_input", "paired_gds", "wide_rejected", "prefix_rejected", "C", "T", "independent",
+))
+def test_actual_learning_contacts_rejected_before_callbacks(tmp_path: Path, contact: str) -> None:
+    from rsi_eda.drs.validation import _recorded_scene
+    from rsi_eda.evaluation.splits import audit_splits
+    from rsi_eda.synthetic.signature import GridPolicy
+    from .test_splits import registry
+
+    plans, views, driver, proof = setup_groups(tmp_path)
+    prefix = Path(json.loads(views.wide.registration.read_bytes())["path"])
+    index = json.loads(views.drs.index.read_bytes())
+    item, = SPLIT.materials
+    material = item.material
+    profile = plans[0].profile
+    registered = registry(item)
+    if contact in ("C", "T", "independent", "wide_rejected", "prefix_rejected"):
+        if contact in ("C", "T"):
+            raw = index["arms"]["arms"][int(contact == "T")]["scene"]
+        elif contact == "independent":
+            cases = json.loads((views.drs.index.parent / "registration.json").read_bytes())[3]
+            raw = cases[0]["material"]["scene"]
+        else:
+            source = prefix if contact == "prefix_rejected" else views.wide.index
+            batch = json.loads(source.read_bytes())["batches"][0]
+            archive = Path(batch["tasks"][1]["archive"]["path"])
+            raw = json.loads((archive.parent.parent / "initial-0.json").read_bytes())["scene"]
+        scene = _recorded_scene(raw)
+        shifted = tuple(replace(f, points=tuple((x + 17, y) for x, y in f.points))
+                        for f in scene.features)
+        material = replace(material, scene=replace(scene, features=shifted))
+        registered.grid = GridPolicy(rule_bundle=scene.rule_bundle, x_period=1, y_period=1)
+    elif contact in ("wide_input", "paired_gds"):
+        task = json.loads(views.wide.index.read_bytes())["batches"][0]["tasks"][1]
+        archive = json.loads(Path(task["archive"]["path"]).read_bytes())
+        touched = (archive["steps"][0]["input_digest"] if contact == "wide_input"
+                   else index["events"][0]["gds_digest"])
+        profile = replace(profile, inputs=(replace(profile.inputs[0], rendered_gds=touched),))
+    elif contact == "alias":
+        registered.sources += (replace(material.source, source="w-000001", material_digest="9" * 64),)
+    else:
+        material = replace(material, source=replace(material.source, family_id=contact))
+        registered.sources = (material.source,)
+    split = audit_splits((replace(item, material=material),), registered, ())
+    assert split.allowed and split.unseen == ("case",)
+
+    def register(plan: FrozenPlan) -> FrozenPlan:
+        return frozen(tmp_path / "contact" / plan.ref.key, profile, replace(plan.plan, split=split))
+
+    changed = register(plans[0]), register(plans[1])
+    calls: list[str] = []
+
+    def guarded(scope: RunScope) -> RsiEdaDriver:
+        calls.append(scope.session)
+        return driver(scope)
+
+    with pytest.raises(ValueError, match="learning contact"):
+        run_e2(changed, views, Drivers(observe, guarded, proof))
+    with pytest.raises(ValueError, match="learning contact"):
+        read_e2(changed, views, proof)
+    assert not calls
+    assert all(not (p.registry.archive / p.ref.key / "sessions").exists() for p in changed)
+
+
+def test_paid_startup_outage_retries_only_the_same_registered_slot(tmp_path: Path) -> None:
+    from rsi_eda.evaluation.e2 import StartupFailure
+
+    plans, views, driver, proof = setup_groups(tmp_path)
+    cost = Resources(api=1, seconds=2)
+
+    def start(scope: RunScope) -> RsiEdaDriver | StartupFailure:
+        if not scope.index and scope.pair.repeat == 1 and scope.technical_attempt == 1:
+            return StartupFailure(scope.session, ORDER.service, cost, "service unavailable")
+        return driver(scope)
+
+    def delivered(scope: RunScope) -> Evidence:
+        if not scope.output.exists():
+            raise ValueError("no physical outputs on a startup outage")
+        return proof(scope)
+
+    result = run_e2(plans, views, Drivers(observe, start, delivered))
+    for group, difference in zip(result.groups, (3, -1), strict=True):
+        assert not group.error, group.error
+        assert group.paired and group.paired.effective == 2 and group.paired.mean_difference == difference
+        assert len(group.rows) == 5 and group.paid.api == 5 and group.paid.drc == 4
+        first, second = (r for r in group.rows if r.arm == W.arm and r.repeat == 1)
+        assert first.attempt.retry and first.attempt.status == "infrastructure"
+        assert first.cost == cost and first.score is None and first.validity == "invalid"
+        assert first.attempt.archive.is_file() and first.attempt.pin.is_file()
+        assert first.attempt.scope.session != second.attempt.scope.session
+        assert first.attempt.scope.pair == second.attempt.scope.pair
+        assert second.technical_attempt == 2 and second.attempt.scope.spent == cost
+        assert second.attempt.scope.budget == first.attempt.scope.limit - cost
+        assert second.validity == "valid" and group.accounts[0].repair_spent.api == 3
+
+    restored = read_e2(plans, views, delivered)
+    assert [g.payload() for g in restored.groups] == [g.payload() for g in result.groups]
+    first.attempt.archive.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        read_e2(plans, views, proof)
+    with pytest.raises(ValueError):
+        result.verify(views)
+
+
+def test_unverified_outages_cannot_authorize_a_retry(tmp_path: Path) -> None:
+    from rsi_eda.evaluation.e2 import StartupFailure
+
+    plans, views, driver, proof = setup_groups(tmp_path)
+    fee = Resources(api=1)
+    faults = iter(("wrong_session", "wrong_service", "drift", "output",
+                   "ordinary", "exhausted", "blank", "repeated"))
+    cases: dict[str, str] = {}
+
+    def start(scope: RunScope) -> StartupFailure:
+        fault = "repeated" if scope.technical_attempt == 2 else next(faults)
+        cases[scope.session] = fault
+        if fault == "ordinary":
+            raise RuntimeError("service unavailable")
+        if fault == "output":
+            (scope.root / "drafts" / "answer.txt").write_text("already attempted")
+        return StartupFailure("other" if fault == "wrong_session" else scope.session,
+                              "other" if fault == "wrong_service" else ORDER.service,
+                              Resources(api=scope.budget.api) if fault == "exhausted" else fee,
+                              "" if fault == "blank" else "service unavailable")
+
+    def observed(scope: RunScope) -> Observation:
+        result = observe(scope)
+        if cases[scope.session] == "drift":
+            return replace(result, arm=replace(result.arm, skills=True))
+        return result
+
+    result = run_e2(plans, views, Drivers(observed, start, proof))
+    result.verify(views)
+    rows = [r for g in result.groups for r in g.rows]
+    assert len(rows) == 9 and all(r.validity == "invalid" and not r.score_ref for r in rows)
+    assert all(g.paired and not g.paired.effective for g in result.groups)
+    for row in rows:
+        scope = row.attempt.scope
+        fault = cases[scope.session]
+        assert row.attempt.retry == (fault == "repeated" and scope.technical_attempt == 1)
+        assert (row.attempt.status == "infrastructure") == (fault in ("repeated", "exhausted"))
+        if fault == "wrong_session":
+            assert row.cost is None
+        elif fault == "exhausted":
+            assert row.cost == Resources(api=scope.limit.api)
+        else:
+            assert row.cost == (Resources() if fault == "ordinary" else fee)
+    # Reopening loads a fresh parser function. Compare the complete serialized
+    # groups and each attempt, independent of Python callback identity.
+    reopened = read_e2(plans, views, proof)
+    assert [g.payload() for g in reopened.groups] == [g.payload() for g in result.groups]
+    assert [r.attempt for g in reopened.groups for r in g.rows] == [r.attempt for r in rows]
+
+
+@pytest.mark.parametrize("origin, family", (("acceptance", "mechanism"), ("development", "hold")))
+def test_additional_split_material_must_respect_held_out_families(
+    tmp_path: Path, origin: str, family: str,
+) -> None:
+    from rsi_eda.evaluation.splits import audit_splits
+    from .test_splits import block, registry
+
+    plans, views, driver, proof = setup_groups(tmp_path)
+    item = block("registered", origin, width=31, key="3")
+    item = replace(item, material=replace(item.material,
+                   source=replace(item.material.source, family_id=family)))
+    materials = (*SPLIT.materials, item)
+    split = audit_splits(materials, registry(*materials), ())
+    assert split.allowed
+
+    def update(plan: FrozenPlan) -> FrozenPlan:
+        return frozen(tmp_path / "new" / plan.ref.key, plan.profile, replace(plan.plan, split=split))
+
+    changed = update(plans[0]), update(plans[1])
+    with pytest.raises(ValueError, match="learning contact.*registered"):
+        run_e2(changed, views, Drivers(observe, driver, proof))
+    with pytest.raises(ValueError, match="learning contact.*registered"):
+        read_e2(changed, views, proof)
+
+
+@pytest.mark.parametrize("route, task", (("prefix", 0), ("wide", 1)))
+def test_learning_contact_includes_edited_wide_geometry(tmp_path: Path, route: str, task: int) -> None:
+    from rsi_eda.drs.validation import _recorded_scene
+    from rsi_eda.evaluation.splits import audit_splits
+    from rsi_eda.synthetic.signature import GridPolicy
+    from .test_splits import registry
+
+    plans, views, driver, proof = setup_groups(tmp_path)
+    path = (Path(json.loads(views.wide.registration.read_bytes())["path"])
+            if route == "prefix" else views.wide.index)
+    batch = json.loads(path.read_bytes())["batches"][0]
+    scene = _recorded_scene(batch["samples"][task]["sample"]["scene"])
+    action = batch["decisions"][task]["action"]
+    assert action["role"] == "right" and action["delta"] == 4
+    source, = (f.source for f in scene.features if f.role == "right")
+    # A different origin, with the known four-DBU edit on every instance.
+    features = tuple(replace(f, points=tuple((x + (21 if f.source == source else 17), y)
+                                              for x, y in f.points)) for f in scene.features)
+    item, = SPLIT.materials
+    item = replace(item, material=replace(item.material, scene=replace(scene, features=features)))
+    families = registry(item)
+    families.grid = GridPolicy(rule_bundle=scene.rule_bundle, x_period=1, y_period=1)
+    split = audit_splits((item,), families, ())
+    assert split.allowed and split.unseen == ("case",)
+
+    def update(plan: FrozenPlan) -> FrozenPlan:
+        return frozen(tmp_path / "candidate" / plan.ref.key, plan.profile, replace(plan.plan, split=split))
+
+    changed = update(plans[0]), update(plans[1])
+    with pytest.raises(ValueError, match="learning contact.*case"):
+        run_e2(changed, views, Drivers(observe, driver, proof))
+    with pytest.raises(ValueError, match="learning contact.*case"):
+        read_e2(changed, views, proof)
+
+
+@pytest.mark.parametrize("disclose", (False, True))
+def test_prior_refusal_propagates_actual_learning_contact(tmp_path: Path, disclose: bool) -> None:
+    from rsi_eda.evaluation.splits import audit_splits
+    from rsi_eda.wide.partition import place_family
+    from .test_splits import block, registry
+
+    plans, views, driver, proof = setup_groups(tmp_path)
+    case = block()
+    other = block("archive", "development", width=9, key="3")
+    other = replace(other, material=replace(other.material,
+                    source=replace(other.material.source, family_id="mechanism")))
+    families = registry(case, other)
+    refused = place_family(other.material, "development", "replay", families)
+    assert not refused.allowed and refused.reason == "unregistered_use"
+    if disclose:
+        families.contacts = (other.name,)
+    split = audit_splits((case,), families, ())
+    assert split.allowed and split.unseen == (() if disclose else ("case",))
+
+    def update(plan: FrozenPlan) -> FrozenPlan:
+        return frozen(tmp_path / "contacts" / plan.ref.key, plan.profile, replace(plan.plan, split=split))
+
+    changed = update(plans[0]), update(plans[1])
+    if disclose:
+        report = run_e2(changed, views, Drivers(observe, driver, proof))
+        report.verify(views)
+        assert all(g.paired and g.paired.effective == 2 for g in report.groups)
+        assert not read_e2(changed, views, proof).groups[0].plan.plan.split.unseen
+    else:
+        with pytest.raises(ValueError, match="learning contact.*case"):
+            run_e2(changed, views, Drivers(observe, driver, proof))
+        with pytest.raises(ValueError, match="learning contact.*case"):
+            read_e2(changed, views, proof)
