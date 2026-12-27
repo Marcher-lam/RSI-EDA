@@ -10,6 +10,8 @@ from hashlib import sha256
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
+import klayout.db as db
+
 from rsi_eda.actor.dispatch import Binding as EditBinding
 from rsi_eda.actor.dispatch import Context, EditLock, EditScope, Workspace, run_bound_edit
 from rsi_eda.actor.interpreter import Limits as ProgramLimits
@@ -22,6 +24,7 @@ from rsi_eda.actor.session import Answer, ApiBudget, Request, Session, ask
 from rsi_eda.block.permissions import BLOCK_METAL_LAYERS, BLOCK_VIA_LAYERS
 from rsi_eda.gates.g2 import judge
 from rsi_eda.gates.locations import Location
+from rsi_eda.gates.pair_checks import Endpoint
 from rsi_eda.memory.binding import Binding, BindingRequest, bind
 from rsi_eda.memory.objects import ObjectStore
 from rsi_eda.memory.match import Contributor, LocalFacts, Target
@@ -419,7 +422,17 @@ def _target_edge_facts(target: Location, rule: mechanism.DevelopmentRule,
         status = "multiple" if len(roles) > 1 else "unique" if roles else "unknown"
         edges.append({"edge": (start, end), "roles": roles, "status": status,
                       "identities": [identities[role] for role in roles]})
-    return {"target": label, "layer": rule.layer, "datatype": rule.datatype, "edges": edges}
+    result: dict[str, object] = {"target": label, "layer": rule.layer,
+                                 "datatype": rule.datatype, "edges": edges}
+    if (a == c and e == g and a != e and max(min(b, d), min(f, h)) < min(max(b, d), max(f, h))
+            and all(item["status"] == "unique" for item in edges)):
+        left, right = (0, 1) if a < e else (1, 0)
+        owners = [layer[str(tuple(sorted(segment)))][0] for segment in pair]
+        if owners[left] != owners[right]:
+            result["x_spacing_dbu"] = dict(left_x=min(a, e), right_x=max(a, e),
+                                           left_role=owners[left], right_role=owners[right],
+                                           measured=abs(a - e), minimum=rule.spacing_dbu)
+    return result
 
 
 def connections_by_task(plan: BatchPlan, connections: tuple[ConnectionBinding, ...]) -> dict[str, ConnectionBinding]:
@@ -467,6 +480,76 @@ def _connectivity(slot: Slot, parent: AdmittedParent, connection: ConnectionBind
             "components": groups, "nonconductive": excluded}
 
 
+def _orientation(feature: Feature) -> db.Trans:
+    if not feature.path:
+        return db.Trans()
+    instance, = feature.path
+    return db.Trans(instance.rotation, instance.mirror, 0, 0)
+
+
+def _endpoint_constraints(slot: Slot, features: tuple[Feature, ...]) -> dict[str, object]:
+    """Fixed top-level DBU points and necessary endpoint-only limits, never a verdict."""
+    unknown: dict[str, object] = {"status": "unknown", "by_role": {}, "delta_bounds": {}}
+    limit = slot.max_delta
+    if not slot.endpoints or type(limit) is not int or limit <= 0:
+        return unknown
+    roles = {f.role: f for f in features}
+    points: dict[str, list[tuple[int, int]]] = {}
+    for endpoint in slot.endpoints:
+        if (type(endpoint) is not Endpoint or type(endpoint.role) is not str or endpoint.role not in roles
+                or type(endpoint.x) is not int or type(endpoint.y) is not int):
+            return unknown
+        points.setdefault(endpoint.role, []).append((endpoint.x, endpoint.y))
+    if isinstance(slot.binding, mechanism.Binding):
+        by_net: dict[str, set[tuple[int, int]]] = {}
+        for item in features:
+            by_net.setdefault(item.net, set()).update(points.get(item.role, ()))
+        if any(len(anchors) < 2 for anchors in by_net.values()):
+            return unknown
+    elif not set(slot.binding.goal.roles).issubset(points):
+        return unknown
+    rectangles = set()
+    for role, group in points.items():
+        vertices = roles[role].points
+        # KLayout stores integer DBU in signed 32-bit coordinates. Reject wraparound
+        # before testing the actual contour, including nonrectangular fixed objects.
+        if any(not -(2**31) <= c < 2**31 for pair in (*vertices, *group) for c in pair):
+            return unknown
+        polygon = db.Polygon([db.Point(*p) for p in vertices])
+        if not all(polygon.inside(db.Point(*p)) for p in group):
+            return unknown
+        if len(vertices) == 4 and polygon.is_box():
+            rectangles.add(role)
+        group.sort()
+
+    sources: dict[str, list[Feature]] = {}
+    for feature in features:
+        sources.setdefault(feature.source, []).append(feature)
+    bounds: dict[str, dict[str, tuple[int, int]]] = {}
+    for feature in features:
+        if feature.protected or not feature.actions:
+            continue
+        peers = sources[feature.source]
+        if any(p.role not in rectangles or len(p.path) > 1 for p in peers):
+            return unknown
+        lo, hi = -limit, limit
+        # Express each placement along the selected role's +x. Only orientation
+        # matters as the offsets cancel in the anchor-to-edge distances.
+        normal = _orientation(feature).inverted() * db.Vector(1, 0)
+        for peer in peers:
+            axis = _orientation(peer) * normal
+            contour = [axis.x * x + axis.y * y for x, y in peer.points]
+            anchors = [axis.x * x + axis.y * y for x, y in points[peer.role]]
+            lo = max(lo, max(anchors) - max(contour))
+            hi = min(hi, min(anchors) - min(contour))
+        actions = set(feature.actions)
+        if "move_edge" in actions:
+            actions.update(("move_left", "move_right"))
+        intervals = {"translate_x": (lo, hi), "move_left": (-limit, hi), "move_right": (lo, limit)}
+        bounds[feature.role] = {k: v for k, v in intervals.items() if k in actions}
+    return {"status": "known", "by_role": points, "delta_bounds": bounds}
+
+
 def visible_task(slot: Slot, parent: AdmittedParent, found: Retrieval, locked: Binding,
                  *, connection: ConnectionBinding | None = None) -> str:
     """Render a single verified admission for the worker or offline request audit."""
@@ -484,6 +567,7 @@ def visible_task(slot: Slot, parent: AdmittedParent, found: Retrieval, locked: B
     identities = _edge_identities(parent.scene.features, str(connectivity["net_semantics"]), connection)
     return json.dumps({
         "connectivity": connectivity,
+        "endpoint_constraints": _endpoint_constraints(slot, parent.scene.features),
         "mode": "wide", "task_id": slot.pick.seed.task_id, "parent": parent.report.gds_sha256,
         "targets": [f"{t.rule}@{t.key}" for t in parent.policy.targets],
         "rule": asdict(slot.binding.rule), "dbu_pm": parent.scene.dbu_pm,

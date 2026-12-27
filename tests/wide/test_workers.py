@@ -11,6 +11,7 @@ from rsi_eda.actor.model_service import LocalRoute
 from rsi_eda.actor.session import Answer, Request
 from rsi_eda.gates.g2 import Policy
 from rsi_eda.gates.locations import Location
+from rsi_eda.gates.pair_checks import Endpoint
 from rsi_eda.memory.binding import Binding, BindingRequest
 from rsi_eda.memory.genesis import initialize
 from rsi_eda.memory.match import Target
@@ -1036,6 +1037,91 @@ def test_visible_task_distinguishes_electrical_and_placement(tmp_path: Path) -> 
         assert shown["guidance"]["status"] == "miss"
 
 
+def test_endpoint_constraints_use_current_rect_and_both_anchor_extremes(tmp_path: Path) -> None:
+    _, slot, sibling = cases(tmp_path)
+    parent, found, view = connection_inputs(slot)
+    left, right, via = parent.scene.features
+    # The parent has moved since registration. The bound must come from this contour.
+    right = replace(right, actions=("translate_x", "move_left", "move_right"),
+                    points=((18, 0), (30, 0), (30, 16), (18, 16)))
+    parent = replace(parent, scene=replace(parent.scene, features=(left, right, via)))
+    slot = replace(slot, max_delta=5, endpoints=(
+        Endpoint("right", 26, 16), Endpoint("right", 20, 0), Endpoint("right", 23, 5),
+        Endpoint("left", 1, 1), Endpoint("left", 2, 2),
+    ))
+    shown = workers.visible_task(slot, parent, found, view)
+    assert sibling.pick.seed.task_id not in shown and str(tmp_path) not in shown
+    constraints = json.loads(shown)["endpoint_constraints"]
+    assert constraints == {
+        "status": "known",
+        "by_role": {"left": [[1, 1], [2, 2]], "right": [[20, 0], [23, 5], [26, 16]]},
+        "delta_bounds": {"right": {"translate_x": [-4, 2], "move_left": [-5, 2], "move_right": [-4, 5]}},
+    }
+    assert workers.visible_task(replace(slot, endpoints=slot.endpoints[::-1]), parent, found, view) == shown
+    pinned = replace(slot, endpoints=slot.endpoints + (Endpoint("right", 18, 4), Endpoint("right", 30, 8)))
+    constraints = json.loads(workers.visible_task(pinned, parent, found, view))["endpoint_constraints"]
+    assert constraints["delta_bounds"]["right"]["translate_x"] == [0, 0]
+
+
+@pytest.mark.parametrize("mirror,y,lo,hi", [(True, 28, -6, 2), (False, 42, -2, 8)])
+def test_endpoint_constraints_intersect_rotated_placements(
+    tmp_path: Path, mirror: bool, y: int, lo: int, hi: int,
+) -> None:
+    _, _, slot = cases(tmp_path)
+    binding = slot.binding
+    assert isinstance(binding, transfer.Binding)
+    first, second, block = binding.material.copies
+    material = replace(binding.material, copies=(first, replace(second, mirror=mirror), block))
+    slot = replace(slot, binding=replace(binding, material=material), endpoints=(
+        Endpoint("i0001_pad", 34, 1), Endpoint("i0002_pad", 96, y), Endpoint("wall", 2, 2),
+    ))
+    shown = json.loads(workers.visible_task(slot, *connection_inputs(slot)))
+    # The first placement's +x points along +y at its mirrored peer, -y otherwise.
+    # Conversely the peer's +x points along +y at the first placement in either case.
+    assert shown["endpoint_constraints"] == {
+        "status": "known",
+        "by_role": {"i0001_pad": [[34, 1]], "i0002_pad": [[96, y]], "wall": [[2, 2]]},
+        "delta_bounds": {
+            "i0001_pad": {"move_left": [-10, hi], "move_right": [lo, 10]},
+            "i0002_pad": {"move_left": [-10, 1], "move_right": [-6, 10]},
+        },
+    }
+    assert shown["connectivity"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "missing_peer", "foreign", "bool", "outside", "notch", "overflow", "polygon", "path",
+])
+def test_endpoint_constraints_withhold_unbound_facts(tmp_path: Path, case: str) -> None:
+    _, sibling, slot = cases(tmp_path)
+    parent, found, view = connection_inputs(slot)
+    near, far, wall = slot.endpoints
+    if case == "missing":
+        slot = replace(slot, endpoints=())
+    elif case == "missing_peer":
+        slot = replace(slot, endpoints=(near, wall))
+    elif case == "foreign":
+        slot = replace(slot, endpoints=(*slot.endpoints, Endpoint(sibling.pick.seed.task_id, 11, 3)))
+    elif case == "bool":
+        slot = replace(slot, endpoints=(replace(near, y=True), far, wall))
+    elif case == "outside":
+        slot = replace(slot, endpoints=(near, replace(far, x=103), wall))
+    elif case == "notch":
+        # Inside the bounding box but outside this L-shaped wall.
+        slot = replace(slot, endpoints=(near, far, Endpoint("wall", 11, 14)))
+    elif case == "overflow":
+        slot = replace(slot, endpoints=(near, replace(far, x=far.x + 2**32), wall))
+    else:
+        peer = next(f for f in parent.scene.features if f.role == far.role)
+        changed = (replace(peer, points=((90, 26), (102, 26), (102, 40), (94, 40), (94, 30), (90, 30)))
+                   if case == "polygon" else replace(peer, path=peer.path * 2))
+        features = tuple(changed if f is peer else f for f in parent.scene.features)
+        parent = replace(parent, scene=replace(parent.scene, features=features))
+    shown = workers.visible_task(slot, parent, found, view)
+    assert sibling.pick.seed.task_id not in shown and str(tmp_path) not in shown
+    assert json.loads(shown)["endpoint_constraints"] == {"status": "unknown", "by_role": {}, "delta_bounds": {}}
+
+
 def transfer_declaration(slot: Slot) -> workers.ConnectionIntent:
     return workers.ConnectionIntent(
         slot.pick.seed.task_id, 0, slot.binding.material.digest, slot.binding.template.digest, "a" * 64,
@@ -1607,6 +1693,9 @@ def test_target_edge_owners_only_from_current_contours(tmp_path: Path) -> None:
         data = json.loads(shown)
         row, = data["target_edge_facts"]
         assert row["target"] == data["targets"][0]
+        assert row["x_spacing_dbu"] == {"left_x": 12, "right_x": 26, "measured": 14,
+                                       "minimum": slot.binding.rule.spacing_dbu,
+                                       "left_role": roles[0], "right_role": roles[1]}
         assert (row["layer"], row["datatype"]) == (20, 0)
         for i, edge in enumerate(row["edges"]):
             assert edge["edge"] == [[pair[i][0][0], 0], [pair[i][1][0], height]]
@@ -1692,3 +1781,17 @@ def test_target_identity_preserves_exclusions_and_rejects_conflicts(tmp_path: Pa
     scene = replace(parent.scene, features=(*parent.scene.features, collision))
     with pytest.raises(ValueError, match="role"):
         workers.visible_task(flat, replace(parent, scene=scene), found, view)
+
+
+@pytest.mark.parametrize("case", ["fixed", "single", "duplicate", "absent_net"])
+def test_incomplete_endpoint_sets_do_not_authorize_intervals(tmp_path: Path, case: str) -> None:
+    _, flat, shared = cases(tmp_path)
+    slot = shared if case == "fixed" else flat
+    parent, found, view = connection_inputs(slot)
+    endpoints = slot.endpoints[:-1]
+    if case == "duplicate":
+        endpoints += (endpoints[-1],)
+    elif case == "absent_net":
+        endpoints = slot.endpoints[2:]
+    text = workers.visible_task(replace(slot, endpoints=endpoints), parent, found, view)
+    assert json.loads(text)["endpoint_constraints"] == {"status": "unknown", "by_role": {}, "delta_bounds": {}}
