@@ -89,3 +89,104 @@ def test_swapped_memory_markers_do_not_launch(tmp_path: Path) -> None:
     result = apply_pair(plan, replace(admission, starts=(c, altered)),
                         Intervention(tmp_path, recorded, POINTS), ledger)
     assert result.mismatches == ("T:initial_binding",) and not result.ends and ledger.spent == 2
+
+
+def joint_trial(root: Path, *, y: int = 0, tolerance: int = 1,
+                counterexample: bool = False) -> tuple[PairPlan, PairAdmission, Ledger]:
+    from dataclasses import replace
+
+    ledger = Ledger(4)
+    margins = (6, 2) if counterexample else (7, 4)
+    d = replace(design(), minimum=5, tolerance=tolerance, margins=margins)
+    plan = register_pair(selected(root), d, Policy(), ledger)
+    s = scene()
+    under = replace(s.features[1], role="under", source="under", protected=True, actions=(),
+                    points=((15, y), (24, y), (24, y + 2), (15, y + 2)))
+    s = replace(s, features=(*s.features, under), bounds=Rect(0, 0, 64, 12))
+    pair = derive_arms(plan, Baseline("via-family", s))
+    return plan, admit_pair(plan, pair, Runtime(root, recorded), ledger), ledger
+
+
+def no_via_error(event: Event) -> tuple[Marker, ...]:
+    return spacing() if event.stage == "initial" else ()
+
+
+def test_end_gap_follows_joint_metal_in_registered_projection(tmp_path: Path) -> None:
+    from rsi_eda.drs.intervention import Intervention, apply_pair
+
+    for y, gap in ((0, 5), (10, 7)):
+        root = tmp_path / str(y)
+        plan, opening, ledger = joint_trial(root, y=y)
+        evidence = apply_pair(plan, opening, Intervention(root, no_via_error, POINTS), ledger)
+        assert evidence.spent == 4 and not evidence.mismatches
+        assert tuple(end.gap for end in evidence.ends) == (gap, gap)
+        assert all(end.action.delta == 3 and end.verdict.advance for end in evidence.ends)
+
+
+def test_intervention_rechecks_both_starts_after_mapping(tmp_path: Path) -> None:
+    from rsi_eda.drs.intervention import Draft, Intervention, apply_pair
+
+    plan, opening, ledger = ready(tmp_path)
+    calls: list[Event] = []
+
+    def switch(side: str, draft: Draft) -> Draft:
+        if side == "T":
+            opening.starts[0].report.report.write_bytes(b"swapped")
+        return draft
+
+    def record(event: Event) -> tuple[Marker, ...]:
+        calls.append(event)
+        return recorded(event)
+
+    proof = apply_pair(plan, opening, Intervention(tmp_path, record, POINTS, switch), ledger)
+    assert proof.mismatches == ("C:initial_binding",)
+    assert not calls and not proof.ends and ledger.spent == 2
+
+
+def test_modified_rule_bundle_stops_both_interventions(tmp_path: Path) -> None:
+    from rsi_eda.drs.intervention import Intervention, apply_pair
+
+    plan, opening, ledger = ready(tmp_path)
+    opening.starts[1].report.report.with_name("controlled.json").write_bytes(b"changed")
+    proof = apply_pair(plan, opening, Intervention(tmp_path, recorded, POINTS), ledger)
+    assert proof.mismatches == ("T:initial_binding",)
+    assert not proof.ends and proof.spent == ledger.spent == 2
+
+
+def test_repeated_target_rows_preserve_multiplicity(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from rsi_eda.drs.intervention import Intervention, apply_pair
+
+    ledger = Ledger(4)
+    plan = register_pair(selected(tmp_path), design(), Policy(), ledger)
+    s = scene()
+    counted = replace(s, goals=(replace(s.goals[0], min_count=2, max_count=2),))
+    pair = derive_arms(plan, Baseline("via-family", counted))
+    opening = admit_pair(plan, pair, Runtime(tmp_path, lambda _: spacing() * 2), ledger)
+    evidence = apply_pair(plan, opening, Intervention(tmp_path, recorded, POINTS), ledger)
+    assert evidence.spent == 4 and len(evidence.ends) == 2
+    assert [end.verdict.removed for end in evidence.ends] == [2, 2]
+    assert all(len(end.verification.parent_facts or ()) == 2 for end in evidence.ends)
+
+
+def test_one_sided_tool_and_unit_drift(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from decimal import Decimal
+    from rsi_eda.drs.intervention import Intervention, apply_pair
+    from rsi_eda.physical.preflight import Preflight
+
+    for i in range(3):
+        root = tmp_path / str(i)
+        plan, opening, ledger = ready(root)
+        c, t = opening.starts
+        profile = t.report.env.profile
+        drift = (replace(profile, dbu_nm=Decimal("2")),
+                 replace(profile, top_cell="OTHER"),
+                 replace(profile, klayout_path="/other",
+                         observed=replace(profile.observed, klayout_path="/other")))[i]
+        report = replace(t.report, env=Preflight(drift))
+        assert report.env.runnable
+        altered = replace(opening, starts=(c, replace(t, report=report)))
+        evidence = apply_pair(plan, altered, Intervention(root, recorded, POINTS), ledger)
+        assert evidence.mismatches == ("T:initial_binding",)
+        assert ledger.spent == 2 and not evidence.ends

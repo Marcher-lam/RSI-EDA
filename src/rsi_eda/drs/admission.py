@@ -1,13 +1,10 @@
 """G1 over controlled marker recordings and locally round-tripped W16 GDS."""
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 
-from rsi_eda.core.geometry import gap
-from rsi_eda.synthetic.signature import GridPolicy
-from rsi_eda.wide.signature import scene_signature
 from rsi_eda.drs.derive import ArmScenes, Arm
 from rsi_eda.drs.protocol import Ledger, PairPlan
 from rsi_eda.gates.g1 import Admission, Scenario, admit_initial
@@ -15,6 +12,7 @@ from rsi_eda.memory.request import canonical_bytes, canonical_digest
 from rsi_eda.physical.preflight import Preflight, ProbeRecord, ProcessProfile
 from rsi_eda.synthetic.pair import Target
 from rsi_eda.wide.mechanism import flat_gds
+from rsi_eda.wide.signature import Scene
 from rsi_eda.wide.mechanism_backend import Bound, Layout, box
 from rsi_eda.physical.full_drc import DrcEvidence, Marker
 
@@ -49,10 +47,11 @@ class PairAdmission:
     starts: tuple[Start, Start]
     history: tuple[Start, ...]
     retries: int
+    signatures: tuple[tuple[str, str], ...]
 
     @property
     def token(self) -> str:
-        return canonical_digest((self.scenes, self.revision, self.retries, tuple(
+        return canonical_digest((self.scenes, self.revision, self.retries, self.signatures, tuple(
             (s.decision, s.report.verification_id, s.report.gds.sha256, s.report.report_sha256)
             for s in (*self.history, *self.starts))))
 
@@ -91,18 +90,68 @@ def replay_report(plan: PairPlan, arm: Arm, runtime: Runtime, ledger: Ledger,
                     grid_dbu=1, grid_origin_dbu=(0, 0), spacing_rule="SPACE", scope="full"))
     ledger.held -= 1
     ledger.spent += 1
+    failure = ""
     try:
         markers = runtime.recording(event)
-    except (TimeoutError, OSError):
+    except Exception as exc:
+        # The recording boundary has already consumed a check. Seal a failed
+        # attempt even if the provider raises instead of returning None.
+        failure = f"{type(exc).__name__}: {exc}"
         markers = None
     if gds.path.is_symlink() or not gds.path.is_file() or gds.path.read_bytes() != raw:
         markers = None
     report = folder / "controlled-report.json"
-    data = canonical_bytes(dict(controlled=True, event=event, markers=markers))
+    row: dict[str, object] = dict(controlled=True, event=event, markers=markers)
+    if markers is None:
+        failure = failure or "missing recording"
+        row["failure"] = failure
+    data = canonical_bytes(row)
     report.write_bytes(data)
     return DrcEvidence(key, gds, env, None, ("controlled-replay",), report,
                        report_sha256=sha256(data).hexdigest(), categories=CATALOG,
-                       markers=markers, reason="missing recording" if markers is None else "")
+                       markers=markers, reason=failure)
+
+
+def _start_target(arm: Arm, expected: str) -> Target:
+    goal, = arm.scene.goals
+    if (any(type(n) is not int or n < 0 for n in
+            (goal.min_count, goal.max_count, goal.tolerance_dbu))
+            or goal.min_count > goal.max_count
+            or goal.expect != "violation" or not goal.min_count
+            or goal.interval is None or goal.match_policy != "unique_pair_and_window_v1"
+            or goal.completion != "remove_bound_markers" or goal.allowed_incidental):
+        raise ValueError("unsupported controlled goal")
+    low, high = (0, 0) if expected == "clean" else (goal.min_count, goal.max_count)
+    return Target(target_id="space", rule=goal.rule, layer=1, datatype=0,
+                    window=goal.window, interval=goal.interval, object_roles=("left", "right"),
+                    min_count=low, max_count=high, tolerance_dbu=goal.tolerance_dbu,
+                    allowed_incidental=(), expect=expected)
+
+
+def start_decision(arm: Arm, expected: str, report: DrcEvidence) -> Admission:
+    """Recompute the controlled G1 from declarations, report and actual metal edges."""
+    decision = admit_initial(Scenario((_start_target(arm, expected),)), report)
+    if decision.status != "ADMITTED":
+        return decision
+    markers = report.markers or ()
+    if (any(type(m.multiplicity) is not int or m.multiplicity < 1 for m in markers)
+            or sum(m.multiplicity for m in markers) != decision.goals[0].count):
+        return replace(decision, status="REJECTED", reason="space: unassigned marker")
+    objects = {f.role: box(f) for f in arm.scene.features}
+    left, right = objects["left"], objects["right"]
+    for marker in markers:
+        bounds, span = marker.bounds, marker.projection
+        if (bounds.x0 != left.x1 or bounds.x1 != right.x0
+                or not max(left.y0, right.y0) <= span.lo < span.hi <= min(left.y1, right.y1)
+                or (bounds.y0, bounds.y1) != (span.lo, span.hi)):
+            return replace(decision, status="REJECTED", reason="space: inconsistent edges")
+    return decision
+
+
+def _fixed_contract(scene: Scene) -> str:
+    """A rebuild can move contours but cannot redefine roles, permissions or goals."""
+    fixed = tuple(replace(f, points=()) for f in sorted(scene.features, key=lambda f: f.role))
+    return canonical_digest(replace(scene, features=fixed))
 
 
 def admit_pair(plan: PairPlan, arms: ArmScenes, runtime: Runtime, ledger: Ledger,
@@ -113,13 +162,15 @@ def admit_pair(plan: PairPlan, arms: ArmScenes, runtime: Runtime, ledger: Ledger
     retries = 0
     expected_token = plan.identity
     c, t = arms.arms
+    signatures = previous.signatures if previous else ()
+    current = (c.signature, t.signature)
     if previous is not None:
         if (previous.admitted or previous.scenes.identity != plan.identity
                 or previous.scenes.arms[0].family != c.family
+                or _fixed_contract(previous.scenes.baseline.scene) != _fixed_contract(arms.baseline.scene)
                 or previous.revision >= plan.policy.rebuilds
                 or not any(x.decision.status == "REJECTED" for x in previous.starts)
-                or all(flat_gds("CONTROLLED", old.scene) == flat_gds("CONTROLLED", new.scene)
-                       for old, new in zip(previous.scenes.arms, arms.arms))):
+                or current in signatures):
             raise ValueError("unapproved reconstruction")
         expected_token = previous.token
         revision = previous.revision + 1
@@ -130,26 +181,18 @@ def admit_pair(plan: PairPlan, arms: ArmScenes, runtime: Runtime, ledger: Ledger
             or (c.side, t.side) != ("C", "T") or c.baseline != t.baseline or c.family != t.family):
         raise ValueError("unbound pair or insufficient reserve")
 
-    grid = GridPolicy(rule_bundle=plan.design.bundle, x_period=1, y_period=1)
-    for item, margin in zip(arms.arms, plan.design.margins):
-        objects = {f.role: box(f) for f in item.scene.features}
-        if (scene_signature(item.scene, grid, "v1").digest != item.signature
-                or item.margin != margin or objects["via"].x0 - objects["right"].x0 != margin
-                or item.gap != plan.design.gap or item.scene.goals[0].interval != plan.design.interval
-                or gap(objects["left"], objects["right"], plan.design.interval) != item.gap):
-            raise ValueError("unbound scene measurements")
+    arms.verify(plan)
+    for arm, expected in zip(arms.arms, plan.design.expected, strict=True):
+        if _fixed_contract(arm.scene) != _fixed_contract(arms.baseline.scene):
+            raise ValueError("changed baseline goal or fixed contract")
+        _start_target(arm, expected)
 
     def start(arm: Arm, expected: str) -> Start:
         nonlocal retries
-        goal, = arm.scene.goals
-        count = int(expected == "violation")
-        target = Target(target_id="space", rule="SPACE", layer=1, datatype=0,
-                        window=goal.window, interval=plan.design.interval, object_roles=("left", "right"),
-                        min_count=count, max_count=count, tolerance_dbu=0, allowed_incidental=(), expect=expected)
         attempt = 0
         while True:
             report = replay_report(plan, arm, runtime, ledger, revision, "initial", attempt)
-            result = Start(report, admit_initial(Scenario((target,)), report))
+            result = Start(report, start_decision(arm, expected, report))
             if result.decision.status != "UNVERIFIED" or retries >= plan.policy.retries:
                 return result
             history.append(result)
@@ -157,6 +200,6 @@ def admit_pair(plan: PairPlan, arms: ArmScenes, runtime: Runtime, ledger: Ledger
             attempt += 1
 
     starts = (start(c, plan.design.expected[0]), start(t, plan.design.expected[1]))
-    admission = PairAdmission(arms, revision, starts, tuple(history), retries)
+    admission = PairAdmission(arms, revision, starts, tuple(history), retries, (*signatures, current))
     ledger.registration = admission.token
     return admission

@@ -1,6 +1,7 @@
 """Hand off controlled, sealed counterexamples to Learn and L99 in a private fork."""
 import json
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 
 from rsi_eda.drs.admission import PairAdmission
@@ -16,12 +17,12 @@ from rsi_eda.memory.learn import Claim, LearnBinding, ProposerDecision, SealedTa
 from rsi_eda.memory.objects import ObjectIdentity, safe_path
 from rsi_eda.memory.request import canonical_bytes, canonical_digest
 from rsi_eda.memory.revision import FactRegistry, Observation
-from rsi_eda.memory.settlement import SettlementProposal, settle_one
+from rsi_eda.memory.settlement import ReplayContext, SettlementProposal, replay_settlement, settle_one
 from rsi_eda.memory.snapshot import SnapshotRef, verify_snapshot
 from rsi_eda.wide.prefix import Prefix, restore_prefix
 from rsi_eda.memory.commit import Settlement
 from rsi_eda.memory.objects import ObjectStore
-from rsi_eda.memory.revision import Revision
+from rsi_eda.memory.revision import Revision, revision_to_bytes, revision_to_json
 from rsi_eda.memory.settlement import SettlementPolicy
 
 
@@ -81,8 +82,18 @@ def _approved(exp: Experiment, policy: SettlementPolicy) -> tuple[str, ...]:
     return refs
 
 
-def settle_experiment(binding: Binding, experiment: Experiment, store: ObjectStore,
-                      policy: SettlementPolicy, revision: Revision) -> Settlement:
+@dataclass(frozen=True)
+class _Handoff:
+    task: SealedTask
+    update: SettlementProposal
+    protocol: ExperimentProtocol
+    relative: str
+    raw: bytes
+
+
+def _prepare(binding: Binding, experiment: Experiment, store: ObjectStore,
+             policy: SettlementPolicy, revision: Revision) -> _Handoff:
+    """Reconstruct the exact, controlled submission without writing or publishing."""
     plan, admission, evidence = experiment.plan, experiment.admission, experiment.evidence
     selection, d = plan.selection, plan.design
     marker = store.root / "controlled-drs"
@@ -121,54 +132,90 @@ def settle_experiment(binding: Binding, experiment: Experiment, store: ObjectSto
     task = SealedTask(d.pair_id, plan.identity, admission.revision, "drs", "development", True,
                       "refuted", (key, selection.snapshot, *result.reports), (arms[0].action,),
                       refs, span, ("no generalization",), ("SPACE", "VIA"))
-    view = LearnBinding(task.task_id, task.revision, task.origin, task.split, selection.snapshot,
+    # The immutable L99 request includes Learn's view_id but omits SealedTask.inputs.
+    # Commit to the original snapshot, all four reports and their approval context.
+    locks = tuple(end.verification.lock_digest for end in evidence.ends)
+    view_id = canonical_digest((selection.snapshot, plan, task, protocol, result, admission.token,
+                                policy.permits, locks))
+    view = LearnBinding(task.task_id, task.revision, task.origin, task.split, view_id,
                         (old.guidance.claim,))
     decision = ProposerDecision("refine", revision.change_reason, refs,
                                 (Claim(claim.proposition, "counterexample", span),))
     proposal = propose(view, task, lambda _: decision, 1)
     relative = f"audit/drs/{key}.json"
-    safe_path(store.root, relative).parent.mkdir(parents=True, exist_ok=True)
-    path = safe_path(store.root, relative)
     raw = canonical_bytes((plan, task, protocol, result, admission.token, policy.permits,
-                           tuple(end.verification.lock_digest for end in evidence.ends),
-                           proposal, revision))
+                           locks, proposal, revision))
+    return _Handoff(task, SettlementProposal(proposal, revision), protocol, relative, raw)
+
+
+def settle_experiment(binding: Binding, experiment: Experiment, store: ObjectStore,
+                      policy: SettlementPolicy, revision: Revision) -> Settlement:
+    handoff = _prepare(binding, experiment, store, policy, revision)
+    safe_path(store.root, handoff.relative).parent.mkdir(parents=True, exist_ok=True)
+    path = safe_path(store.root, handoff.relative)
     if not path.exists():
         with path.open("xb") as stream:
-            stream.write(raw)
-    if path.is_symlink() or path.read_bytes() != raw:
+            stream.write(handoff.raw)
+    if path.is_symlink() or path.read_bytes() != handoff.raw:
         raise ValueError("changed experiment")
-    return settle_one(binding, task, SettlementProposal(proposal, revision), store,
-                      replace(policy, protocol=protocol))
+    return settle_one(binding, handoff.task, handoff.update, store,
+                      replace(policy, protocol=handoff.protocol))
 
 
 def next_binding(receipt: Settlement, store: ObjectStore, policy: SettlementPolicy,
                  experiment: Experiment) -> Binding | None:
     if receipt.status != "PUBLISHED" or not receipt.commit_id or not receipt.snapshot_id:
         return None
-    head = read_history(store, read_pointer(store)).head
-    if (head.commit_id != receipt.commit_id or head.operation != "publish"
+    try:
+        return _released(receipt, store, policy, experiment)
+    except (ValueError, OSError, LookupError, TypeError):
+        # Missing, malformed or replaced artifacts cannot unlock a dependent pair.
+        return None
+
+
+def _released(receipt: Settlement, store: ObjectStore, policy: SettlementPolicy,
+              experiment: Experiment) -> Binding | None:
+    chain = read_history(store, read_pointer(store))
+    head = chain.head
+    pick = experiment.plan.selection
+    claim = pick.claim
+    # On replay L99 reports the retry head. Its original base remains in the audit.
+    attempt_base = head.commit_id if receipt.replayed else pick.commit
+    if (claim is None or head.commit_id != receipt.commit_id or head.operation != "publish"
             or head.snapshot_id != receipt.snapshot_id or head.event_id != receipt.event_id
-            or head.request_digest != receipt.request_digest):
+            or head.request_digest != receipt.request_digest or receipt.base_commit != attempt_base):
         return None
-    plan = experiment.plan
-    pick = plan.selection
-    marker = safe_path(store.root, "controlled-drs")
-    if (not marker.is_file() or marker.read_bytes() != canonical_bytes(
-            (pick.prefix_digest, pick.commit, pick.snapshot)) or receipt.base_commit != pick.commit):
+    base = next((c for c in chain.commits if c.commit_id == pick.commit), None)
+    if base is None or base.snapshot_sha256 != pick.snapshot:
         return None
-    audit = safe_path(store.root, f"audit/settlements/{head.event_id}.json")
-    if not audit.is_file():
+    opening = bind(BindingRequest("repair", policy.registry, expected_commit=base.commit_id,
+                                  snapshot_ref=SnapshotRef(base.snapshot_id, pick.snapshot)), store, None)
+    result = bind(BindingRequest("repair", policy.registry, expected_commit=head.commit_id,
+                                 snapshot_ref=SnapshotRef(head.snapshot_id, head.snapshot_sha256)), store, None)
+    revision = next((r for r in result.entries if r.experience_id == claim.experience), None)
+    if (result.status != "LOADED" or revision is None
+            or sha256(revision_to_bytes(revision)).hexdigest() != receipt.candidate_digest):
         return None
-    record = json.loads(audit.read_bytes())
+    handoff = _prepare(opening, experiment, store, policy, revision)
+    if store.read_path(handoff.relative) != handoff.raw:
+        return None
+    context = ReplayContext(policy.archive, policy.permits, policy.registry, handoff.protocol)
+    if not replay_settlement(store, head.event_id, context).ok:
+        return None
+    record = json.loads(store.read_path(f"audit/settlements/{head.event_id}.json"))
+    # L99 can faithfully replay a rejection. Require an exact approved submission.
+    proposal = json.loads(canonical_bytes(handoff.update.proposal))
+    del proposal["publish_request"]  # L99 omits this transient field.
+    if (record["g3"]["outcome"] != "publish" or record["g3"]["publishable"] is not True
+            or canonical_bytes(record["proposal"]) != canonical_bytes(proposal)
+            or canonical_bytes(record["revision"]) != canonical_bytes(revision_to_json(revision))):
+        return None
     task = record["sealed_task"]
-    if (task["origin"] != "drs" or task["run_id"] != plan.identity
-            or task["task_id"] != plan.design.pair_id or task["revision"] != experiment.admission.revision
-            or set(task["evidence"]) != set(experiment.refs)
+    if (task["origin"] != "drs" or task["run_id"] != handoff.task.run_id
+            or task["task_id"] != handoff.task.task_id or task["revision"] != handoff.task.revision
+            or tuple(task["evidence"]) != handoff.task.evidence
             or record["request_digest"] != head.request_digest or record["original_base"] != pick.commit
             or record["revision_digest"] != receipt.candidate_digest
-            or judge_pair(plan, experiment.admission, experiment.evidence).status != "REFUTED"):
+            or read_pointer(store) != chain.pointer):
         return None
-    request = BindingRequest("repair", policy.registry, expected_commit=head.commit_id,
-                             snapshot_ref=SnapshotRef(head.snapshot_id, head.snapshot_sha256))
-    result = bind(request, store, None)
-    return result if result.status == "LOADED" else None
+    return result

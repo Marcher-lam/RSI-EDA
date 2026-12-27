@@ -1,12 +1,13 @@
 """Replay one W16 translation on each admitted draft, retaining independent G2s."""
 import json
+from decimal import Decimal
 from hashlib import sha256
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from rsi_eda.core.geometry import Interval, gap
-from rsi_eda.drs.admission import CATALOG, Event, PairAdmission, Runtime, Start, replay_report
-from rsi_eda.drs.derive import Arm
+from rsi_eda.core.geometry import Interval
+from rsi_eda.drs.admission import CATALOG, Event, PairAdmission, Runtime, Start, replay_report, start_decision
+from rsi_eda.drs.derive import Arm, joint_spacing
 from rsi_eda.gates.g2 import Policy, judge
 from rsi_eda.gates.locations import Location
 from rsi_eda.memory.request import canonical_bytes, canonical_digest
@@ -55,6 +56,34 @@ class ArmEvidence:
     mismatches: tuple[str, ...] = ()
 
 
+def bound_deck(plan: PairPlan, arm: Arm, report: DrcEvidence) -> bool:
+    """Require the approved controlled deck at both G1 handoff and judgment."""
+    profile = report.env.profile
+    probe = report.env.actual
+    layout = report.gds.layout
+    if (not report.env.runnable or profile.scope != "full"
+            or report.command != ("controlled-replay",)
+            or profile.approval_source != "controlled" or profile.permission_source != "controlled"
+            or probe.source != "controlled" or probe.klayout_path != "/controlled/replay"
+            or probe.klayout_version != "offline" or probe.image_digest is not None
+            or profile.top_cell != "CONTROLLED" or profile.top_cell != layout.top_cell
+            or (profile.layer, profile.datatype) != (1, 0)
+            or (layout.layer, layout.datatype) != (1, 0)
+            or profile.grid_dbu != 1 or profile.grid_origin_dbu != (0, 0)
+            or profile.dbu_nm != Decimal(arm.scene.dbu_pm) / 1000
+            or layout.dbu != arm.scene.dbu_pm / 1_000_000
+            or profile.spacing_rule != "SPACE" or probe.spacing_rules != {("SPACE", 1, 0)}):
+        return False
+    deck = report.report.with_name("controlled.json")
+    try:
+        return (deck.is_file() and not deck.is_symlink()
+                and deck.read_bytes() == canonical_bytes((plan.design, CATALOG))
+                and report.env.actual.deck_path == str(deck.resolve())
+                and probe.deck_sha256 == canonical_digest((plan.design, CATALOG)))
+    except OSError:
+        return False
+
+
 def bound_record(plan: PairPlan, report: DrcEvidence, side: str, revision: int, stage: str) -> bool:
     """Check the recording, including its decoded markers and the actual file bytes."""
     try:
@@ -71,6 +100,12 @@ def bound_record(plan: PairPlan, report: DrcEvidence, side: str, revision: int, 
                 and sha256(report.gds.path.read_bytes()).hexdigest() == report.gds.sha256)
     except (OSError, KeyError, TypeError, ValueError):
         return False
+
+
+def target_policy(initial: DrcEvidence) -> Policy:
+    """Policy addresses locations. The report and verification retain each occurrence."""
+    locations = dict.fromkeys(Location(m.rule, m.key) for m in initial.markers or ())
+    return Policy("target_strict", tuple(locations))
 
 
 def _draft(plan: PairPlan, arm: Arm, start: Start, runtime: Intervention,
@@ -97,8 +132,7 @@ def _draft(plan: PairPlan, arm: Arm, start: Start, runtime: Intervention,
                           scene.bounds, scene.max_delta, runtime.endpoints, (("via", ((1, 0),)),))
     opening = Baseline(arm.baseline, d.bundle, "full", r.gds.path, r.gds.sha256, r.report,
                        r.report_sha256, tuple(m.position for m in r.markers), charge, template.digest, 0)
-    targets = tuple(Location(m.rule, m.key) for m in r.markers)
-    return env, w16.Parent(scene, opening, Policy("target_strict", targets))
+    return env, w16.Parent(scene, opening, target_policy(r))
 
 
 def apply_pair(plan: PairPlan, admission: PairAdmission, runtime: Intervention,
@@ -112,8 +146,6 @@ def apply_pair(plan: PairPlan, admission: PairAdmission, runtime: Intervention,
     drafts = []
     for arm, start in zip(admission.scenes.arms, admission.starts, strict=True):
         parent = start.report.gds.sha256
-        if not bound_record(plan, start.report, arm.side, admission.revision, "initial"):
-            mismatches.append(f"{arm.side}:initial_binding")
         action = Action(d.role, "translate_x", d.delta, parent, 1)
         expected = Draft(action, d.interval)
         actual = runtime.execution(arm.side, expected) if runtime.execution else expected
@@ -125,6 +157,13 @@ def apply_pair(plan: PairPlan, admission: PairAdmission, runtime: Intervention,
         if actual.interval != d.interval:
             mismatches.append(f"{arm.side}:interval")
         drafts.append(actual)
+    # A mapping callback can change the other side's files. Recheck both
+    # openings after all mappings and before spending either final check.
+    for arm, start, expect in zip(admission.scenes.arms, admission.starts, d.expected, strict=True):
+        if (not bound_record(plan, start.report, arm.side, admission.revision, "initial")
+                or not bound_deck(plan, arm, start.report)
+                or start_decision(arm, expect, start.report) != start.decision):
+            mismatches.append(f"{arm.side}:initial_binding")
     if mismatches:
         ledger.registration = canonical_digest(("invalid", admission.token))
         return ArmEvidence(admission.token, (), ledger.spent, tuple(mismatches))
@@ -148,8 +187,7 @@ def apply_pair(plan: PairPlan, admission: PairAdmission, runtime: Intervention,
         verification = bind(Candidate(parent, record.revision, record, report.gds),
                             EvidenceSet(parent, parent, start.report, report, checks, CATALOG))
         verdict = judge(verification, policy)
-        objects = checks.candidate.objects
-        spacing = gap(objects["left"], objects["right"], d.interval)
+        spacing = joint_spacing(current, d.interval)
         ends.append(End(f"{parent}/{action.role}", action, report, verification, verdict, spacing))
     ledger.registration = canonical_digest(("finished", admission.token))
     return ArmEvidence(admission.token, tuple(ends), ledger.spent)

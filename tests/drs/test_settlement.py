@@ -110,6 +110,11 @@ def test_drs_duplicate_evidence(tmp_path: Path) -> None:
     assert first.status == "PUBLISHED" and first.commit_id == pointer.commit_id
     assert second.event_id == first.event_id and second.replayed and read_pointer(store) == pointer
     assert len(list((store.root / "audit" / "drs").glob("*.json"))) == 1
+    from rsi_eda.drs.settlement import next_binding
+
+    current = next_binding(first, store, policy, exp)
+    assert current and next_binding(second, store, policy, exp) == current
+    assert next_binding(replace(second, base_commit="unrelated"), store, policy, exp) is None
 
 
 def test_controlled_recording_alone_is_not_approved(tmp_path: Path) -> None:
@@ -169,3 +174,102 @@ def test_drs_publication_must_match_experiment(tmp_path: Path) -> None:
     first = settle_experiment(old, exp, store, policy, rev)
     other = replace(exp, plan=replace(exp.plan, identity="wrong"))
     assert next_binding(first, store, policy, other) is None
+    altered = replace(scene(), features=tuple(
+        replace(f, points=tuple((x + 1, y) for x, y in f.points))
+        if f.role == "blocker" else f for f in scene().features))
+    ledger = Ledger(4)
+    plan = register_pair(exp.plan.selection, exp.plan.design, Policy(), ledger)
+    runtime = Intervention(tmp_path / "alternate", recorded, POINTS)
+    admission = admit_pair(plan, derive_arms(plan, Baseline("via-family", altered)), runtime, ledger)
+    proof = apply_pair(plan, admission, runtime, ledger)
+    variant = Experiment(plan, admission, proof, exp.refs)
+    assert next_binding(first, store, policy, variant) is None
+
+
+def test_publication_binds_initial_reports_and_read_only_audits(tmp_path: Path) -> None:
+    import json
+    import shutil
+    from rsi_eda.drs.admission import Event
+    from rsi_eda.drs.settlement import next_binding
+    from rsi_eda.physical.full_drc import Marker
+
+    old, exp, store, policy, rev = world(tmp_path)
+    shutil.copytree(store.root, tmp_path / "other-fork")
+    done = settle_experiment(old, exp, store, policy, rev)
+    pointer = read_pointer(store)
+
+    def alternate(event: Event) -> tuple[Marker, ...]:
+        rows = recorded(event)
+        if event.stage == "initial":
+            return tuple(replace(m, key="other") for m in rows)
+        return rows
+
+    ledger = Ledger(4)
+    plan = register_pair(exp.plan.selection, exp.plan.design, Policy(), ledger)
+    runtime = Intervention(tmp_path / "initial-only", alternate, POINTS)
+    admission = admit_pair(plan, derive_arms(plan, exp.admission.scenes.baseline), runtime, ledger)
+    proof = apply_pair(plan, admission, runtime, ledger)
+    assert [e.report.report_sha256 for e in proof.ends] == [e.report.report_sha256 for e in exp.evidence.ends]
+    assert next_binding(done, store, policy, Experiment(plan, admission, proof, exp.refs)) is None
+
+    drs, = (store.root / "audit" / "drs").glob("*.json")
+    saved = drs.read_bytes()
+    drs.write_bytes(b"[]")
+    assert next_binding(done, store, policy, exp) is None
+    assert drs.read_bytes() == b"[]"
+    drs.write_bytes(saved)
+    assert next_binding(done, store, policy, exp) is not None
+    audit = store.root / "audit" / "settlements" / f"{done.event_id}.json"
+    altered = json.loads(audit.read_bytes())
+    altered["g3"]["publishable"] = False
+    audit.write_text(json.dumps(altered))
+    assert next_binding(done, store, policy, exp) is None
+    assert read_pointer(store) == pointer
+
+    # The two ledgers are private forks of the very same opening. Neither audit
+    # path alone is a trust anchor if both can be replaced after publication.
+    variant = Experiment(plan, admission, proof, exp.refs)
+    alternate_store = ObjectStore(tmp_path / "other-fork")
+    alternate_receipt = settle_experiment(old, variant, alternate_store, policy, rev)
+    assert alternate_receipt.status == "PUBLISHED"
+    drs, = (alternate_store.root / "audit" / "drs").glob("*.json")
+    alternate_audit = alternate_store.root / "audit" / "settlements" / f"{alternate_receipt.event_id}.json"
+    (store.root / "audit" / "drs" / drs.name).write_bytes(drs.read_bytes())
+    audit.write_bytes(alternate_audit.read_bytes())
+    assert next_binding(done, store, policy, variant) is None
+    assert alternate_receipt.request_digest != done.request_digest
+
+
+def test_released_binding_still_requires_the_approved_artifacts(tmp_path: Path) -> None:
+    from rsi_eda.drs.settlement import next_binding
+
+    old, exp, store, policy, rev = world(tmp_path)
+    done = settle_experiment(old, exp, store, policy, rev)
+    repeated = replace(exp, refs=tuple(reversed(REFS)) + REFS)
+    assert next_binding(done, store, policy, repeated) is not None
+    denied = replace(policy, permits=tuple(p for p in policy.permits if p.seal_id != "dev"))
+    assert next_binding(done, store, denied, exp) is None
+    artifact = tmp_path / "controlled-fixtures" / REFS[0] / "report"
+    assert artifact.is_file()
+    artifact.write_bytes(b"swapped")
+    assert next_binding(done, store, policy, exp) is None
+    assert read_pointer(store).commit_id == done.commit_id
+
+
+@pytest.mark.parametrize("mutation", ["reject", "no-revision"])
+def test_replay_requires_an_approved_proposal_and_revision(tmp_path: Path, mutation: str) -> None:
+    import json
+    from rsi_eda.drs.settlement import next_binding
+
+    old, exp, store, policy, rev = world(tmp_path)
+    done = settle_experiment(old, exp, store, policy, rev)
+    audit = store.root / "audit" / "settlements" / f"{done.event_id}.json"
+    altered = json.loads(audit.read_bytes())
+    if mutation == "reject":
+        altered["proposal"]["admitted"] = False
+        altered["g3"].update(outcome="reject", publishable=False)
+    else:
+        altered["revision"] = None
+    audit.write_text(json.dumps(altered))
+    assert next_binding(done, store, policy, exp) is None
+    assert read_pointer(store).commit_id == done.commit_id
