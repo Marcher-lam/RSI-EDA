@@ -269,3 +269,108 @@ def test_lost_prefix_during_fault_preserves_started_charges(tmp_path: Path) -> N
     assert "T:final:RuntimeError: final failure" in result.reasons
     assert "continuation blocked" in row["stalled"][0]
     assert row["pending"] and not result.receipt
+
+
+def test_first_pick_and_continuation_respect_registered_opening(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from rsi_eda.drs.selection import select_claim
+    from rsi_eda.memory.eligibility import LearningPermit
+    from .test_derive import design
+    from .test_settlement import seeded
+
+    prefix, branch, policy, _ = seeded(tmp_path)
+    good, = branch.candidates
+    stale = replace(good, name="stale", revision=2)
+    denied = replace(good, name="denied", source=replace(good.source, seal_id="unapproved"))
+    trial = Trial(good, design(), BASE, POINTS, recorded, cases())
+    for bad in (stale, denied):
+        route = replace(branch, candidates=(bad, good),
+                        permits=branch.permits + (LearningPermit("unapproved", ("selection",), True),))
+        selected = select_claim(prefix, route, Budget(4), policy=policy, design=trial.design)
+        assert selected.claim == good and selected.rejected[0][0] == bad.name
+        result = run_drs(prefix, route, Budget(4), trial, tmp_path / bad.name, policy)
+        assert result.planned == result.valid == 1 and result.spent == 4
+        row = json.loads(result.index.read_bytes())
+        assert row["selection"]["rejected"] == [list(selected.rejected[0])]
+        mismatched = tmp_path / ("mismatched-" + bad.name)
+        with pytest.raises(ValueError, match="unregistered selection"):
+            run_drs(prefix, route, Budget(4), replace(trial, claim=bad), mismatched, policy)
+        assert not mismatched.exists()
+
+
+@pytest.mark.parametrize("fault", ("overwrite", "missing", "replacement", "symlink", "unreadable"))
+def test_registration_drift_before_release_stays_in_denominator(tmp_path: Path, fault: str) -> None:
+    from rsi_eda.drs.admission import Event
+    from rsi_eda.physical.full_drc import Marker
+
+    _, exp, _, policy, revision = world(tmp_path)
+    pick = exp.plan.selection
+    assert pick.claim
+    output = tmp_path / fault
+    registration = output / "registration.json"
+    original = tmp_path / "backup.json"
+    expected: list[str] = []
+
+    def swap(event: Event) -> tuple[Marker, ...] | None:
+        if event.side == "T" and event.stage == "final":
+            raw = registration.read_bytes()
+            expected.append(sha256(raw).hexdigest())
+            if fault == "unreadable":
+                registration.chmod(0)
+            elif fault == "overwrite":
+                registration.write_bytes(b"[]")
+            else:
+                registration.rename(original)
+                if fault == "replacement":
+                    registration.write_bytes(raw)
+                if fault == "symlink":
+                    registration.symlink_to(original)
+        return recorded(event)
+
+    trial = Trial(pick.claim, exp.plan.design, BASE, POINTS, swap, cases(), exp.refs, revision)
+    try:
+        result = run_drs(pick.restore(), Branch(pick.prefix_digest, (pick.claim,), policy.permits),
+                         Budget(4), trial, output, policy)
+    finally:
+        if fault == "unreadable":
+            registration.chmod(0o600)
+    assert result.planned == result.invalid == 1 and result.valid == 0
+    assert result.spent == 4 and result.remaining == 0 and not result.receipt and not result.check
+    assert result.pending and "registration" in result.pending
+    assert read_pointer(ObjectStore(output / "memory")).commit_id == pick.commit
+    row = json.loads(result.index.read_bytes())
+    assert len(row["events"]) == 4 and row["events"][-1]["stage"] == "final"
+    assert row["registration_digest"] == expected[0]
+    if fault == "unreadable":
+        assert str(registration.resolve()) not in row["artifacts"]
+        assert "PermissionError" in row["artifact_errors"][str(registration.resolve())]
+        assert len([p for p in row["artifacts"] if p.endswith("/controlled-report.json")]) == 4
+    if fault == "overwrite":
+        assert row["artifacts"][str(registration.resolve())] != row["registration_digest"]
+        assert registration.read_bytes() == b"[]"
+
+
+def test_out_of_window_validation_is_distinct_from_publication(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from rsi_eda.core.geometry import Rect
+    from rsi_eda.memory.request import canonical_digest
+
+    _, exp, _, policy, revision = world(tmp_path)
+    pick = exp.plan.selection
+    assert pick.claim
+    hold, excluded = cases()
+    scene = replace(hold.material.scene, bounds=Rect(0, 0, 36, 10))
+    digest = canonical_digest(scene)
+    report = canonical_digest(("accepted", digest))
+    source = replace(hold.material.source, material_digest=digest)
+    changed = replace(hold, material=replace(hold.material, source=source, scene=scene, input_digest=digest),
+                      facts=replace(hold.facts, parent_digest=digest, report_digest=report),
+                      target=replace(hold.target, parent_digest=digest, report_digest=report))
+    trial = Trial(pick.claim, exp.plan.design, BASE, POINTS, recorded, (changed, excluded), exp.refs, revision)
+    result = run_drs(pick.restore(), Branch(pick.prefix_digest, (pick.claim,), policy.permits),
+                     Budget(4), trial, tmp_path / "window", policy)
+    assert result.receipt and result.receipt.status == "PUBLISHED"
+    assert result.pending and result.check and not result.check.passed
+    assert result.check.rows[0].reason == "scope not reproduced"
+    index = json.loads(result.index.read_bytes())
+    assert index["registration_digest"] == sha256((result.index.parent / "registration.json").read_bytes()).hexdigest()
