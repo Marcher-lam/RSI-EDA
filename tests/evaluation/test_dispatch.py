@@ -278,3 +278,34 @@ def test_invalid_charge_does_not_hide_output_inventory(tmp_path: Path) -> None:
         assert attempt.run and attempt.run.cost.api == 1
         assert "agent_meta.json" in dict(attempt.files)
         attempt.verify()
+
+
+@pytest.mark.parametrize("mislabel", (False, True))
+def test_dispatch_rechecks_expiry_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mislabel: bool,
+) -> None:
+    from .test_native_rsi_eda import expiring_actor
+
+    plan, driver = registered(tmp_path)
+    pair = plan.plan.pairs[0]
+
+    def execute(scope: RunScope) -> ArmRun:
+        with monkeypatch.context() as clock:
+            actor = expiring_actor(clock) if scope.index == 0 else Recorded()
+            run = run_rsi_eda(scope, replace(driver, actor=lambda _: actor),
+                              scope.memory.view_id, scope.memory.view_digest)
+        if scope.index == 0 and mislabel:
+            return replace(run, status="model_failed")
+        return run
+
+    result = dispatch_pair(plan, pair.pair_id, execute, 1)
+    assert len(result.attempts) == 2
+    expired, failed = sorted(result.attempts, key=lambda a: a.scope.index)
+    assert expired.cost and expired.cost.api == 0
+    assert failed.cost and failed.cost.api == 1
+    assert failed.status == "model_failed"
+    assert expired.status == ("invalid" if mislabel else "budget_exhausted")
+    assert len(result.missing) == int(mislabel)
+    for attempt in result.attempts:
+        assert not attempt.retry and attempt.run and attempt.run.delivery
+        attempt.verify()

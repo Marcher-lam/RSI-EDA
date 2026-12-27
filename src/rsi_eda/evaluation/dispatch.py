@@ -166,7 +166,7 @@ def _verify_result(scope: RunScope, run: ArmRun) -> None:
     elif accepted:
         status = "improved"
     elif (run.reason.startswith("no budget for ")
-          or last.get("outcome") in ("NOT_BOOKED", "EXPIRED")):
+          or last.get("outcome") in ("NOT_BOOKED", "NOT_STARTED", "EXPIRED")):
         status = "budget_exhausted"
     elif last and (last["outcome"] != "ANSWERED" or last["decision"] is None):
         status = "model_failed"
