@@ -83,3 +83,58 @@ def test_wide_claim_requires_matching_task(tmp_path: Path) -> None:
     branch = Branch(p.digest, (other, replace(other, kind="learn"), good), permits)
     selection = select_claim(p, branch, Budget(4))
     assert selection.claim == good and len(selection.rejected) == 2
+
+
+def test_continuation_cannot_assume_opening_eligibility(tmp_path: Path) -> None:
+    from rsi_eda.drs.selection import Budget, select_claim
+    from .test_settlement import seeded
+
+    prefix, branch, _, _ = seeded(tmp_path)
+    claim, = branch.candidates
+    stale = replace(claim, revision=2)
+    rest = replace(branch, candidates=(stale,), history=("wide", "paired_drs"))
+    result = select_claim(prefix, rest, Budget(5))
+    assert result.status == "STALLED" and result.claim is None
+    assert result.balance == Budget(5) and "eligible claim" in result.missing
+    assert result.rejected and result.rejected[0][0] == stale.name
+
+
+def test_continuation_rechecks_pinned_claim_and_policy(tmp_path: Path) -> None:
+    from rsi_eda.core.geometry import Interval
+    from rsi_eda.drs.selection import Budget, select_claim
+    from .test_derive import design
+    from .test_settlement import seeded
+
+    prefix, branch, rules, _ = seeded(tmp_path)
+    good, = branch.candidates
+    denied = replace(good, name="denied", source=replace(good.source, seal_id="extra"))
+    stale = replace(good, name="stale", revision=2)
+    absent = replace(good, name="absent", experience="exp-000002")
+    dispute = replace(stale, kind="learn", name="learn")
+    rest = replace(branch, history=("wide", "paired_drs"), handoffs=(dispute,),
+                   permits=branch.permits + (LearningPermit("extra", ("selection",), True),),
+                   candidates=(denied, stale, absent, dispute, replace(good, proposition="other")))
+    rejected = select_claim(prefix, rest, Budget(5), policy=rules, design=design())
+    assert rejected.status == "STALLED" and rejected.balance == Budget(5)
+    assert len(rejected.rejected) == len(rest.candidates)
+    assert "eligible claim" in rejected.missing
+    mixed = replace(rest, candidates=(*rest.candidates, good))
+    result = select_claim(prefix, mixed, Budget(5), policy=rules, design=design())
+    assert result.claim == good and result.rejected == rejected.rejected
+    wrong = replace(design(), scope=Interval(2, 9))
+    assert select_claim(prefix, mixed, Budget(5), policy=rules, design=wrong).status == "STALLED"
+
+
+def test_initial_selection_respects_explicit_opening(tmp_path: Path) -> None:
+    from rsi_eda.drs.selection import Budget, select_claim
+    from .test_derive import design
+    from .test_settlement import seeded
+
+    prefix, branch, rules, _ = seeded(tmp_path)
+    good, = branch.candidates
+    stale = replace(good, name="stale", revision=2)
+    mixed = replace(branch, candidates=(stale, good))
+    result = select_claim(prefix, mixed, Budget(5), policy=rules, design=design())
+    assert result.claim == good and result.rejected[0][0] == "stale"
+    assert select_claim(prefix, mixed, Budget(5), policy=rules).status == "STALLED"
+    assert select_claim(prefix, mixed, Budget(5), design=design()).status == "STALLED"
