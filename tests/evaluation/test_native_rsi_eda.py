@@ -770,3 +770,112 @@ def test_backend_cannot_book_an_unreported_model_call(tmp_path: Path) -> None:
     assert run.cost.api == 2 and run.cost.drc_completed == 1
     assert run.status == "invalid" and run.delivery is None
     assert not (scope.output / "score").exists()
+
+
+@pytest.mark.parametrize("stage,resource", (
+    ("export", "measure"), ("score", "api"), ("score", "measure"), ("score", "drc"),
+))
+def test_repair_funding_closes_before_export_and_score(
+    tmp_path: Path, stage: str, resource: str,
+) -> None:
+    from rsi_eda.actor.session import ApiBudget
+    from rsi_eda.repair.diagnose import RepairBudget
+    from rsi_eda.runtime.budget import BudgetExhausted, reserve
+
+    scope, driver, _, _ = setup_rsi_eda(tmp_path)
+    retained: list[RepairBudget] = []
+    outcomes: list[str] = []
+
+    def backend(budget: RepairBudget) -> Unchanged:
+        retained.append(budget)
+        return Unchanged()
+
+    def extra() -> None:
+        budget, = retained
+        if resource == "api":
+            reply = Recorded()("{}", ApiBudget(budget.ledger, replace(
+                budget.charge, event_id="late", purpose="act")))
+            outcomes.append(reply.outcome)
+            return
+        charge = replace(budget.charge, event_id="late",
+                         resource="measure" if resource == "measure" else "drc")
+        try:
+            permit = reserve(budget.ledger, charge)
+        except BudgetExhausted:
+            outcomes.append("NOT_BOOKED")
+        else:
+            permit.start(lambda _: outcomes.append("LAUNCHED"))
+            permit.complete()
+
+    def export(result: RepairResult) -> ReportExport:
+        if stage == "export":
+            extra()
+        return driver.official_report(result)
+
+    def scoring(command: tuple[str, ...]) -> ScoreProcess:
+        if stage == "score":
+            extra()
+        return driver.score_runner(command)
+
+    configured = replace(driver, backend=backend, official_report=export, score_runner=scoring)
+    result = run_rsi_eda(scope, configured, scope.memory.view_id, scope.memory.view_digest)
+    assert outcomes == ["NOT_BOOKED"]
+    assert result.status == "invalid" and result.delivery is None
+    assert result.cost.api == result.cost.drc == result.cost.drc_completed == 1
+    assert result.cost.measure == 0
+    if stage == "export":
+        assert not (scope.output / "score").exists()
+
+
+@pytest.mark.parametrize("stage", ("early", "failed", "reserved", "started"))
+def test_unsealed_funding_cannot_escape_a_repair(tmp_path: Path, stage: str) -> None:
+    from rsi_eda.repair.diagnose import RepairBudget
+    from rsi_eda.runtime.budget import BudgetExhausted, Permit, reserve
+
+    scope, driver, _, _ = setup_rsi_eda(tmp_path)
+    held: list[RepairBudget] = []
+    permits: list[Permit] = []
+
+    def backend(budget: RepairBudget) -> Unchanged:
+        held.append(budget)
+        if stage == "failed":
+            raise RuntimeError("backend unavailable")
+        charge = replace(budget.charge, resource="measure", event_id="before-repair")
+        permit = reserve(budget.ledger, charge)
+        permits.append(permit)
+        if stage != "reserved":
+            permit.start(lambda _: None)
+            if stage == "early":
+                permit.complete()
+        return Unchanged()
+
+    result = run_rsi_eda(scope, replace(driver, backend=backend),
+                         scope.memory.view_id, scope.memory.view_digest)
+    assert result.status == "invalid" and result.delivery is None
+    assert result.cost.measure == int(stage in ("early", "started"))
+    assert result.cost.drc_completed == 1 and not (scope.output / "score").exists()
+    budget, = held
+    with pytest.raises(BudgetExhausted, match="closed"):
+        reserve(budget.ledger, replace(budget.charge, resource="measure", event_id="later"))
+    if stage == "reserved":
+        with pytest.raises(BudgetExhausted, match="closed"):
+            permits[0].start(lambda _: pytest.fail("unexpected launch"))
+    if stage == "started":
+        permits[0].complete()
+
+
+def test_early_close_is_not_budget_exhaustion(tmp_path: Path) -> None:
+    from rsi_eda.repair.diagnose import RepairBudget
+
+    scope, driver, _, _ = setup_rsi_eda(tmp_path)
+
+    def close_early(budget: RepairBudget) -> Unchanged:
+        assert budget.ledger.balance("api").remaining > 0
+        budget.ledger.close()
+        return Unchanged()
+
+    run = run_rsi_eda(scope, replace(driver, backend=close_early),
+                      scope.memory.view_id, scope.memory.view_digest)
+    assert run.cost.api == 0 and run.cost.drc_completed == 1
+    assert run.status == "invalid" and run.delivery is None
+    assert not (scope.output / "score").exists()

@@ -352,7 +352,10 @@ def run_rsi_eda(scope: RunScope, profile: RsiEdaDriver, view_id: str, expected_d
         ledger = Ledger(scope.session, {"api": r.api, "drc": r.drc, "program": r.attempts,
                         "preview": r.preview, "measure": r.measure, "sanity": r.sanity},
                         seconds=r.seconds, api_timeout=f.profile.timeout or None)
-        return _repair(scope, profile, ledger, files, actor)
+        try:
+            return _repair(scope, profile, ledger, files, actor)
+        finally:
+            ledger.close()
     except Exception as exc:
         # A callback can fail after charging. Preserve this attempt even without a delivery.
         cost = _cost(ledger, files.elapsed()) if ledger and files else Resources()
@@ -388,6 +391,28 @@ def _positions(markers: tuple[MarkerFact | MarkerView, ...] | None) -> Counter[t
             raise ValueError("invalid marker evidence")
         counts[marker.rule, marker.key] += marker.multiplicity
     return counts
+
+
+def _close_repair(ledger: Ledger, result: RepairResult) -> tuple[Event, ...]:
+    """Account for D12 and every R99 resource before handing control to exporters."""
+    ledger.close()
+    events = ledger.events
+    if any(e.state in ("denied", "cancelled") and e.reason == "ledger closed" for e in events):
+        raise ValueError("repair funding closed before settlement")
+    cost = result.cost
+    for state, amounts in (("charged", cost.charged), ("completed", cost.completed),
+                           ("failed", cost.failed), ("not_started", cost.not_started)):
+        expected = Counter(amounts)
+        if state in ("charged", "completed"):
+            expected["drc"] += 1  # D12 is charged before the R99 recording starts.
+        if Counter(e.request.resource for e in events if e.state == state) != expected:
+            raise ValueError("unreported charge outside the repair record")
+    for resource in {e.request.resource for e in events}:
+        balance = ledger.balance(resource)
+        ended = balance.completed + balance.failed + balance.not_started
+        if balance.reserved or balance.charged != ended:
+            raise ValueError("unsettled repair charge")
+    return events
 
 
 def _repair(scope: RunScope, profile: RsiEdaDriver, ledger: Ledger, files: RunFiles,
@@ -432,7 +457,14 @@ def _repair(scope: RunScope, profile: RsiEdaDriver, ledger: Ledger, files: RunFi
     checked_path(work)
     result = repair_with_guidance(replace(profile.guidance, repair=repair), actor,
                                   backend, budget, work)
-    actor.check(ledger)
+    settled = _close_repair(ledger, result)
+
+    def check_account() -> None:
+        actor.check(ledger)
+        if ledger.events != settled:
+            raise ValueError("repair ledger changed after repair")
+
+    check_account()
     if ledger.balance("drc").completed != 1 + result.trace.formal_checks:
         raise ValueError("DRC evidence differs from the attempt ledger")
     status = _terminal(result)
@@ -448,6 +480,7 @@ def _repair(scope: RunScope, profile: RsiEdaDriver, ledger: Ledger, files: RunFi
                     work / "guidance.json": file_digest(work / "guidance.json"),
                     work / "final.gds": result.parent_digest}
     export = profile.official_report(result)
+    check_account()
     _check_assets(scope, profile)
     _verify_files(repair_files)
     if (export.verification != result.trace.report.verification_id
@@ -498,9 +531,9 @@ def _repair(scope: RunScope, profile: RsiEdaDriver, ledger: Ledger, files: RunFi
         raise ValueError("changed initial official report")
     trace = create_record(files.case_dir / "accepted.json", json.dumps(history, sort_keys=True).encode())
     repair_files[trace] = file_digest(trace)
-    actor.check(ledger)
-    delivery = _seal(scope, files, profile, export, tuple(accepted), repair_files)
-    actor.check(ledger)
+    check_account()
+    delivery = _seal(scope, files, profile, export, tuple(accepted), repair_files, check_account)
+    check_account()
     seconds = delivery.verify(scope)
     return ArmRun(scope, status, profile.service, _cost(ledger, seconds), result.reason, delivery,
                   (scope.memory.source_digest, scope.memory.visible_digest, suggestions), tuple(accepted))
@@ -560,7 +593,8 @@ def _check_sanity(scope: RunScope, export: ReportExport, records: dict[Path, str
 
 
 def _seal(scope: RunScope, files: RunFiles, profile: RsiEdaDriver,
-          export: ReportExport, accepted: tuple[str, ...], records: dict[Path, str]) -> Delivery:
+          export: ReportExport, accepted: tuple[str, ...], records: dict[Path, str],
+          check_account: Callable[[], None]) -> Delivery:
     work = files.case_dir / "repair"
     report = work / "official.json"
     scope.verify()
@@ -621,7 +655,9 @@ def _seal(scope: RunScope, files: RunFiles, profile: RsiEdaDriver,
     destination = checked_path(files.root / "score")
 
     def score(args: tuple[str, ...]) -> ScoreProcess:
+        check_account()
         process = profile.score_runner(args)
+        check_account()
         _check_assets(scope, profile)
         _verify_files(records)
         for path in (files.result_path, destination / "result.json", destination / "score.log",
