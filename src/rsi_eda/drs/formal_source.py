@@ -21,6 +21,7 @@ from rsi_eda.drs.formal_model import (
     FormalEvidence,
     FormalPolicy,
     PrefixBinding,
+    add_authorized,
     is_digest,
     proposition_problem,
 )
@@ -118,10 +119,11 @@ def _list(value: object, label: str) -> list[object]:
 def load_formal_prefix(ref: Path, expected_digest: str, index_sha: str) -> FormalPrefix:
     """Read an accepted P through ``restore_prefix`` with an independently frozen index pin."""
     if (not isinstance(ref, Path) or not ref.is_absolute() or ref.name != "prefix.json"
+            or ref.is_symlink() or ref.resolve() != ref
             or not is_digest(expected_digest) or not is_digest(index_sha)):
         raise ValueError("formal prefix requires an absolute prefix.json and frozen digests")
     index = ref.parent / "index.json"
-    if not index.is_file() or index.is_symlink():
+    if not index.is_file() or index.is_symlink() or index.resolve() != index:
         raise ValueError("missing formal P index")
     raw = index.read_bytes()
     if sha256(raw).hexdigest() != index_sha:
@@ -209,13 +211,14 @@ def _prefix_binding(item: object) -> PrefixBinding:
 
 
 def _source(item: object) -> ClaimSource:
-    data = _dict(item, frozenset({"seal_id", "task_id", "input_digest", "split"}),
+    data = _dict(item, frozenset({"seal_id", "task_id", "input_digest", "split", "sealed"}),
                  "claim source")
     source = ClaimSource(
         _str(data["seal_id"], "source seal"),
         _str(data["task_id"], "source task"),
         _str(data["input_digest"], "source input digest"),
         _str(data["split"], "source split"),
+        _bool(data["sealed"], "source sealed"),
     )
     source.validate()
     return source
@@ -300,13 +303,16 @@ def _claim(item: object, prefix: FormalPrefix, policy: FormalPolicy) -> FormalCl
     if claim.expected not in (("clean", "clean"), ("clean", "violation"),
                               ("violation", "clean"), ("violation", "violation")):
         raise ValueError("invalid claim expected outcomes")
+    if not claim.source.sealed:
+        raise ValueError("claim source is not sealed")
     if claim.prefix != prefix.binding():
         raise ValueError("claim prefix binding mismatch")
     if claim.opening_revision is None and not (policy.allow_add
-                                             and "add" in claim.authorization.lower()):
+                                             and add_authorized(claim.authorization)):
         raise ValueError("opening revision required for non-add formal claim")
     decision = admit_learning(
-        SealedSource(claim.source.seal_id, claim.origin, claim.source.split, True),
+        SealedSource(claim.source.seal_id, claim.origin, claim.source.split,
+                     claim.source.sealed),
         "selection", claim.permits)
     if not decision.admitted:
         raise ValueError("claim source not permitted: " + decision.reason)
@@ -317,12 +323,18 @@ def _claim(item: object, prefix: FormalPrefix, policy: FormalPolicy) -> FormalCl
 
 
 def load_claim_registration(path: Path, prefix: FormalPrefix,
-                            policy: FormalPolicy) -> ClaimRegistration:
+                            policy: FormalPolicy, *,
+                            expected_sha256: str | None = None) -> ClaimRegistration:
     """Strictly parse one frozen pre-run claim registration bound to this P."""
     policy.validate()
-    if not path.is_absolute() or path.is_symlink() or not path.is_file():
+    if (not path.is_absolute() or path.is_symlink() or not path.is_file()
+            or path.resolve() != path):
         raise ValueError("formal claim registration must be an absolute file")
-    data = _read_json(path.read_bytes(), "claim registration")
+    raw = path.read_bytes()
+    if expected_sha256 is not None:
+        if not is_digest(expected_sha256) or sha256(raw).hexdigest() != expected_sha256:
+            raise ValueError("claim registration differs from its frozen pin")
+    data = _read_json(raw, "claim registration")
     outer = _dict(data, frozenset({"version", "claims"}), "claim registration")
     version = _int(outer["version"], "registration version")
     if version != 1:
@@ -336,7 +348,9 @@ def load_claim_registration(path: Path, prefix: FormalPrefix,
 
 def select_formal_claim(prefix: FormalPrefix, registration: ClaimRegistration | None,
                         policy: FormalPolicy,
-                        design: FormalDesign | None = None) -> FormalSelection:
+                        design: FormalDesign | None = None, *,
+                        permits: tuple[LearningPermit, ...] | None = None,
+                        authorization: str | None = None) -> FormalSelection:
     """Pick the first fully licensed claim that matches the registered design."""
     policy.validate()
     if design is not None:
@@ -348,9 +362,18 @@ def select_formal_claim(prefix: FormalPrefix, registration: ClaimRegistration | 
         registration.validate()
     for claim in claims:
         reasons: list[str] = []
+        if claim.prefix != prefix.binding():
+            reasons.append("prefix binding mismatch")
+        if not claim.source.sealed:
+            reasons.append("source is not sealed")
+        if permits is not None and any(permit not in permits for permit in claim.permits):
+            reasons.append("claim permit not approved")
+        if authorization is not None and claim.authorization != authorization:
+            reasons.append("authorization mismatch")
         decision = admit_learning(
-            SealedSource(claim.source.seal_id, claim.origin, claim.source.split, True),
-            "selection", claim.permits)
+            SealedSource(claim.source.seal_id, claim.origin, claim.source.split,
+                         claim.source.sealed),
+            "selection", claim.permits if permits is None else permits)
         if not decision.admitted:
             reasons.append(decision.reason)
         problem = proposition_problem(claim.proposition)
@@ -360,19 +383,21 @@ def select_formal_claim(prefix: FormalPrefix, registration: ClaimRegistration | 
         if evidence_problem:
             reasons.append(evidence_problem)
         if claim.opening_revision is None and not (
-                policy.allow_add and "add" in claim.authorization.lower()):
+                policy.allow_add and add_authorized(claim.authorization)):
             reasons.append("opening revision required")
         if design is not None:
             if claim.metric != design.metric:
                 reasons.append("claim metric differs from design")
-            if claim.action not in design.actions:
+            if claim.action not in design.actions or claim.action != design.action:
                 reasons.append("claim action not registered in design")
             if claim.expected != design.expected:
                 reasons.append("claim expected outcomes differ from design")
+            if claim.rule_bundle != design.rule_bundle:
+                reasons.append("claim rule bundle differs from design")
+            if design.budget_drc != policy.required_drc:
+                reasons.append("design budget differs from policy")
             if not (claim.scope.lo <= design.scope.lo <= design.scope.hi <= claim.scope.hi):
                 reasons.append("claim scope does not cover both registered arms")
-            if design.pair_id.strip() != design.pair_id:
-                reasons.append("invalid design pair id")
         if reasons:
             rejected.append((claim.claim_id, "; ".join(reasons)))
         elif chosen is None:

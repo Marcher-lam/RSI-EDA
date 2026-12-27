@@ -8,10 +8,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 from rsi_eda.drs.formal_model import (
     FormalClaim,
     FormalDesign,
+    FormalFreeze,
+    FormalManifest,
     FormalVerdict,
     PairBooking,
 )
@@ -22,7 +25,7 @@ from rsi_eda.memory.commit import Settlement
 from rsi_eda.memory.eligibility import SealedSource, admit_learning
 from rsi_eda.memory.evidence import EvidenceArchive, resolve_evidence
 from rsi_eda.memory.g3 import ExperimentProtocol, PairedArm
-from rsi_eda.memory.history import Pointer, pointer_bytes, read_history, read_pointer
+from rsi_eda.memory.history import Pointer, pointer_bytes, read_history
 from rsi_eda.memory.learn import Claim as Lesson
 from rsi_eda.memory.learn import LearnBinding, ProposerDecision, SealedTask, propose
 from rsi_eda.memory.objects import ObjectIdentity, ObjectStore, safe_path
@@ -91,10 +94,21 @@ def _scope(variable: str, low: int, high: int, unit: str) -> tuple[Observation, 
             Observation(variable, "lte", high, unit))
 
 
+def _four_reports(stages: tuple[tuple[FormalStageResult, FormalStageResult],
+                                tuple[FormalStageResult, FormalStageResult]],
+                  verdict: FormalVerdict) -> tuple[str, str, str, str]:
+    expected = (stages[0][0].report_digest, stages[1][0].report_digest,
+                stages[0][1].report_digest, stages[1][1].report_digest)
+    if any(not digest for digest in expected) or verdict.reports != expected:
+        raise ValueError("four formal report digests required")
+    return (expected[0], expected[1], expected[2], expected[3])
+
+
 def _approved(claim: FormalClaim, design: FormalDesign, booking: PairBooking,
               plan_identity: str, stages: tuple[tuple[FormalStageResult, FormalStageResult],
                                                 tuple[FormalStageResult, FormalStageResult]],
               verdict: FormalVerdict, learn: FormalLearn) -> tuple[str, ...]:
+    _four_reports(stages, verdict)
     refs = tuple(sorted(set(learn.refs)))
     if len(refs) != 2 or len(learn.refs) != 2:
         raise ValueError("formal settlement needs two distinct side records")
@@ -125,36 +139,67 @@ def settle_formal(prefix: FormalPrefix, claim: FormalClaim, design: FormalDesign
                   booking: PairBooking, plan_identity: str, verdict: FormalVerdict,
                   stages: tuple[tuple[FormalStageResult, FormalStageResult],
                                 tuple[FormalStageResult, FormalStageResult]],
-                  learn: FormalLearn, output: Path) -> FormalSettlement:
+                  learn: FormalLearn, output: Path, freeze: FormalFreeze,
+                  manifest: FormalManifest) -> FormalSettlement:
     """Publish only a REFUTED pair on the registered free of scope changes."""
     if verdict.status != "REFUTED":
         return FormalSettlement(None, "only a refuted pair may reach Learn/G3")
+    design.validate()
+    claim.validate_static()
+    freeze.validate()
+    manifest.verify()
+    if claim.claim_id != booking.claim_id or design.pair_id != booking.pair_id:
+        raise ValueError("claim or design differs from booking")
+    if claim.prefix != prefix.binding():
+        raise ValueError("claim prefix binding mismatch")
+    if (freeze.prefix_digest != claim.prefix.digest
+            or freeze.index_sha != claim.prefix.index_sha
+            or freeze.commit != claim.prefix.commit
+            or freeze.snapshot != claim.prefix.snapshot):
+        raise ValueError("freeze differs from claim prefix")
+    if (freeze.authorization != claim.authorization
+            or manifest.authorization != freeze.authorization
+            or manifest.digest != freeze.manifest_digest
+            or manifest.prefix_digest != freeze.prefix_digest
+            or manifest.index_sha != freeze.index_sha):
+        raise ValueError("authorization or manifest differs from freeze")
+    if not claim.source.sealed:
+        raise ValueError("claim source is not sealed")
+    if (claim.metric != design.metric or claim.action != design.action
+            or claim.expected != design.expected
+            or claim.rule_bundle != design.rule_bundle
+            or not (claim.scope.lo <= design.scope.lo <= design.scope.hi <= claim.scope.hi)):
+        raise ValueError("claim and design are not aligned")
+    if any(permit not in freeze.permits for permit in claim.permits):
+        raise ValueError("claim permit not in approved permits")
     decision = admit_learning(
-        SealedSource(claim.source.seal_id, claim.origin, claim.source.split, True),
-        "learn", claim.permits)
+        SealedSource(claim.source.seal_id, claim.origin, claim.source.split,
+                     claim.source.sealed),
+        "learn", freeze.permits)
     if not decision.admitted:
         return FormalSettlement(None, "learn source not permitted: " + decision.reason)
     if claim.opening_revision is None or claim.experience_id is None:
         return FormalSettlement(None, "add path requires a separate formal G3 path")
     refs = _approved(claim, design, booking, plan_identity, stages, verdict, learn)
-    unit = design.unit.lower()
+    unit = design.unit
     scope = _scope(design.variable, claim.scope.lo, claim.scope.hi, unit)
     narrowed = _scope(design.variable, design.scope.lo, design.scope.hi, unit)
     base = canonical_digest((booking.base_commit, booking.base_snapshot, booking.block))
     arms = []
-    for index, name in enumerate(("control", "experimental")):
+    arm_names: tuple[Literal["control", "experimental"],
+                     Literal["control", "experimental"]] = ("control", "experimental")
+    for index, arm_name in enumerate(arm_names):
         initial, final = stages[index]
         arms.append(PairedArm(
-            "control" if name == "control" else "experimental", base, claim.action,
-            design.variable, design.fixed, final.report_digest, verdict.g2[index],
-            new_via=bool(name == "experimental" and (final.new_via
-                                                     or final.outcome == "violation"))))
+            arm_name, base, claim.action, design.variable, design.fixed,
+            final.report_digest, verdict.g2[index],
+            new_via=bool(arm_name == "experimental" and final.new_via)))
     span = f"{design.variable} [{design.scope.lo},{design.scope.hi}] {design.unit}"
     protocol = ExperimentProtocol(
         canonical_digest((claim.claim_id, design.pair_id, claim.proposition,
                           verdict.reports)),
-        claim.proposition, True, True, True, span, design.variable, design.fixed,
-        tuple(arms))
+        claim.proposition, True, bool(freeze.authorization.strip()), True, span,
+        design.variable, design.fixed, tuple(arms))
     task = SealedTask(
         booking.pair_id, plan_identity, 0, "drs", "development", True, "refuted",
         (claim_digest(claim), booking.base_snapshot, *verdict.reports),
@@ -215,9 +260,12 @@ def settle_formal(prefix: FormalPrefix, claim: FormalClaim, design: FormalDesign
     report = None
     try:
         context = ReplayContext(learn.policy.archive, learn.policy.permits,
-                                learn.policy.registry,
-                                replace(learn.policy, protocol=protocol).protocol)
+                                learn.policy.registry, protocol)
         report = replay_settlement(store, receipt.event_id, context)
-    except (ValueError, OSError, LookupError, TypeError):
-        report = None
+    except (ValueError, OSError, LookupError, TypeError) as exc:
+        return FormalSettlement(receipt, f"settlement replay error: {exc}")
+    if report is None or not report.ok:
+        detail = "missing" if report is None else (report.first_mismatch or "mismatch")
+        return FormalSettlement(receipt, f"settlement replay not ok: {detail}", False,
+                                report)
     return FormalSettlement(receipt, "", True, report)

@@ -2,10 +2,14 @@
 
 The ledger is in-process and offline.  Booking never starts a runtime or a
 tool: a duplicate, misaligned or underfunded pair becomes a STALLED row with
-zero reservation while the planned count and balance stay visible.
+zero reservation while the planned count and balance stay visible.  A STALLED
+pair id stays recorded (no retry of the same registration).  One ledger serves
+one registration digest; mixing registrations is refused.  After a publication
+no further pair is booked against the same old P base (fail-closed barrier).
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -19,6 +23,9 @@ from rsi_eda.drs.formal_model import (
 from rsi_eda.drs.formal_source import FormalPrefix, registration_digest
 from rsi_eda.memory.request import canonical_digest
 
+_RESOURCES = ("drc", "api", "program", "preview", "measure", "sanity",
+              "baseline", "rebuilds", "retries")
+
 
 @dataclass
 class FormalLedger:
@@ -28,6 +35,8 @@ class FormalLedger:
     registration: str = ""
     pairs: dict[str, str] = field(default_factory=dict)
     repeats: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    published: dict[str, str] = field(default_factory=dict)
+    charges: list[dict[str, object]] = field(default_factory=list)
     rows: list[dict[str, object]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -36,20 +45,45 @@ class FormalLedger:
 
     @property
     def remaining(self) -> int:
+        """Spendable balance: limit minus spent and outstanding held reserve."""
         return self.limit - self.spent - self.held
 
-    def charge(self, amount: int = 1) -> None:
+    def charge(self, amount: int = 1, *, side: str = "", stage: str = "",
+               pair_id: str = "") -> None:
         if type(amount) is not int or amount <= 0 or amount > self.held:
             raise ValueError("formal DRC budget exhausted")
         self.held -= amount
         self.spent += amount
+        self.charges.append(dict(resource="drc", side=side, stage=stage,
+                                 pair_id=pair_id, amount=amount))
+
+    def release_unused(self) -> None:
+        """Return the unused reserve after a completed decision; held becomes 0."""
+        self.held = 0
+
+    def record_publication(self, pair_id: str, commit_id: str) -> None:
+        if not pair_id or not commit_id:
+            raise ValueError("invalid formal publication")
+        self.published[pair_id] = commit_id
+
+    def resources(self) -> dict[str, int]:
+        values = {name: 0 for name in _RESOURCES}
+        values["drc"] = self.spent
+        return values
 
     def snapshot(self) -> dict[str, object]:
-        return dict(limit=self.limit, spent=self.spent, held=self.held,
-                    reserved=self.spent + self.held, remaining=self.limit - self.spent,
-                    registration=self.registration, pairs=dict(self.pairs),
-                    repeats={key: list(value) for key, value in self.repeats.items()},
-                    rows=[dict(row) for row in self.rows])
+        by_stage = Counter(str(row["stage"]) for row in self.charges)
+        by_side = Counter(str(row["side"]) for row in self.charges)
+        resources = self.resources()
+        return dict(
+            limit=self.limit, spent=self.spent, held=self.held,
+            remaining=self.remaining, registration=self.registration,
+            pairs=dict(self.pairs),
+            repeats={key: list(value) for key, value in self.repeats.items()},
+            published=dict(self.published),
+            resources=resources, by_stage=dict(by_stage), by_side=dict(by_side),
+            charges=[dict(row) for row in self.charges],
+            rows=[dict(row) for row in self.rows])
 
 
 @dataclass(frozen=True)
@@ -70,11 +104,12 @@ def book_pair(registration: ClaimRegistration, booking: PairBooking,
     registration.validate()
     if ledger.remaining < 0 or ledger.spent < 0 or ledger.held < 0:
         raise ValueError("corrupt formal ledger")
+    reg_digest = registration_digest(registration)
 
     def stalled(reason: str) -> BookingResult:
         identity = canonical_digest(
-            (registration_digest(registration), asdict(booking),
-             manifest.digest if manifest is not None else "", 0, reason))
+            (reg_digest, asdict(booking), manifest.digest if manifest is not None else "",
+             0, reason))
         ledger.pairs.setdefault(booking.pair_id, identity)
         ledger.rows.append(dict(pair_id=booking.pair_id, claim_id=booking.claim_id,
                                 repeat=booking.repeat, status="STALLED",
@@ -84,6 +119,10 @@ def book_pair(registration: ClaimRegistration, booking: PairBooking,
     claim = next((c for c in registration.claims if c.claim_id == booking.claim_id), None)
     if claim is None:
         return stalled("unknown claim")
+    if ledger.registration and ledger.registration != reg_digest:
+        return stalled("mixed formal registrations")
+    if ledger.published:
+        return stalled("prior publication requires a new accepted P")
     if manifest is None:
         return stalled("missing formal manifest")
     try:
@@ -92,6 +131,10 @@ def book_pair(registration: ClaimRegistration, booking: PairBooking,
         return stalled(f"invalid formal manifest: {exc}")
     if booking.manifest != manifest.digest:
         return stalled("manifest mismatch")
+    if (manifest.prefix_digest != claim.prefix.digest
+            or manifest.index_sha != claim.prefix.index_sha
+            or manifest.registration_sha256 != reg_digest):
+        return stalled("manifest binding mismatch")
     if booking.required_drc != policy.required_drc:
         return stalled("budget rule mismatch")
     if prefix is not None:
@@ -119,9 +162,8 @@ def book_pair(registration: ClaimRegistration, booking: PairBooking,
     if short > 0:
         return stalled(f"drc:{short}")
     identity = canonical_digest(
-        (registration_digest(registration), asdict(booking), manifest.digest,
-         required, ""))
-    ledger.registration = identity
+        (reg_digest, asdict(booking), manifest.digest, required, ""))
+    ledger.registration = reg_digest
     ledger.pairs[booking.pair_id] = identity
     ledger.repeats[booking.claim_id] = (*used, booking.repeat)
     ledger.held += required

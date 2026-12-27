@@ -1,9 +1,11 @@
 """Formal P99 run, sealing, close, restore and replay.
 
 This parallel driver never starts a real tool.  Every boundary arrives through
-an injected ``FormalRuntime`` (see ``formal_runtime``).  A missing claim,
-manifest, runtime or booking becomes an honest STALLED/INVALID row with the
-ledger preserved; nothing is rerun after a failure or crash.
+an injected ``FormalRuntime``; the run entry re-verifies the frozen P prefix,
+registration digest, external permits/authorization and the frozen manifest
+tool allowlist before any charge or runtime call.  A missing claim, manifest,
+runtime, tool or booking becomes an honest STALLED/INVALID row with the ledger
+preserved; nothing is rerun after a failure or crash.
 """
 from __future__ import annotations
 
@@ -12,13 +14,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 from rsi_eda.drs.formal_booking import FormalLedger, book_pair
 from rsi_eda.drs.formal_model import (
     ClaimRegistration,
     FormalClaim,
     FormalDesign,
+    FormalFreeze,
     FormalManifest,
     FormalPolicy,
     FormalRunResult,
@@ -27,6 +30,8 @@ from rsi_eda.drs.formal_model import (
     PairBooking,
 )
 from rsi_eda.drs.formal_runtime import (
+    BOUNDARIES,
+    AuthorizedRuntime,
     FormalRuntime,
     FormalSideSpec,
     FormalStageResult,
@@ -36,6 +41,7 @@ from rsi_eda.drs.formal_settlement import FormalLearn, settle_formal
 from rsi_eda.drs.formal_source import (
     FormalPrefix,
     claim_digest,
+    load_formal_prefix,
     registration_digest,
     select_formal_claim,
     verify_claim_evidence,
@@ -48,9 +54,9 @@ from rsi_eda.drs.formal_validation import (
 )
 from rsi_eda.memory.commit import Settlement
 
-SIDES: tuple[Literal["C", "T"], Literal["C", "T"]] = ("C", "T")
-_DEFAULT_ACTIONS = ("install_before", "install_after", "route", "normalize",
-                    "sanity", "initial_drc", "final_drc", "g2")
+SIDES: tuple[Literal["C", "T"], ...] = ("C", "T")
+_COUNT_KEYS = ("planned", "valid", "supported", "refuted", "inconclusive",
+               "confounded", "invalid", "stalled")
 
 
 def _plain(value: object) -> object:
@@ -74,8 +80,10 @@ def _encode(value: object) -> bytes:
 
 def _artifacts(output: Path) -> dict[str, str]:
     table: dict[str, str] = {}
+    index = output / "index.json"
+    anchor = output / "anchor.json"
     for path in sorted(output.rglob("*")):
-        if path.is_dir() or path.name in ("index.json", "anchor.json"):
+        if path.is_dir() or path == index or path == anchor:
             continue
         if path.is_symlink():
             raise ValueError("unexpected formal artifact link")
@@ -87,9 +95,9 @@ def _action_digest(action: str) -> str:
     return sha256(action.encode()).hexdigest()
 
 
-def _stage(side: Literal["C", "T"], stage: Literal["initial", "final"], status: str,
-           reason: str) -> FormalStageResult:
-    return FormalStageResult(side, stage, status, "", "", reason=reason)
+def _stage_default(side: Literal["C", "T"], stage: Literal["initial", "final"],
+                   reason: str) -> FormalStageResult:
+    return FormalStageResult(side, stage, "UNVERIFIED", "", "", reason=reason)
 
 
 def judge_formal_pair(claim: FormalClaim, design: FormalDesign,
@@ -98,11 +106,22 @@ def judge_formal_pair(claim: FormalClaim, design: FormalDesign,
                       g2: dict[str, str], prepared: dict[str, bool],
                       faults: tuple[str, ...],
                       admitted: bool) -> FormalVerdict:
-    """Pair-level verdict from both G1 initial reports, both final DRC and both G2."""
+    """Pair-level verdict from both G1 initial reports, both final DRC and both G2.
+
+    Missing G1 or final reports, definition/action binding failures and any G2
+    other than ADVANCE/REJECTED are INVALID (section 3.4/P06).  Confounding is
+    the only experimental INCONCLUSIVE class kept separate from invalid runs.
+    """
     invalid: list[str] = list(faults)
     inconclusive: list[str] = []
-    reports: list[str] = []
-    for side in SIDES:
+
+    def report_of(side: Literal["C", "T"], stage: Literal["initial", "final"]) -> str:
+        item = initials.get(side) if stage == "initial" else finals.get(side)
+        return "" if item is None else item.report_digest
+
+    reports = (report_of("C", "initial"), report_of("T", "initial"),
+               report_of("C", "final"), report_of("T", "final"))
+    for index, side in enumerate(SIDES):
         start = initials.get(side)
         if start is None:
             invalid.append(f"{side}:missing_initial_report")
@@ -114,17 +133,24 @@ def judge_formal_pair(claim: FormalClaim, design: FormalDesign,
         if start.status != "ADMITTED":
             detail = f":{start.reason}" if start.reason else ""
             invalid.append(f"{side}:g1:{start.status}{detail}")
-        if start.report_digest:
-            reports.append(start.report_digest)
+        if not start.report_digest:
+            invalid.append(f"{side}:initial_report")
+        if not start.gds_sha256:
+            invalid.append(f"{side}:initial_gds")
+        if (start.rule_bundle != design.rule_bundle or start.unit != design.unit
+                or start.measure != design.measure):
+            invalid.append(f"{side}:initial_definition")
+        if start.outcome != design.initial[index]:
+            invalid.append(f"{side}:initial_state")
         if start.confounded:
             inconclusive.append(f"{side}:confounded")
     g2_tuple = (g2.get("C", ""), g2.get("T", ""))
     if not admitted or any(side not in finals for side in SIDES):
         if not invalid:
             invalid.append("initial admission not accepted")
-        return FormalVerdict("INVALID", tuple(dict.fromkeys(invalid)), g2_tuple,
-                             tuple(reports))
-    expected_action = _action_digest(claim.action)
+        reasons = tuple(dict.fromkeys([*invalid, *inconclusive]))
+        return FormalVerdict("INVALID", reasons, g2_tuple, reports)
+    expected_action = _action_digest(design.action)
     for index, side in enumerate(SIDES):
         final = finals[side]
         if final.side != side or final.stage != "final":
@@ -133,32 +159,35 @@ def judge_formal_pair(claim: FormalClaim, design: FormalDesign,
             invalid.append(f"{side}:final_report")
         elif final.reason:
             invalid.append(f"{side}:final_report:{final.reason}")
-        if final.report_digest:
-            reports.append(final.report_digest)
+        if not final.gds_sha256:
+            invalid.append(f"{side}:final_gds")
         if final.hard_status != "PASSED":
             invalid.append(f"{side}:hard_checks")
         if final.action_digest != expected_action:
             invalid.append(f"{side}:action_binding")
+        if (final.rule_bundle != design.rule_bundle or final.unit != design.unit
+                or final.measure != design.measure):
+            invalid.append(f"{side}:final_definition")
         if final.confounded:
             inconclusive.append(f"{side}:confounded")
         if g2_tuple[index] not in ("ADVANCE", "REJECTED"):
-            inconclusive.append(f"{side}:g2:{g2_tuple[index] or 'missing'}")
+            invalid.append(f"{side}:g2:{g2_tuple[index] or 'missing'}")
         if final.outcome not in ("clean", "violation"):
             inconclusive.append(f"{side}:outcome:{final.outcome or 'missing'}")
     if invalid:
-        return FormalVerdict("INVALID", tuple(dict.fromkeys(invalid)), g2_tuple,
-                             tuple(reports))
+        reasons = tuple(dict.fromkeys([*invalid, *inconclusive]))
+        return FormalVerdict("INVALID", reasons, g2_tuple, reports)
     if inconclusive:
         return FormalVerdict("INCONCLUSIVE", tuple(dict.fromkeys(inconclusive)),
-                             g2_tuple, tuple(reports))
+                             g2_tuple, reports)
     observed = (finals["C"].outcome, finals["T"].outcome)
     if observed == claim.expected:
-        return FormalVerdict("SUPPORTED", (), g2_tuple, tuple(reports))
+        return FormalVerdict("SUPPORTED", (), g2_tuple, reports)
     return FormalVerdict(
         "REFUTED",
         (f"proposition refuted: expected {claim.expected[0]}/{claim.expected[1]}, "
          f"observed {observed[0]}/{observed[1]}",),
-        g2_tuple, tuple(reports))
+        g2_tuple, reports)
 
 
 def run_formal_drs(
@@ -172,6 +201,7 @@ def run_formal_drs(
     ledger: FormalLedger,
     output: Path,
     *,
+    freeze: FormalFreeze,
     learn: FormalLearn | None = None,
     validation: tuple[IndependentCase, ...] = (),
     published: tuple[str, ...] = (),
@@ -182,34 +212,68 @@ def run_formal_drs(
     policy.validate()
     design.validate()
     booking.validate()
+    freeze.validate()
     output = Path(output)
     if (not output.is_absolute() or output != output.resolve()
             or str(output) != booking.output):
         raise ValueError("formal output must match the absolute booking directory")
+    state = prefix.prefix.state
+    memory = Path(str(state["memory"])).resolve()
+    if output.is_relative_to(memory):
+        raise ValueError("output overlaps input memory")
+    if output.is_relative_to(prefix.ref.parent.resolve()):
+        raise ValueError("output overlaps input prefix")
+    evidence_paths = state.get("evidence")
+    if isinstance(evidence_paths, dict):
+        for name in evidence_paths:
+            path = Path(str(name)).resolve()
+            if output == path or output.is_relative_to(path.parent):
+                raise ValueError("output overlaps input evidence")
     if output.exists() or output.is_symlink():
         raise ValueError("formal output already exists; no rerun")
+    loaded = load_formal_prefix(prefix.ref, freeze.prefix_digest, freeze.index_sha)
+    if loaded != prefix:
+        raise ValueError("formal prefix differs from freeze")
+    if (str(state["commit"]) != freeze.commit
+            or str(state["snapshot"]["sha256"]) != freeze.snapshot):
+        raise ValueError("prefix state differs from freeze")
     reg = registration if registration is not None else ClaimRegistration(1, ())
-    selection = select_formal_claim(prefix, reg, policy, design)
-    state = prefix.prefix.state
+    reg.validate()
+    reg_digest = registration_digest(reg)
+    if reg_digest != freeze.registration_sha256:
+        raise ValueError("registration differs from freeze")
+    for item in reg.claims:
+        if item.prefix != prefix.binding():
+            raise ValueError("claim prefix binding mismatch")
+        if item.authorization != freeze.authorization:
+            raise ValueError("claim authorization differs from freeze")
+        if any(permit not in freeze.permits for permit in item.permits):
+            raise ValueError("claim permit not approved")
+    selection = select_formal_claim(prefix, reg, policy, design,
+                                    permits=freeze.permits,
+                                    authorization=freeze.authorization)
     static: dict[str, object] = dict(
         format=1, scope="formal-p99", formal=True, controlled=False,
         prefix=prefix.prefix.digest, index_sha=prefix.index_sha,
         commit=str(state["commit"]), snapshot=str(state["snapshot"]["sha256"]),
         design=design, booking=booking, manifest=manifest, policy=policy,
-        registration_digest=registration_digest(reg),
-        selection=selection)
+        freeze=freeze, registration_digest=reg_digest, selection=selection)
 
     def finish(status: FormalStatus, *, planned: int, valid: int = 0,
                supported: int = 0, refuted: int = 0, inconclusive: int = 0,
                confounded: int = 0, invalid: int = 0, stalled: int = 0,
                reasons: tuple[str, ...] = (), missing: tuple[str, ...] = (),
                hits: tuple[str, ...] = (), excluded: tuple[str, ...] = (),
-               pending: str = "", claim: FormalClaim | None = None,
+               pending: str = "", published: bool = False,
+               claim: FormalClaim | None = None,
                verdict: FormalVerdict | None = None,
                stages: dict[str, tuple[FormalStageResult, FormalStageResult]] | None = None,
                check: IndependentCheck | None = None,
-               receipt: Settlement | None = None) -> FormalRunResult:
+               receipt: Settlement | None = None,
+               learn_info: dict[str, object] | None = None) -> FormalRunResult:
         verdict = verdict or FormalVerdict(status, reasons)
+        if not output.exists():
+            output.mkdir(mode=0o700)
         with (output / "ledger.json").open("xb") as stream:
             stream.write(_encode(ledger.snapshot()))
         if stages is not None:
@@ -224,9 +288,10 @@ def run_formal_drs(
             counts=dict(planned=planned, valid=valid, supported=supported,
                         refuted=refuted, inconclusive=inconclusive,
                         confounded=confounded, invalid=invalid, stalled=stalled),
-            spent=ledger.spent, remaining=ledger.limit - ledger.spent,
+            spent=ledger.spent, remaining=ledger.remaining, held=ledger.held,
             reasons=reasons, missing=missing, hits=hits, excluded=excluded,
-            pending=pending, check=check,
+            pending=pending, published=published, check=check,
+            learn=learn_info,
             stages=None if stages is None else {
                 side: dict(initial=stages[side][0], final=stages[side][1])
                 for side in SIDES},
@@ -239,100 +304,139 @@ def run_formal_drs(
         with (output / "index.json").open("xb") as stream:
             stream.write(_encode(record))
         return FormalRunResult(
-            output / "index.json", planned, valid, supported, refuted,
-            inconclusive, confounded, invalid, stalled, ledger.spent,
-            ledger.limit - ledger.spent, receipt, check, reasons, missing,
-            hits, excluded, pending)
+            index=output / "index.json", planned=planned, valid=valid,
+            supported=supported, refuted=refuted, inconclusive=inconclusive,
+            confounded=confounded, invalid=invalid, stalled=stalled,
+            spent=ledger.spent, remaining=ledger.remaining, held=ledger.held,
+            receipt=receipt, check=check, reasons=reasons, missing=missing,
+            hits=hits, excluded=excluded, pending=pending, published=published,
+            usage=ledger.resources())
 
+    if design.pair_id != booking.pair_id:
+        reason = "design pair mismatch"
+        return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
+                      missing=(reason,), verdict=FormalVerdict("STALLED", (reason,)))
     if selection.status == "STALLED" or selection.claim is None:
-        output.mkdir(mode=0o700)
-        verdict = FormalVerdict("STALLED", selection.missing)
         return finish("STALLED", planned=0, stalled=1, reasons=selection.missing,
-                      missing=selection.missing, verdict=verdict)
+                      missing=selection.missing,
+                      verdict=FormalVerdict("STALLED", selection.missing))
     claim = selection.claim
+    if claim.claim_id != booking.claim_id:
+        reason = "booking claim mismatch"
+        return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
+                      missing=(reason,), claim=claim,
+                      verdict=FormalVerdict("STALLED", (reason,)))
     if manifest is None:
-        output.mkdir(mode=0o700)
-        reason = "manifest: missing formal manifest"
+        reason = "missing formal manifest"
         return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
                       missing=(reason,), claim=claim,
                       verdict=FormalVerdict("STALLED", (reason,)))
     try:
         manifest.verify()
     except ValueError as exc:
-        output.mkdir(mode=0o700)
-        reason = f"manifest: {exc}"
+        reason = f"invalid formal manifest: {exc}"
+        return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
+                      missing=(reason,), claim=claim,
+                      verdict=FormalVerdict("STALLED", (reason,)))
+    if (manifest.digest != freeze.manifest_digest
+            or manifest.prefix_digest != freeze.prefix_digest
+            or manifest.index_sha != freeze.index_sha
+            or manifest.registration_sha256 != freeze.registration_sha256
+            or manifest.authorization != freeze.authorization):
+        reason = "manifest differs from freeze"
+        return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
+                      missing=(reason,), claim=claim,
+                      verdict=FormalVerdict("STALLED", (reason,)))
+    missing_tools = tuple(name for name in BOUNDARIES if name not in manifest.tools)
+    if missing_tools:
+        reason = "manifest tools missing: " + ", ".join(missing_tools)
         return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
                       missing=(reason,), claim=claim,
                       verdict=FormalVerdict("STALLED", (reason,)))
     if runtime is None:
-        output.mkdir(mode=0o700)
         reason = "missing formal runtime adapter"
         return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
                       missing=(reason,), claim=claim,
                       verdict=FormalVerdict("STALLED", (reason,)))
     booked = book_pair(reg, booking, manifest, policy, ledger, prefix=prefix)
     if booked.status == "STALLED":
-        output.mkdir(mode=0o700)
         reason = f"booking: {booked.reason}"
         return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
                       missing=(reason,), claim=claim,
                       verdict=FormalVerdict("STALLED", (reason,)))
-    spec_c, spec_t = derive_formal_sides(claim, design, booking)
-    specs = {"C": spec_c, "T": spec_t}
     output.mkdir(mode=0o700)
+    effective = AuthorizedRuntime(manifest, runtime)
+    spec_c, spec_t = derive_formal_sides(claim, design, booking)
+    specs: dict[Literal["C", "T"], FormalSideSpec] = {"C": spec_c, "T": spec_t}
     initials: dict[str, FormalStageResult] = {}
     finals: dict[str, FormalStageResult] = {}
     g2: dict[str, str] = {}
     prepared: dict[str, bool] = {}
     faults: list[str] = []
     interrupted: BaseException | None = None
+    verdict = FormalVerdict("INVALID", ("execution did not run",))
     try:
         for side in SIDES:
             spec = specs[side]
             try:
-                before = runtime.install_before(spec)
-                runtime.route(spec)
-                runtime.normalize(spec)
-                runtime.sanity(spec)
-                after = runtime.install_after(spec)
-                if not before or before != after:
+                before = effective.install_before(spec)
+                route_value = effective.route(spec)
+                normalize_value = effective.normalize(spec)
+                sanity_value = effective.sanity(spec)
+                after = effective.install_after(spec)
+                ok = True
+                if not isinstance(before, str) or not before.strip():
                     faults.append(f"{side}:install_identity")
-                    prepared[side] = False
-                else:
-                    prepared[side] = True
+                    ok = False
+                elif not isinstance(after, str) or before != after:
+                    faults.append(f"{side}:install_identity")
+                    ok = False
+                elif not isinstance(route_value, str) or not route_value.strip():
+                    faults.append(f"{side}:route")
+                    ok = False
+                elif not isinstance(normalize_value, str) or not normalize_value.strip():
+                    faults.append(f"{side}:normalize")
+                    ok = False
+                elif sanity_value != "clean":
+                    faults.append(f"{side}:sanity:{sanity_value}")
+                    ok = False
+                prepared[side] = ok
             except Exception as exc:
                 faults.append(f"{side}:prepare:{type(exc).__name__}: {exc}")
                 prepared[side] = False
-        for side in SIDES:
-            ledger.charge(1)
-            spec = specs[side]
-            try:
-                initials[side] = runtime.initial_drc(spec)
-            except Exception as exc:
-                initials[side] = _stage(side, "initial", "UNVERIFIED",
-                                        f"{type(exc).__name__}: {exc}")
-        admitted = all(prepared.get(side, False) and side in initials
-                       and initials[side].status == "ADMITTED" for side in SIDES)
+        admitted = all(prepared.get(side, False) for side in SIDES)
         if admitted:
             for side in SIDES:
-                ledger.charge(1)
-                spec = specs[side]
+                ledger.charge(1, side=side, stage="initial", pair_id=booking.pair_id)
                 try:
-                    finals[side] = runtime.final_drc(spec, initials[side], claim.action)
+                    initials[side] = effective.initial_drc(specs[side])
                 except Exception as exc:
-                    finals[side] = _stage(side, "final", "UNVERIFIED",
-                                          f"{type(exc).__name__}: {exc}")
-            for side in SIDES:
-                spec = specs[side]
-                try:
-                    g2[side] = runtime.g2(spec, initials[side], finals[side])
-                except Exception as exc:
-                    g2[side] = "UNVERIFIED"
-                    faults.append(f"{side}:g2:{type(exc).__name__}: {exc}")
+                    initials[side] = _stage_default(
+                        side, "initial", f"{type(exc).__name__}: {exc}")
+            admitted = all(side in initials and initials[side].status == "ADMITTED"
+                           for side in SIDES)
+            if admitted:
+                for side in SIDES:
+                    ledger.charge(1, side=side, stage="final",
+                                  pair_id=booking.pair_id)
+                    try:
+                        finals[side] = effective.final_drc(
+                            specs[side], initials[side], design.action)
+                    except Exception as exc:
+                        finals[side] = _stage_default(
+                            side, "final", f"{type(exc).__name__}: {exc}")
+                for side in SIDES:
+                    try:
+                        g2[side] = effective.g2(specs[side], initials[side],
+                                                finals[side])
+                    except Exception as exc:
+                        g2[side] = "UNVERIFIED"
+                        faults.append(f"{side}:g2:{type(exc).__name__}: {exc}")
         verdict = judge_formal_pair(claim, design, initials, finals, g2,
                                     prepared, tuple(faults), admitted)
     except Exception as exc:  # preserve charged rows, held reserve and balance
-        verdict = FormalVerdict("INVALID", (f"execution invalid: {type(exc).__name__}: {exc}",),
+        verdict = FormalVerdict("INVALID",
+                                (f"execution invalid: {type(exc).__name__}: {exc}",),
                                 (g2.get("C", ""), g2.get("T", "")), ())
     except BaseException as exc:  # interrupt/crash: seal then re-raise after index write
         interrupted = exc
@@ -342,36 +446,71 @@ def run_formal_drs(
     stages: dict[str, tuple[FormalStageResult, FormalStageResult]] = {}
     for side in SIDES:
         stages[side] = (
-            initials.get(side, _stage(side, "initial", "UNVERIFIED", "not_run")),
-            finals.get(side, _stage(side, "final", "UNVERIFIED", "not_run")))
-    check = check_independent(
-        validation, registration_digest=registration_digest(reg),
-        frozen_digest=registration_digest(reg), published=published,
-        touched_families=touched, rescore=rescore)
+            initials.get(side, _stage_default(side, "initial", "not_run")),
+            finals.get(side, _stage_default(side, "final", "not_run")))
+    pending = "interrupted before completion" if interrupted is not None else ""
+    evidence_problem = verify_claim_evidence(claim)
+    if interrupted is None and evidence_problem:
+        verdict = FormalVerdict(
+            "INVALID", (*verdict.reasons, f"frozen evidence changed: {evidence_problem}"),
+            verdict.g2, verdict.reports)
+        pending = f"frozen evidence changed: {evidence_problem}"
+    check: IndependentCheck
+    try:
+        check = check_independent(
+            validation, registration_digest=reg_digest,
+            frozen_digest=freeze.registration_sha256, published=published,
+            touched_families=touched, rescore=rescore)
+    except BaseException as exc:
+        if interrupted is None:
+            interrupted = exc
+        check = IndependentCheck((), False, reg_digest, freeze.registration_sha256,
+                                 len(published), "interrupted")
+        pending = "interrupted before completion"
     hits = tuple(row.name for row in check.rows if row.keep and row.hit)
     excluded = tuple(row.name for row in check.rows if not row.keep and row.excluded)
     receipt: Settlement | None = None
-    pending = "interrupted before completion" if interrupted is not None else ""
-    evidence_problem = verify_claim_evidence(claim)
-    if interrupted is not None:
-        pass
-    elif evidence_problem:
-        pending = evidence_problem
-    elif verdict.status == "REFUTED":
+    published_flag = False
+    learn_info: dict[str, object] | None = None
+    if interrupted is None and verdict.status == "REFUTED":
         if not policy.learn_refuted:
             pending = "formal Learn disabled by policy"
         elif learn is None:
             pending = "no approved Learn input"
+        elif not check.passed:
+            pending = "independent validation failed or missing"
         else:
-            plan_identity = booked.identity
             try:
-                settled = settle_formal(prefix, claim, design, booking, plan_identity,
-                                        verdict, (stages["C"], stages["T"]), learn,
-                                        output)
-                receipt = settled.receipt
-                pending = settled.pending
-            except (ValueError, OSError, LookupError, RuntimeError, TypeError) as exc:
-                pending = f"settlement blocked: {exc}"
+                settled = settle_formal(
+                    prefix, claim, design, booking, booked.identity, verdict,
+                    (stages["C"], stages["T"]), learn, output, freeze, manifest)
+                learn_info = dict(
+                    published=settled.published, pending=settled.pending,
+                    replay=None if settled.replay is None else dict(
+                        ok=settled.replay.ok, event_id=settled.replay.event_id,
+                        first_mismatch=settled.replay.first_mismatch,
+                        checked=list(settled.replay.checked)),
+                    receipt=None if settled.receipt is None
+                    else settled.receipt.event_id)
+                if settled.published and settled.receipt is not None:
+                    receipt = settled.receipt
+                    published_flag = True
+                    if receipt.commit_id:
+                        ledger.record_publication(booking.pair_id, receipt.commit_id)
+                    pending = ""
+                else:
+                    receipt = None
+                    pending = settled.pending or "publication not released"
+            except Exception as exc:
+                pending = f"settlement blocked: {type(exc).__name__}: {exc}"
+                learn_info = dict(published=False, pending=pending, replay=None)
+            except BaseException as exc:
+                if interrupted is None:
+                    interrupted = exc
+                pending = "interrupted before completion"
+                learn_info = dict(published=False, pending=pending, replay=None)
+    if interrupted is None:
+        ledger.release_unused()
     result = finish(
         verdict.status, planned=1,
         valid=int(verdict.status in ("SUPPORTED", "REFUTED")),
@@ -382,7 +521,8 @@ def run_formal_drs(
         invalid=int(verdict.status == "INVALID"),
         stalled=int(verdict.status == "STALLED"),
         claim=claim, verdict=verdict, stages=stages, check=check, receipt=receipt,
-        reasons=verdict.reasons, pending=pending, hits=hits, excluded=excluded)
+        reasons=verdict.reasons, pending=pending, published=published_flag,
+        hits=hits, excluded=excluded, learn_info=learn_info)
     if interrupted is not None:
         raise interrupted
     return result
@@ -394,6 +534,8 @@ class FormalAnchor:
     index_sha: str
     prefix: str
     manifest: str
+    commit: str
+    snapshot: str
     formal: Literal[True] = True
     controlled: Literal[False] = False
 
@@ -404,11 +546,14 @@ class FormalRestored:
     index_sha: str
     prefix: str
     manifest: str
+    commit: str
+    snapshot: str
     status: FormalStatus
     counts: dict[str, int]
     spent: int
     held: int
     remaining: int
+    published: bool
     formal: Literal[True] = True
     controlled: Literal[False] = False
 
@@ -418,6 +563,15 @@ class FormalReplay:
     ok: bool
     checked: tuple[str, ...]
     detail: str = ""
+
+
+def _manifest_digest(data: dict[str, object]) -> str:
+    manifest = data.get("manifest")
+    if isinstance(manifest, dict):
+        digest = manifest.get("digest")
+        if isinstance(digest, str):
+            return digest
+    return ""
 
 
 def _verify_artifacts(output: Path, table: object) -> None:
@@ -446,13 +600,16 @@ def close_formal(output: Path, prefix: FormalPrefix) -> FormalAnchor:
         raise ValueError("formal index is not bound to this P")
     _verify_artifacts(output, data.get("artifacts"))
     index_sha = sha256(raw).hexdigest()
-    manifest = str(data.get("manifest") or "")
+    manifest = _manifest_digest(data)
+    commit, snapshot = str(data.get("commit", "")), str(data.get("snapshot", ""))
     anchor = dict(version=1, index=str(index.resolve()), index_sha=index_sha,
                   prefix=prefix.prefix.digest, index_pin=prefix.index_sha,
-                  manifest=manifest, formal=True, controlled=False)
+                  commit=commit, snapshot=snapshot, manifest=manifest,
+                  formal=True, controlled=False)
     with (output / "anchor.json").open("xb") as stream:
         stream.write(_encode(anchor))
-    return FormalAnchor(index.resolve(), index_sha, prefix.prefix.digest, manifest)
+    return FormalAnchor(index.resolve(), index_sha, prefix.prefix.digest, manifest,
+                        commit, snapshot)
 
 
 def restore_formal(anchor_path: Path, prefix: FormalPrefix) -> FormalRestored:
@@ -475,8 +632,17 @@ def restore_formal(anchor_path: Path, prefix: FormalPrefix) -> FormalRestored:
             or data.get("controlled") is not False
             or data.get("prefix") != prefix.prefix.digest
             or data.get("index_sha") != prefix.index_sha
-            or anchor.get("prefix") != prefix.prefix.digest):
+            or anchor.get("prefix") != prefix.prefix.digest
+            or anchor.get("index_pin") != prefix.index_sha):
         raise ValueError("formal index is not bound to this P")
+    state = prefix.prefix.state
+    if (data.get("commit") != str(state["commit"])
+            or data.get("snapshot") != str(state["snapshot"]["sha256"])
+            or anchor.get("commit") != data.get("commit")
+            or anchor.get("snapshot") != data.get("snapshot")):
+        raise ValueError("formal index differs from P state")
+    if anchor.get("manifest") != _manifest_digest(data):
+        raise ValueError("anchor manifest differs from index")
     _verify_artifacts(index.parent, data.get("artifacts"))
     ledger = data.get("ledger")
     verdict = data.get("verdict")
@@ -486,33 +652,97 @@ def restore_formal(anchor_path: Path, prefix: FormalPrefix) -> FormalRestored:
         raise ValueError("incomplete formal index")
     spent, held, limit = ledger.get("spent"), ledger.get("held"), ledger.get("limit")
     if (type(spent) is not int or type(held) is not int or type(limit) is not int
-            or spent < 0 or held < 0 or limit < 0 or spent + held > limit):
+            or spent < 0 or held < 0 or limit < 0 or spent + held > limit
+            or ledger.get("remaining") != limit - spent - held):
         raise ValueError("invalid formal ledger")
+    if (set(counts) != set(_COUNT_KEYS)
+            or any(type(value) is not int or value < 0 for value in counts.values())):
+        raise ValueError("invalid formal counts")
+    if not isinstance(data.get("published"), bool) or not isinstance(data.get("pending"), str):
+        raise ValueError("invalid formal publication state")
     status = str(verdict["status"])
     if status not in ("SUPPORTED", "REFUTED", "INCONCLUSIVE", "INVALID", "STALLED"):
         raise ValueError("unknown formal verdict")
     typed_status = cast(FormalStatus, status)
-    clean_counts = {str(k): v for k, v in counts.items() if type(v) is int}
+    clean_counts = {str(k): int(v) for k, v in counts.items()}
     return FormalRestored(index, str(anchor["index_sha"]), prefix.prefix.digest,
-                          str(anchor.get("manifest", "")), typed_status, clean_counts,
-                          spent, held, limit - spent)
+                          _manifest_digest(data), str(data["commit"]),
+                          str(data["snapshot"]), typed_status, clean_counts,
+                          spent, held, limit - spent - held, bool(data["published"]))
+
+
+def restore_ledger(anchor_path: Path, prefix: FormalPrefix) -> FormalLedger:
+    """Reconstruct the sealed ledger for cross-process continuation checks."""
+    restored = restore_formal(anchor_path, prefix)
+    data = json.loads(restored.index.read_bytes())
+    ledger = data["ledger"]
+    if not isinstance(ledger, dict):
+        raise ValueError("invalid formal ledger")
+    pairs_raw = ledger.get("pairs")
+    repeats_raw = ledger.get("repeats")
+    published_raw = ledger.get("published")
+    charges_raw = ledger.get("charges")
+    rows_raw = ledger.get("rows")
+    if (not isinstance(pairs_raw, dict) or not isinstance(repeats_raw, dict)
+            or not isinstance(published_raw, dict) or not isinstance(charges_raw, list)
+            or not isinstance(rows_raw, list)):
+        raise ValueError("invalid formal ledger")
+    pairs: dict[str, str] = {}
+    for key, value in pairs_raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError("invalid formal ledger pairs")
+        pairs[key] = value
+    repeats: dict[str, tuple[int, ...]] = {}
+    for key, value in repeats_raw.items():
+        if (not isinstance(key, str) or not isinstance(value, list)
+                or any(type(item) is not int or item < 1 for item in value)):
+            raise ValueError("invalid formal ledger repeats")
+        repeats[key] = tuple(int(item) for item in value)
+    published: dict[str, str] = {}
+    for key, value in published_raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError("invalid formal ledger publications")
+        published[key] = value
+    charges = [dict(item) for item in charges_raw if isinstance(item, dict)]
+    rows = [dict(item) for item in rows_raw if isinstance(item, dict)]
+    if len(charges) != len(charges_raw) or len(rows) != len(rows_raw):
+        raise ValueError("invalid formal ledger rows")
+    registration = ledger.get("registration")
+    if not isinstance(registration, str):
+        raise ValueError("invalid formal ledger registration")
+    return FormalLedger(limit=restored.spent + restored.held + restored.remaining,
+                        spent=restored.spent, held=restored.held,
+                        registration=registration, pairs=pairs, repeats=repeats,
+                        published=published, charges=charges, rows=rows)
 
 
 def replay_formal(anchor_path: Path, prefix: FormalPrefix) -> FormalReplay:
-    """Verify the sealed ledger, counts and digests; no runtime parameter exists."""
+    """Verify the sealed ledger, counts, verdict and digests; no runtime parameter."""
     try:
         restored = restore_formal(anchor_path, prefix)
         index = restored.index
         data = json.loads(index.read_bytes())
         ledger = data["ledger"]
         counts = restored.counts
-        if ledger.get("remaining") != ledger.get("limit", 0) - ledger.get("spent", 0):
-            raise ValueError("invalid ledger balance")
-        if counts.get("valid", 0) != (counts.get("supported", 0)
-                                      + counts.get("refuted", 0)):
+        limits = dict(supported=int(restored.status == "SUPPORTED"),
+                      refuted=int(restored.status == "REFUTED"),
+                      inconclusive=int(restored.status == "INCONCLUSIVE"),
+                      invalid=int(restored.status == "INVALID"),
+                      stalled=int(restored.status == "STALLED"))
+        for key, expected in limits.items():
+            if counts.get(key) != expected:
+                raise ValueError(f"verdict counts differ: {key}")
+        if counts.get("valid") != counts.get("supported", 0) + counts.get("refuted", 0):
             raise ValueError("invalid verdict denominator")
         if not isinstance(ledger.get("rows"), list):
             raise ValueError("missing formal ledger rows")
+        if not isinstance(ledger.get("charges"), list):
+            raise ValueError("missing formal ledger charges")
+        resources = ledger.get("resources")
+        if (not isinstance(resources, dict)
+                or resources.get("drc") != restored.spent):
+            raise ValueError("invalid formal resource ledger")
     except (ValueError, OSError, LookupError, TypeError, KeyError) as exc:
         return FormalReplay(False, (), f"{type(exc).__name__}: {exc}")
-    return FormalReplay(True, ("anchor", "index", "artifacts", "ledger", "counts"))
+    return FormalReplay(True, ("anchor", "index", "artifacts", "ledger", "counts",
+                               "verdict"))

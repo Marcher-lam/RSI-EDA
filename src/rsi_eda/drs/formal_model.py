@@ -6,7 +6,8 @@ their own constants, defaults and CLI semantics.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -23,6 +24,11 @@ Side = Literal["C", "T"]
 
 _OUTCOMES = frozenset({"clean", "violation"})
 _PLACEHOLDERS = ("tbd", "todo", "pending", "unknown")
+
+
+def is_digest(value: object) -> bool:
+    return (isinstance(value, str) and len(value) == 64
+            and all(char in "0123456789abcdef" for char in value))
 
 
 def proposition_problem(proposition: object) -> str:
@@ -45,9 +51,9 @@ def expected_problem(expected: object) -> str:
     return ""
 
 
-def is_digest(value: object) -> bool:
-    return (isinstance(value, str) and len(value) == 64
-            and all(char in "0123456789abcdef" for char in value))
+def add_authorized(authorization: str) -> bool:
+    """Token-exact add-path permission; never a substring of another word."""
+    return "add" in re.split(r"[^a-z0-9]+", authorization.lower())
 
 
 @dataclass(frozen=True)
@@ -70,14 +76,19 @@ class ClaimSource:
     task_id: str
     input_digest: str
     split: str
+    sealed: bool
 
     def validate(self) -> None:
-        if not self.seal_id.strip() or not self.task_id.strip():
-            raise ValueError("claim source needs seal and task identifiers")
-        if not self.input_digest.strip():
-            raise ValueError("claim source needs an input digest")
-        if not self.split.strip():
+        if not isinstance(self.seal_id, str) or not self.seal_id.strip():
+            raise ValueError("claim source needs a seal identifier")
+        if not isinstance(self.task_id, str) or not self.task_id.strip():
+            raise ValueError("claim source needs a task identifier")
+        if not is_digest(self.input_digest):
+            raise ValueError("claim source input digest must be sha256")
+        if not isinstance(self.split, str) or not self.split.strip():
             raise ValueError("claim source needs a split")
+        if not isinstance(self.sealed, bool):
+            raise ValueError("claim source sealed flag must be boolean")
 
 
 @dataclass(frozen=True)
@@ -111,12 +122,15 @@ class FormalClaim:
     experience_id: str | None = None
 
     def validate_static(self) -> None:
-        if not self.claim_id.strip() or not self.origin.strip():
-            raise ValueError("formal claim needs a claim id and origin")
+        if not isinstance(self.claim_id, str) or not self.claim_id.strip():
+            raise ValueError("formal claim needs a claim id")
+        if not isinstance(self.origin, str) or not self.origin.strip():
+            raise ValueError("formal claim needs an origin")
         self.prefix.validate()
         self.source.validate()
-        if proposition_problem(self.proposition):
-            raise ValueError(proposition_problem(self.proposition))
+        problem = proposition_problem(self.proposition)
+        if problem:
+            raise ValueError(problem)
         if (not self.metric.strip() or not self.rule_bundle.strip()
                 or not self.action.strip()):
             raise ValueError("formal claim needs metric, rule bundle and action")
@@ -145,7 +159,7 @@ class FormalClaim:
             item.validate()
         if not self.permits or any(not isinstance(p, LearningPermit) for p in self.permits):
             raise ValueError("formal claim needs learning permits")
-        if not self.authorization.strip():
+        if not isinstance(self.authorization, str) or not self.authorization.strip():
             raise ValueError("formal claim needs an authorization")
 
 
@@ -167,7 +181,14 @@ class ClaimRegistration:
 
 @dataclass(frozen=True)
 class FormalDesign:
-    """Multiple metrics, one active variable, frozen fixed quantities and tolerance."""
+    """Registered formal design: section 3.3.1 fields are explicit and checked.
+
+    ``initial`` is the expected initial outcome per side, ``expected`` the
+    registered final outcome per side, ``derived`` the permitted derived
+    quantities, ``action_map`` the registered action per side (identical on
+    both sides), ``criteria`` the conclusion rule, ``measure`` the measurement
+    interval and ``budget_drc`` the registered DRC budget.
+    """
 
     pair_id: str
     metric: str
@@ -175,14 +196,23 @@ class FormalDesign:
     variable: str
     fixed: tuple[str, ...]
     actions: tuple[str, ...]
+    rule_bundle: str
+    initial: tuple[str, str]
+    derived: tuple[str, ...]
+    action_map: tuple[tuple[str, str], ...]
+    criteria: str
+    measure: tuple[int, int]
     scope: Interval
     unit: str
     tolerance: int
     expected: tuple[str, str]
+    budget_drc: int
 
     def validate(self) -> None:
-        if not self.pair_id.strip() or not self.metric.strip():
-            raise ValueError("formal design needs pair id and primary metric")
+        if not isinstance(self.pair_id, str) or not self.pair_id.strip():
+            raise ValueError("formal design needs a pair id")
+        if not isinstance(self.metric, str) or not self.metric.strip():
+            raise ValueError("formal design needs a primary metric")
         if (not self.metrics or any(not isinstance(m, str) or not m.strip()
                                     for m in self.metrics)
                 or len(set(self.metrics)) != len(self.metrics)
@@ -199,6 +229,30 @@ class FormalDesign:
                                     for a in self.actions)
                 or len(set(self.actions)) != len(self.actions)):
             raise ValueError("formal design needs registered actions")
+        if not isinstance(self.rule_bundle, str) or not self.rule_bundle.strip():
+            raise ValueError("formal design needs a rule bundle")
+        problem = expected_problem(self.initial)
+        if problem:
+            raise ValueError("formal design initial states: " + problem)
+        if (not isinstance(self.derived, tuple) or not self.derived
+                or any(not isinstance(d, str) or not d.strip() for d in self.derived)
+                or len(set(self.derived)) != len(self.derived)
+                or self.variable in self.derived):
+            raise ValueError("formal design needs allowed derived quantities")
+        if (not isinstance(self.action_map, tuple) or len(self.action_map) != 2
+                or any(not isinstance(item, tuple) or len(item) != 2
+                       for item in self.action_map)
+                or {item[0] for item in self.action_map} != {"C", "T"}
+                or any(not isinstance(item[1], str) or not item[1].strip()
+                       or item[1] not in self.actions for item in self.action_map)
+                or self.action_map[0][1] != self.action_map[1][1]):
+            raise ValueError("formal design needs one action map for both sides")
+        if not isinstance(self.criteria, str) or len(self.criteria.strip()) < 4:
+            raise ValueError("formal design needs a conclusion criterion")
+        if (not isinstance(self.measure, tuple) or len(self.measure) != 2
+                or any(type(value) is not int for value in self.measure)
+                or self.measure[0] > self.measure[1]):
+            raise ValueError("formal design needs a measurement interval")
         if (type(self.scope.lo) is not int or type(self.scope.hi) is not int
                 or self.scope.lo > self.scope.hi):
             raise ValueError("formal design needs a valid scope interval")
@@ -209,6 +263,12 @@ class FormalDesign:
         problem = expected_problem(self.expected)
         if problem:
             raise ValueError(problem)
+        if type(self.budget_drc) is not int or self.budget_drc != 4:
+            raise ValueError("formal design budget is four registered DRCs")
+
+    @property
+    def action(self) -> str:
+        return self.action_map[0][1]
 
 
 @dataclass(frozen=True)
@@ -254,33 +314,79 @@ class PairBooking:
 
 @dataclass(frozen=True)
 class FormalManifest:
-    """Frozen authorization manifest; the tool allowlist is part of its digest."""
+    """Frozen authorization manifest bound to P, registration and the tool allowlist."""
 
     authorization: str
     tools: tuple[str, ...]
+    prefix_digest: str
+    index_sha: str
+    registration_sha256: str
     digest: str
 
     def verify(self) -> None:
-        if (not isinstance(self.authorization, str) or not self.authorization.strip()):
+        if not isinstance(self.authorization, str) or not self.authorization.strip():
             raise ValueError("missing formal authorization")
         if (not isinstance(self.tools, tuple) or not self.tools
                 or any(not isinstance(t, str) or not t.strip() for t in self.tools)
                 or len(set(self.tools)) != len(self.tools)):
             raise ValueError("missing formal tool allowlist")
-        expected = canonical_digest(
-            {"authorization": self.authorization, "tools": list(self.tools)})
+        if not is_digest(self.prefix_digest) or not is_digest(self.index_sha):
+            raise ValueError("formal manifest needs prefix and index pins")
+        if not is_digest(self.registration_sha256):
+            raise ValueError("formal manifest needs a registration digest")
+        expected = canonical_digest({
+            "authorization": self.authorization,
+            "tools": list(self.tools),
+            "prefix_digest": self.prefix_digest,
+            "index_sha": self.index_sha,
+            "registration_sha256": self.registration_sha256,
+        })
         if self.digest != expected:
             raise ValueError("changed formal manifest")
 
 
-def freeze_manifest(authorization: str, tools: tuple[str, ...]) -> FormalManifest:
+def freeze_manifest(authorization: str, tools: tuple[str, ...], prefix_digest: str,
+                    index_sha: str, registration_sha256: str) -> FormalManifest:
     manifest = FormalManifest(
-        authorization,
-        tools,
-        canonical_digest({"authorization": authorization, "tools": list(tools)}),
-    )
+        authorization, tools, prefix_digest, index_sha, registration_sha256,
+        canonical_digest({
+            "authorization": authorization,
+            "tools": list(tools),
+            "prefix_digest": prefix_digest,
+            "index_sha": index_sha,
+            "registration_sha256": registration_sha256,
+        }))
     manifest.verify()
     return manifest
+
+
+@dataclass(frozen=True)
+class FormalFreeze:
+    """Externally supplied pre-run anchors and approved permits (never self-declared)."""
+
+    prefix_digest: str
+    index_sha: str
+    commit: str
+    snapshot: str
+    registration_sha256: str
+    manifest_digest: str
+    permits: tuple[LearningPermit, ...]
+    authorization: str
+
+    def validate(self) -> None:
+        if not is_digest(self.prefix_digest) or not is_digest(self.index_sha):
+            raise ValueError("formal freeze needs prefix and index pins")
+        if not self.commit or not self.snapshot:
+            raise ValueError("formal freeze needs commit and snapshot")
+        if not is_digest(self.registration_sha256):
+            raise ValueError("formal freeze needs a registration digest")
+        if not is_digest(self.manifest_digest):
+            raise ValueError("formal freeze needs a manifest digest")
+        if (not isinstance(self.permits, tuple) or not self.permits
+                or any(not isinstance(p, LearningPermit) for p in self.permits)):
+            raise ValueError("formal freeze needs approved permits")
+        if not isinstance(self.authorization, str) or not self.authorization.strip():
+            raise ValueError("formal freeze needs an authorization")
 
 
 @dataclass(frozen=True)
@@ -293,8 +399,8 @@ class FormalPolicy:
     max_repeats: int = 1
 
     def validate(self) -> None:
-        if type(self.required_drc) is not int or self.required_drc < 4:
-            raise ValueError("formal policy needs at least four DRC slots")
+        if type(self.required_drc) is not int or self.required_drc != 4:
+            raise ValueError("formal policy is limited to four registered DRCs")
         if type(self.retries) is not int or self.retries != 0:
             raise ValueError("formal path does not retry")
         if type(self.rebuilds) is not int or self.rebuilds != 0:
@@ -326,6 +432,7 @@ class FormalRunResult:
     stalled: int
     spent: int
     remaining: int
+    held: int = 0
     receipt: Settlement | None = None
     check: IndependentCheck | None = None
     reasons: tuple[str, ...] = ()
@@ -333,5 +440,7 @@ class FormalRunResult:
     hits: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
     pending: str = ""
+    published: bool = False
+    usage: dict[str, int] = field(default_factory=dict)
     formal: Literal[True] = True
     controlled: Literal[False] = False

@@ -39,6 +39,14 @@ class FormalSideSpec:
     side: Side
     pair_id: str
     base_digest: str
+    start_digest: str
+    initial_state: str
+    expected: str
+    action: str
+    rule_bundle: str
+    unit: str
+    measure: tuple[int, int]
+    derived: tuple[str, ...]
     block: str
     inputs: tuple[str, ...]
     seed: int
@@ -56,6 +64,9 @@ class FormalStageResult:
     action_digest: str = ""
     hard_status: str = ""
     outcome: str = ""
+    rule_bundle: str = ""
+    unit: str = ""
+    measure: tuple[int, int] | None = None
     markers: tuple[str, ...] = ()
     new_via: bool = False
     confounded: bool = False
@@ -64,17 +75,24 @@ class FormalStageResult:
 
 def derive_formal_sides(claim: FormalClaim, design: FormalDesign,
                         booking: PairBooking) -> tuple[FormalSideSpec, FormalSideSpec]:
-    """Both arms start from the same frozen baseline and differ only by side label."""
+    """Both arms share one frozen baseline; each side derives its registered start."""
     design.validate()
     base = canonical_digest((booking.base_commit, booking.base_snapshot, booking.block,
                              list(booking.inputs), booking.seed, claim.claim_id,
                              claim.metric, claim.action, list(claim.expected)))
-    sides = tuple(
-        FormalSideSpec(side, booking.pair_id, base, booking.block, booking.inputs,
-                       booking.seed, claim.claim_id, design)
-        for side in ("C", "T")
-    )
-    return sides[0], sides[1]
+    specs = []
+    sides: tuple[Literal["C", "T"], Literal["C", "T"]] = ("C", "T")
+    for index, side in enumerate(sides):
+        initial = design.initial[index]
+        expected = design.expected[index]
+        start = canonical_digest((base, side, initial, expected, design.action,
+                                  design.rule_bundle, design.unit,
+                                  list(design.measure), list(design.derived)))
+        specs.append(FormalSideSpec(
+            side, booking.pair_id, base, start, initial, expected, design.action,
+            design.rule_bundle, design.unit, design.measure, design.derived,
+            booking.block, booking.inputs, booking.seed, claim.claim_id, design))
+    return specs[0], specs[1]
 
 
 @runtime_checkable
