@@ -1,4 +1,4 @@
-"""D02: compare the measured installation of B and H against one registration."""
+"""D02: verify H against the registered read-only benchmark."""
 
 from dataclasses import replace
 from hashlib import sha256
@@ -35,31 +35,23 @@ def _bench(root: Path) -> Path:
     return root
 
 
-def _installation(root: Path, *, system: str = "B") -> Installation:
-    fixed = str(root)
+def _installation(root: Path) -> Installation:
     return Installation(
-        image_tag="drc-benchmark-repair:latest",
+        image_tag="h-dac26-test:latest",
         image_digest=_DIGEST,
         klayout_version="0.30.1",
         python_version="3.6.8",
         dependencies=(("lxml", "4.9.3"), ("networkx", "2.5.1"), ("shapely", "2.0.6")),
-        benchmark_arg=fixed,
-        fixed_install=fixed,
+        benchmark_arg=str(root),
         fixed_deck_sha256=sha256(_DECK).hexdigest(),
         read_only=True,
         network_disabled=True,
-        participant=(("cla_materials", "c" * 64), ("code", "d" * 64), ("fixture", "e" * 64))
-        if system == "B"
-        else (),
     )
 
 
 def _profile(root: Path, before: Installation | None = None) -> InstallProfile:
-    expected = _installation(root, system="B")
-    measured = {
-        "B:before": before if before is not None else expected,
-        "H:before": _installation(root, system="H"),
-    }
+    expected = _installation(root)
+    measured = {"H:before": before if before is not None else expected}
     return InstallProfile(expected=expected, measured=measured)
 
 
@@ -68,10 +60,10 @@ def test_dac_install_identity(tmp_path: Path) -> None:
     assets = inventory(root, _CASE)
     profile = _profile(root)
 
-    check = check_install(assets, profile, "B", "before")
+    check = check_install(assets, profile, "H", "before")
 
     assert isinstance(check, InstallCheck)
-    assert check.system == "B" and check.phase == "before"
+    assert check.system == "H" and check.phase == "before"
     assert check.valid
     assert check.issues == ()
     assert check.versions == {"klayout": "0.30.1", "python": "3.6.8"}
@@ -80,18 +72,40 @@ def test_dac_install_identity(tmp_path: Path) -> None:
         "networkx": "2.5.1",
         "shapely": "2.0.6",
     }
-    assert dict(check.participant_dependencies) == {
-        "cla_materials": "c" * 64,
-        "code": "d" * 64,
-        "fixture": "e" * 64,
-    }
-    assert not set(check.dependencies) & set(check.participant_dependencies)
 
-    # Two B entry points that resolve to different installs are refused.
-    split = replace(_installation(root), fixed_install=str(tmp_path / "other"))
-    bad = check_install(assets, _profile(root, before=split), "B", "before")
-    assert not bad.valid
-    assert any("install" in issue for issue in bad.issues)
+    # Even matching registrations and measurements cannot substitute another root.
+    wrong = _profile(tmp_path / "other")
+    assert not check_install(assets, wrong, "H", "before").valid
+    mismatched = replace(wrong, expected=profile.expected)
+    assert not check_install(assets, mismatched, "H", "before").valid
+    wrong_registration = replace(profile, expected=wrong.expected)
+    bad = check_install(assets, wrong_registration, "H", "before")
+    assert not bad.valid and "mismatch.install_root@before" in bad.issues
+    assert not check_install(assets, profile, "H", "after").valid
+    foreign = replace(profile, measured={"other:before": _installation(root)})
+    assert not check_install(assets, foreign, "other", "before").valid
+
+
+def test_single_root_accepts_prior_h_measurements(tmp_path: Path) -> None:
+    root = _bench(tmp_path / "bench")
+    assets = inventory(root, _CASE)
+    current = _installation(root)
+    previous = Installation(
+        current.image_tag, current.image_digest, current.klayout_version,
+        current.python_version, current.dependencies, str(root), str(root),
+        current.fixed_deck_sha256, True, True,
+    )
+    assert check_install(assets, _profile(root, previous), "H", "before").valid
+    wrong_mount = replace(previous, mounted_root=str(tmp_path / "other"))
+    assert not check_install(assets, _profile(root, wrong_mount), "H", "before").valid
+    for incomplete in (
+        replace(current, fixed_deck_sha256=""),
+        replace(current, read_only=False),
+        replace(current, network_disabled=False),
+    ):
+        partial = replace(_profile(root), expected=incomplete)
+        assert not check_install(assets, partial, "H", "before").valid
+        assert not check_install(assets, _profile(root, incomplete), "H", "before").valid
 
 
 def test_dac_tag_drift(tmp_path: Path) -> None:
@@ -101,8 +115,8 @@ def test_dac_tag_drift(tmp_path: Path) -> None:
     base = _profile(root, before=before)
 
     repointed = replace(before, image_digest=_OTHER)
-    profile = replace(base, measured={**base.measured, "B:after": repointed})
-    drifted = check_install(assets, profile, "B", "after")
+    profile = replace(base, measured={**base.measured, "H:after": repointed})
+    drifted = check_install(assets, profile, "H", "after")
     assert drifted.phase == "after"
     assert not drifted.valid
     assert any(
@@ -114,8 +128,8 @@ def test_dac_tag_drift(tmp_path: Path) -> None:
     )
 
     other_deck = replace(before, fixed_deck_sha256="f" * 64)
-    profile = replace(base, measured={**base.measured, "B:after": other_deck})
-    deck = check_install(assets, profile, "B", "after")
+    profile = replace(base, measured={**base.measured, "H:after": other_deck})
+    deck = check_install(assets, profile, "H", "after")
     assert deck.phase == "after"
     assert not deck.valid
     assert any("deck_sha256" in issue and "@after" in issue for issue in deck.issues)
@@ -127,8 +141,8 @@ def test_dac_tag_drift(tmp_path: Path) -> None:
     new_digest = sha256(b"changed-deck").hexdigest()
     assert refreshed.entries["deck"].sha256 == new_digest
     changed = replace(before, fixed_deck_sha256=new_digest)
-    profile = replace(base, measured={**base.measured, "B:before": changed})
-    registered = check_install(refreshed, profile, "B", "before")
+    profile = replace(base, measured={**base.measured, "H:before": changed})
+    registered = check_install(refreshed, profile, "H", "before")
     assert registered.phase == "before"
     assert not registered.valid
     assert any(

@@ -33,6 +33,7 @@ from rsi_eda.block.environment import (
     Installation,
     InstallProfile,
     check_install,
+    install_problem as install_problem,
 )
 from rsi_eda.block.materialize import BlockCandidate
 from rsi_eda.block.normalize import OfficialReport, ReportParser, normalize_block
@@ -92,31 +93,12 @@ def install_checks(
     assets: AssetSet,
     expected: Installation,
     measured: Mapping[str, Installation],
-    *,
-    system: str = "H",
 ) -> tuple[InstallCheck, ...]:
     """D02's check of the measured installation before and after the run."""
     profile = InstallProfile(expected=expected, measured=measured)
     return tuple(
-        check_install(assets, profile, system, phase) for phase in ("before", "after")
+        check_install(assets, profile, "H", phase) for phase in ("before", "after")
     )
-
-
-def install_problem(checks: Sequence[InstallCheck]) -> str:
-    """Why the measured installation is not the frozen one, or "" when it is."""
-    if not checks:
-        return "no installation was measured"
-    if tuple((item.system, item.phase) for item in checks) not in (
-        (("H", "before"),), (("H", "before"), ("H", "after")),
-    ):
-        return "expected a repair installation measurement before running"
-    issues = [
-        f"{check.system}:{check.phase} {issue}"
-        for check in checks
-        if not check.valid
-        for issue in (check.issues or ("not valid",))
-    ]
-    return "; ".join(issues)
 
 
 @dataclass(frozen=True)

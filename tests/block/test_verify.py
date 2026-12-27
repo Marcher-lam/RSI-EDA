@@ -75,7 +75,6 @@ def _installed(system: str, phase: str) -> InstallCheck:
         (),
         MappingProxyType({"klayout": "0.30.1", "python": "3.6.8"}),
         MappingProxyType({}),
-        MappingProxyType({}),
     )
 
 
@@ -131,7 +130,7 @@ def _context(
     _charge(ledger, "sanity")
     context = BlockContext(
         assets=assets,
-        installs=(_installed("B", "before"), _installed("H", "after")),
+        installs=(_installed("H", "before"), _installed("H", "after")),
         drc=BlockDrcEvidence(
             verification_id=verification_id,
             status="VERIFIED",
@@ -252,6 +251,15 @@ def test_dac_verified_binding(tmp_path: Path) -> None:
     assert set(costs) == {"drc", "sanity"}
     assert costs["drc"].charged == 1 and costs["drc"].completed == 1
     assert costs["sanity"].charged == 1 and costs["sanity"].completed == 1
+
+    # A valid flag cannot make another installation evidence for H.
+    for installs in (
+        (_installed("other", "before"), _installed("H", "after")),
+        (_installed("H", "after"),),
+    ):
+        invalid = verify_block(parent, candidate, replace(context, installs=installs))
+        assert invalid.status == "INVALID"
+        assert "install" in invalid.reason
 
     # The parent report bytes and status must still be trustworthy.
     parent_path.write_bytes(b"changed-parent")

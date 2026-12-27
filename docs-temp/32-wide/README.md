@@ -4,7 +4,7 @@
 
 把有限的探索预算投给缺少独立证据的格子，并封存可恢复的共同前缀 P。
 
-采样与分割可在 D99 后先行。W00 整合文字建议，W10 隔离执行，W12 按题号审核。技术重试、几何重出和生成新题分开记录。
+采样与分割可在 D15 后先行。W00 整合文字建议，W10 隔离执行，W12 按题号审核。技术重试、几何重出和生成新题分开记录。
 
 ## 逐张领取
 
@@ -13,9 +13,9 @@
 | Story | 单卡交付 | 先完成 | 建议模块 |
 |---|---|---|---|
 | [W00](W00.md) | 在修复循环接入只读文字检索 | [R99](../30-repair/R99.md)、[L99](../31-memory/L99.md) | `src/rsi_eda/repair/guidance.py` |
-| [W01](W01.md) | 按稳定题号派生样本种子 | [D99](../20-dac26/D99.md) | `src/rsi_eda/wide/seeding.py` |
-| [W02](W02.md) | 登记可用模板和材料来源 | [D99](../20-dac26/D99.md) | `src/rsi_eda/wide/catalog.py` |
-| [W03](W03.md) | 扩展复杂场景的规范签名 | [D99](../20-dac26/D99.md) | `src/rsi_eda/wide/signature.py` |
+| [W01](W01.md) | 按稳定题号派生样本种子 | [D15](../20-dac26/D15.md) | `src/rsi_eda/wide/seeding.py` |
+| [W02](W02.md) | 登记可用模板和材料来源 | [D15](../20-dac26/D15.md) | `src/rsi_eda/wide/catalog.py` |
+| [W03](W03.md) | 扩展复杂场景的规范签名 | [D15](../20-dac26/D15.md) | `src/rsi_eda/wide/signature.py` |
 | [W04](W04.md) | 按材料族隔离数据集 | [W02](../32-wide/W02.md)、[W03](../32-wide/W03.md) | `src/rsi_eda/wide/partition.py` |
 | [W05](W05.md) | 从干净基线采样机制题 | [W01](../32-wide/W01.md)、[W02](../32-wide/W02.md)、[W04](../32-wide/W04.md) | `src/rsi_eda/wide/mechanism.py` |
 | [W16](W16.md) | 对机制题编辑并读回真实候选 | [W05](../32-wide/W05.md)、[R09](../30-repair/R09.md) | `src/rsi_eda/wide/mechanism_backend.py` |
