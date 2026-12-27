@@ -158,6 +158,22 @@ def test_scope_cannot_substitute_advice_for_the_same_revision(tmp_path: Path) ->
     assert not check_scope(old, altered, cases(), exp, BASE).passed
 
 
+def test_validation_retired_new_revision_does_not_count_as_exclusion(
+        tmp_path: Path) -> None:
+    old, exp, store, policy, rev = world(tmp_path)
+    new = next_binding(settle_experiment(old, exp, store, policy, rev), store, policy, exp)
+    assert new
+    claim = exp.plan.selection.claim
+    assert claim is not None
+    retired = replace(new, entries=tuple(
+        replace(entry, status="retired")
+        if entry.experience_id == claim.experience else entry
+        for entry in new.entries))
+    result = check_scope(old, retired, cases(), exp, BASE)
+    assert not result.passed
+    assert result.rows[1].reason == "scope not reproduced"
+
+
 def test_validation_cannot_self_register_new_units(tmp_path: Path) -> None:
     old, exp, store, policy, rev = world(tmp_path)
     new = next_binding(settle_experiment(old, exp, store, policy, rev), store, policy, exp)

@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol
 
-from rsi_eda.drs.formal_model import FormalClaim, FormalDesign
+from rsi_eda.drs.formal_model import FormalClaim, FormalDesign, is_digest
 from rsi_eda.drs.validation import (
     independence_problem,
     observations_complete,
@@ -16,6 +16,7 @@ from rsi_eda.memory.binding import Binding, BindingRequest, bind
 from rsi_eda.memory.eligibility import LearningPermit, SealedSource, admit_learning
 from rsi_eda.memory.match import LocalFacts, Target
 from rsi_eda.memory.objects import ObjectStore
+from rsi_eda.memory.request import canonical_digest
 from rsi_eda.memory.revision import FactRegistry, Observation, Revision
 from rsi_eda.memory.snapshot import SnapshotRef
 
@@ -36,6 +37,7 @@ class IndependentCase:
     required: tuple[str, ...] = ()
     observations: tuple[str, ...] = ()
     evidence: str = ""
+    problem: str = ""
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,12 @@ class IndependentCheck:
     published_count: int = 0
     rescore: str = "not_applicable"
     rescore_audit: str = ""
+    evidence_digest: str = ""
+    scope_digest: str = ""
+    query_digest: str = ""
+    cases_digest: str = ""
+    permits_digest: str = ""
+    plan_digest: str = ""
 
 
 RescoreStatus = Literal["ok", "failed", "conflict", "missing"]
@@ -88,10 +96,37 @@ class Rescorer(Protocol):
     def score(self, request: RescoreRequest) -> RescoreResult: ...
 
 
+def _checked_rescore(result: object) -> RescoreResult:
+    if not isinstance(result, RescoreResult):
+        return RescoreResult(
+            "failed", reason=f"invalid rescore result: {type(result).__name__}")
+    if (not isinstance(result.status, str)
+            or result.status not in ("ok", "failed", "conflict", "missing")):
+        return RescoreResult(
+            "failed", reason=f"invalid rescore result: status {result.status!r}")
+    if not isinstance(result.score, str):
+        return RescoreResult("failed", reason="invalid rescore result: score type")
+    if not isinstance(result.audit_digest, str):
+        return RescoreResult("failed",
+                             reason="invalid rescore result: audit digest type")
+    if not isinstance(result.reason, str):
+        return RescoreResult("failed", reason="invalid rescore result: reason type")
+    if result.status == "ok":
+        if not result.score.strip():
+            return RescoreResult(
+                "failed", score=result.score, audit_digest=result.audit_digest,
+                reason="invalid rescore result: empty score")
+        if not is_digest(result.audit_digest):
+            return RescoreResult(
+                "failed", score=result.score, audit_digest=result.audit_digest,
+                reason="invalid rescore result: audit digest")
+    return result
+
+
 def rescore_adapter(rescorer: Rescorer,
                     request: RescoreRequest
                     ) -> Callable[[tuple[IndependentRow, ...]], RescoreResult]:
-    """Wrap one injected scorer; exceptions become a failed rescore result."""
+    """Wrap one injected scorer; only a validated RescoreResult is accepted."""
     if not isinstance(request, RescoreRequest):
         raise ValueError("invalid rescore request")
 
@@ -100,7 +135,7 @@ def rescore_adapter(rescorer: Rescorer,
             result = rescorer.score(replace(request, rows=rows))
         except Exception as exc:
             return RescoreResult("failed", reason=f"{type(exc).__name__}: {exc}")
-        return result
+        return _checked_rescore(result)
 
     return call
 
@@ -122,7 +157,10 @@ def check_independent(
     case must carry its own matching registration and evidence digest, a
     non-empty untouched family, complete observations and the registered
     hit/exclusion pattern.  A failing optional rescore callable or scorer is
-    recorded as an error, never raised.
+    recorded as an error, never raised.  A plain string rescore callable is
+    accepted only as a legacy direct-callable compatibility path; injected
+    Rescorer objects go through ``rescore_adapter`` and must return a valid
+    RescoreResult.
     """
     binder = ""
     if not registration_digest or not frozen_digest or registration_digest != frozen_digest:
@@ -139,6 +177,10 @@ def check_independent(
         reason = ""
         if not isinstance(case.name, str) or not case.name.strip() or case.name in seen:
             reason = "duplicate or empty case name"
+        elif not isinstance(case.problem, str):
+            reason = "invalid independent case"
+        elif case.problem:
+            reason = case.problem
         elif publication:
             reason = publication
         elif binder:
@@ -179,30 +221,21 @@ def check_independent(
             score = f"error: {type(exc).__name__}: {exc}"
             rescore_error = True
         else:
-            if isinstance(value, RescoreResult):
-                detail = value.reason or value.score or "no detail"
-                if value.status == "ok":
-                    if (not isinstance(value.score, str) or not value.score.strip()
-                            or not isinstance(value.audit_digest, str)
-                            or not value.audit_digest.strip()):
-                        score = "error: invalid rescore result"
-                        rescore_error = True
-                    else:
-                        score = value.score
-                        audit = value.audit_digest
-                elif value.status in ("failed", "conflict", "missing"):
-                    score = f"error: rescore {value.status}: {detail}"
-                    if isinstance(value.audit_digest, str):
-                        audit = value.audit_digest
-                    rescore_error = True
-                else:
-                    score = f"error: invalid rescore status: {value.status!r}"
-                    rescore_error = True
-            elif isinstance(value, str):
+            if isinstance(value, str):
                 score = value
             else:
-                score = f"error: invalid rescore result: {type(value).__name__}"
-                rescore_error = True
+                checked = _checked_rescore(value)
+                detail = checked.reason or checked.score or "no detail"
+                if checked.status == "ok":
+                    score = checked.score
+                    audit = checked.audit_digest
+                elif checked.status in ("failed", "conflict", "missing"):
+                    score = f"error: rescore {checked.status}: {detail}"
+                    audit = checked.audit_digest
+                    rescore_error = True
+                else:
+                    score = f"error: invalid rescore status: {checked.status!r}"
+                    rescore_error = True
     passed = (bool(frozen_rows) and {row.keep for row in frozen_rows} == {True, False}
               and not any(row.reason for row in frozen_rows)
               and not publication and not binder and not evidence_problem
@@ -238,16 +271,40 @@ class FormalRetrieval(Protocol):
     def bind(self, query: FormalRetrievalQuery) -> tuple[Binding, Binding]: ...
 
 
-def _bind_pin(pin: FormalSnapshotPin, label: str) -> Binding:
+def pin_problem(pin: object) -> str:
+    """Validate one frozen snapshot pin structure and view/mode pairing."""
     if not isinstance(pin, FormalSnapshotPin):
-        raise ValueError(f"invalid {label} snapshot pin")
+        return "invalid snapshot pin"
+    if not isinstance(pin.store_root, Path) or not pin.store_root.is_absolute():
+        return "snapshot store root must be absolute"
+    if not isinstance(pin.registry, FactRegistry):
+        return "invalid snapshot pin registry"
+    if pin.mode not in ("repair", "acceptance", "evaluation"):
+        return "invalid snapshot pin mode"
+    if not isinstance(pin.commit_id, str) or not pin.commit_id.strip():
+        return "missing snapshot commit pin"
+    if not isinstance(pin.snapshot_id, str) or not pin.snapshot_id.strip():
+        return "missing snapshot id pin"
+    if not is_digest(pin.snapshot_sha256):
+        return "invalid snapshot digest pin"
+    if (not isinstance(pin.retrieval_strategy, str)
+            or not pin.retrieval_strategy.strip()):
+        return "invalid retrieval strategy"
+    if pin.mode == "repair":
+        if pin.view_id is not None or pin.view_sha256 is not None:
+            return "repair snapshot pin must not carry a view"
+    else:
+        if (not isinstance(pin.view_id, str) or not pin.view_id.strip()
+                or not is_digest(pin.view_sha256)):
+            return "acceptance/evaluation snapshot pin needs view pins"
+    return ""
+
+
+def _bind_pin(pin: FormalSnapshotPin, label: str) -> Binding:
+    problem = pin_problem(pin)
+    if problem:
+        raise ValueError(f"{label} {problem}")
     root = Path(pin.store_root)
-    if not root.is_absolute():
-        raise ValueError(f"{label} store root must be absolute")
-    for value, name in ((pin.commit_id, "commit"), (pin.snapshot_id, "snapshot"),
-                        (pin.snapshot_sha256, "snapshot digest")):
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"missing {label} {name} pin")
     request = BindingRequest(
         mode=pin.mode, registry=pin.registry,
         retrieval_strategy=pin.retrieval_strategy,
@@ -298,6 +355,43 @@ class FormalScope:
     new_observations: tuple[Observation, ...]
 
 
+def formal_scope_problem(scope: object) -> str:
+    """Check frozen scope structure and old/new observation narrowing."""
+    if not isinstance(scope, FormalScope):
+        return "invalid formal scope"
+    if not isinstance(scope.experience_id, str) or not scope.experience_id.strip():
+        return "invalid scope experience"
+    if not isinstance(scope.claim, str) or not scope.claim.strip():
+        return "invalid scope claim"
+    if type(scope.old_revision) is not int or scope.old_revision < 1:
+        return "invalid scope old revision"
+    if (type(scope.new_revision) is not int
+            or scope.new_revision != scope.old_revision + 1):
+        return "scope revisions must be adjacent"
+    groups = (scope.old_observations, scope.new_observations)
+    if any(not isinstance(group, tuple) or len(group) != 2 for group in groups):
+        return "scope needs gte/lte observations"
+    for group in groups:
+        if any(not isinstance(item, Observation) for item in group):
+            return "invalid scope observation"
+        low, high = group[0], group[1]
+        if (low.operator != "gte" or high.operator != "lte"
+                or not isinstance(low.fact, str) or not low.fact.strip()
+                or low.fact != high.fact
+                or not isinstance(low.unit, str) or not low.unit.strip()
+                or low.unit != high.unit
+                or type(low.value) is not int or type(high.value) is not int
+                or low.value > high.value):
+            return "invalid scope observation bounds"
+    old_low, old_high = scope.old_observations
+    new_low, new_high = scope.new_observations
+    if new_low.fact != old_low.fact or new_low.unit != old_low.unit:
+        return "scope variable/unit mismatch"
+    if new_low.value < old_low.value or new_high.value > old_high.value:
+        return "scope is not a narrowing"
+    return ""
+
+
 def formal_scope(claim: FormalClaim, design: FormalDesign) -> FormalScope:
     """Derive the frozen old/new revision scope from a registered formal pair."""
     design.validate()
@@ -314,8 +408,45 @@ def formal_scope(claim: FormalClaim, design: FormalDesign) -> FormalScope:
            Observation(design.variable, "lte", claim.scope.hi, design.unit))
     new = (Observation(design.variable, "gte", design.scope.lo, design.unit),
            Observation(design.variable, "lte", design.scope.hi, design.unit))
-    return FormalScope(claim.experience_id, claim.opening_revision,
-                       claim.opening_revision + 1, claim.proposition, old, new)
+    scope = FormalScope(claim.experience_id, claim.opening_revision,
+                        claim.opening_revision + 1, claim.proposition, old, new)
+    problem = formal_scope_problem(scope)
+    if problem:
+        raise ValueError(problem)
+    return scope
+
+
+@dataclass(frozen=True)
+class FormalP09Anchor:
+    """Trusted anchor binding P09 scope, old P snapshot and frozen evidence."""
+
+    scope: FormalScope
+    old_store_root: Path
+    old_commit_id: str
+    old_snapshot_id: str
+    old_snapshot_sha256: str
+    frozen_evidence: str
+
+
+def formal_p09_anchor(claim: FormalClaim, design: FormalDesign, *,
+                      old_store_root: Path, old_commit_id: str,
+                      old_snapshot_id: str, old_snapshot_sha256: str,
+                      frozen_evidence: str) -> FormalP09Anchor:
+    """Build the trusted P09 anchor from selected claim/design and P state."""
+    if not isinstance(old_store_root, Path) or not old_store_root.is_absolute():
+        raise ValueError("P09 old store root must be absolute")
+    for value, label in ((old_commit_id, "commit"), (old_snapshot_id, "snapshot"),
+                         (old_snapshot_sha256, "snapshot digest")):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"missing P09 {label} pin")
+    if not is_digest(old_snapshot_sha256):
+        raise ValueError("invalid P09 snapshot digest")
+    if not isinstance(frozen_evidence, str) or not is_digest(frozen_evidence):
+        raise ValueError("missing externally frozen P09 evidence digest")
+    scope = formal_scope(claim, design)
+    return FormalP09Anchor(scope, old_store_root.resolve(), old_commit_id,
+                           old_snapshot_id, old_snapshot_sha256,
+                           frozen_evidence)
 
 
 @dataclass(frozen=True)
@@ -352,19 +483,146 @@ class FormalP09Plan:
     rescorer: Rescorer | None = None
 
 
+def _str_tuple(value: object) -> bool:
+    return (isinstance(value, tuple)
+            and all(isinstance(item, str) and item.strip() for item in value))
+
+
+def case_problem(case: object) -> str:
+    """Validate one independent case structure without TypeError/AttributeError."""
+    if not isinstance(case, FormalIndependentCase):
+        return "invalid independent case"
+    if not isinstance(case.name, str):
+        return "invalid independent case name"
+    if type(case.retain) is not bool:
+        return "invalid independent case retain"
+    if not isinstance(case.family, str):
+        return "invalid independent case family"
+    if not isinstance(case.target, Target):
+        return "invalid independent case target"
+    if not isinstance(case.facts, LocalFacts):
+        return "invalid independent case facts"
+    if not isinstance(case.source, SealedSource):
+        return "invalid independent case source"
+    if not isinstance(case.registration, str):
+        return "invalid independent case registration"
+    if not isinstance(case.evidence_digest, str):
+        return "invalid independent case evidence"
+    if not _str_tuple(case.required_observations):
+        return "invalid independent case required observations"
+    if not _str_tuple(case.observations):
+        return "invalid independent case observations"
+    if not _str_tuple(case.aliases):
+        return "invalid independent case aliases"
+    if not _str_tuple(case.near_duplicates):
+        return "invalid independent case near duplicates"
+    if (not isinstance(case.material_id, str)
+            or not isinstance(case.artifact_digest, str)):
+        return "invalid independent case identities"
+    return ""
+
+
+def formal_p09_problem(plan: object, anchor: object, *,
+                       claim: FormalClaim | None = None,
+                       design: FormalDesign | None = None) -> str:
+    """Validate plan/anchor binding and all plan/case structures."""
+    if not isinstance(plan, FormalP09Plan):
+        return "invalid formal P09 plan"
+    if not isinstance(anchor, FormalP09Anchor):
+        return "missing formal P09 anchor"
+    anchor_scope = formal_scope_problem(anchor.scope)
+    if anchor_scope:
+        return "invalid anchor: " + anchor_scope
+    if (not isinstance(anchor.old_store_root, Path)
+            or not anchor.old_store_root.is_absolute()):
+        return "invalid anchor old store root"
+    for value, label in ((anchor.old_commit_id, "commit"),
+                         (anchor.old_snapshot_id, "snapshot")):
+        if not isinstance(value, str) or not value.strip():
+            return f"invalid anchor old {label}"
+    if not is_digest(anchor.old_snapshot_sha256):
+        return "invalid anchor old snapshot digest"
+    if not is_digest(anchor.frozen_evidence):
+        return "invalid anchor evidence digest"
+    if claim is None or design is None:
+        return "claim and design are required"
+    try:
+        expected_scope = formal_scope(claim, design)
+    except Exception as exc:
+        return f"invalid formal scope: {type(exc).__name__}: {exc}"
+    if anchor.scope != expected_scope:
+        return "P09 anchor scope mismatch"
+    scope_problem = formal_scope_problem(plan.scope)
+    if scope_problem:
+        return "invalid P09 scope: " + scope_problem
+    if plan.scope != anchor.scope:
+        return "P09 scope mismatch"
+    if plan.scope != expected_scope:
+        return "P09 scope mismatch"
+    if not isinstance(plan.query, FormalRetrievalQuery):
+        return "invalid P09 query"
+    old_pin = pin_problem(plan.query.old)
+    if old_pin:
+        return "invalid old snapshot pin: " + old_pin
+    new_pin = pin_problem(plan.query.new)
+    if new_pin:
+        return "invalid new snapshot pin: " + new_pin
+    pin = plan.query.old
+    if pin.store_root.resolve() != anchor.old_store_root:
+        return "P09 old snapshot store mismatch"
+    if (pin.commit_id != anchor.old_commit_id
+            or pin.snapshot_id != anchor.old_snapshot_id
+            or pin.snapshot_sha256 != anchor.old_snapshot_sha256):
+        return "P09 old snapshot mismatch"
+    if not isinstance(plan.frozen_evidence, str) or not plan.frozen_evidence:
+        return "missing frozen evidence digest"
+    if not is_digest(plan.frozen_evidence):
+        return "invalid P09 evidence digest"
+    if plan.frozen_evidence != anchor.frozen_evidence:
+        return "P09 evidence mismatch"
+    if not isinstance(plan.cases, tuple):
+        return "invalid P09 cases"
+    for index, case in enumerate(plan.cases):
+        problem = case_problem(case)
+        if problem:
+            return f"case[{index}]: {problem}"
+    if (not isinstance(plan.touched_identities, tuple)
+            or any(not isinstance(item, str) or not item.strip()
+                   for item in plan.touched_identities)):
+        return "invalid P09 touched identities"
+    if (not isinstance(plan.permits, tuple)
+            or any(not isinstance(item, LearningPermit) for item in plan.permits)):
+        return "invalid P09 permits"
+    if plan.rescorer is not None and not callable(
+            getattr(plan.rescorer, "score", None)):
+        return "invalid P09 rescorer"
+    if not callable(getattr(plan.retrieval, "bind", None)):
+        return "invalid P09 retrieval"
+    return ""
+
+
 def _scope_problem(scope: FormalScope, query: FormalRetrievalQuery,
                    old_binding: Binding, new_binding: Binding) -> str:
+    if pin_problem(query.old) or pin_problem(query.new):
+        return "scope not reproduced"
     if old_binding.status != "LOADED" or new_binding.status != "LOADED":
         return "scope not reproduced"
     if (old_binding.commit_id != query.old.commit_id
             or old_binding.snapshot_id != query.old.snapshot_id
             or old_binding.snapshot_sha256 != query.old.snapshot_sha256
+            or old_binding.mode != query.old.mode
+            or old_binding.view_id != query.old.view_id
+            or old_binding.view_sha256 != query.old.view_sha256
+            or old_binding.retrieval_strategy != query.old.retrieval_strategy
             or new_binding.commit_id != query.new.commit_id
             or new_binding.snapshot_id != query.new.snapshot_id
             or new_binding.snapshot_sha256 != query.new.snapshot_sha256
+            or new_binding.mode != query.new.mode
+            or new_binding.view_id != query.new.view_id
+            or new_binding.view_sha256 != query.new.view_sha256
+            or new_binding.retrieval_strategy != query.new.retrieval_strategy
             or not old_binding.commit_id or not new_binding.commit_id
-            or old_binding.commit_id == new_binding.commit_id
-            or old_binding.retrieval_strategy != new_binding.retrieval_strategy):
+            or old_binding.commit_id == new_binding.commit_id):
         return "scope not reproduced"
     previous = next(
         (entry for entry in old_binding.entries
@@ -417,24 +675,175 @@ def _observed_case(case: FormalIndependentCase) -> bool:
 
 def _case_identities(case: FormalIndependentCase) -> tuple[str, ...]:
     values: list[str] = []
-    for value in (case.material_id, case.artifact_digest, *case.near_duplicates):
+    for value in (case.material_id, case.artifact_digest, *case.near_duplicates,
+                  case.target.parent_digest, case.target.report_digest,
+                  case.facts.parent_digest, case.facts.report_digest,
+                  case.source.seal_id):
         if isinstance(value, str) and value.strip():
             values.append(value)
-    return tuple(values)
+    return tuple(sorted(set(values)))
 
 
-def _failed_formal_check(cases: tuple[FormalIndependentCase, ...], reason: str,
+def _failed_formal_check(cases: object, reason: str,
                          registration_digest: str, frozen_digest: str,
                          published: tuple[str, ...]) -> IndependentCheck:
     rows: list[IndependentRow] = []
-    for case in cases:
-        name = case.name if isinstance(case, FormalIndependentCase) else ""
-        keep = case.retain if isinstance(case, FormalIndependentCase) and type(
-            case.retain) is bool else False
-        rows.append(IndependentRow(
-            str(name) if isinstance(name, str) else "", keep, False, False, reason))
+    if isinstance(cases, tuple):
+        for case in cases:
+            name = (case.name if isinstance(case, FormalIndependentCase)
+                    and isinstance(case.name, str) else "")
+            keep = (case.retain if isinstance(case, FormalIndependentCase)
+                    and type(case.retain) is bool else False)
+            rows.append(IndependentRow(name, keep, False, False, reason))
     return IndependentCheck(tuple(rows), False, registration_digest, frozen_digest,
                             len(published), "not_applicable")
+
+
+def _observation_plain(observation: Observation) -> dict[str, object]:
+    return {"fact": observation.fact, "operator": observation.operator,
+            "value": observation.value, "unit": observation.unit}
+
+
+def formal_scope_plain(scope: FormalScope) -> dict[str, object]:
+    return {
+        "experience_id": scope.experience_id,
+        "old_revision": scope.old_revision,
+        "new_revision": scope.new_revision,
+        "claim": scope.claim,
+        "old_observations": [_observation_plain(item)
+                             for item in scope.old_observations],
+        "new_observations": [_observation_plain(item)
+                             for item in scope.new_observations],
+    }
+
+
+def formal_pin_plain(pin: FormalSnapshotPin) -> dict[str, object]:
+    return {
+        "store_root": str(pin.store_root),
+        "commit_id": pin.commit_id,
+        "snapshot_id": pin.snapshot_id,
+        "snapshot_sha256": pin.snapshot_sha256,
+        "mode": pin.mode,
+        "view_id": pin.view_id,
+        "view_sha256": pin.view_sha256,
+        "retrieval_strategy": pin.retrieval_strategy,
+    }
+
+
+def _case_plain(case: FormalIndependentCase) -> dict[str, object]:
+    target, facts, source = case.target, case.facts, case.source
+    return {
+        "name": case.name,
+        "retain": case.retain,
+        "family": case.family,
+        "target": {
+            "parent_digest": target.parent_digest,
+            "report_digest": target.report_digest,
+            "revision": target.revision,
+            "marker_role": target.marker_role,
+            "interval": list(target.interval),
+            "rule_id": target.rule_id,
+        },
+        "facts": {
+            "revision": facts.revision,
+            "parent_digest": facts.parent_digest,
+            "report_digest": facts.report_digest,
+            "rule_bundle": facts.rule_bundle,
+            "rule_id": facts.rule_id,
+            "dbu": facts.dbu,
+            "registered_dbu": {str(key): value
+                               for key, value in sorted(facts.registered_dbu.items())},
+            "compatible_bundles": sorted(facts.compatible_bundles),
+            "source_permitted": facts.source_permitted,
+            "physical_relation": facts.physical_relation,
+            "topology": facts.topology,
+            "target_net": facts.target_net,
+            "contributors": [{"net": item.net, "interval": list(item.interval)}
+                             for item in facts.contributors],
+            "protected": facts.protected,
+            "remote_protected": facts.remote_protected,
+            "placements_modifiable": facts.placements_modifiable,
+            "values": {str(key): value
+                       for key, value in sorted(facts.values.items())},
+            "context": facts.context,
+            "via_protected": facts.via_protected,
+        },
+        "source": {
+            "seal_id": source.seal_id,
+            "origin": source.origin,
+            "split": source.split,
+            "sealed": source.sealed,
+            "reserved": source.reserved,
+            "derived_from": list(source.derived_from),
+            "declared_mode": source.declared_mode,
+        },
+        "registration": case.registration,
+        "evidence_digest": case.evidence_digest,
+        "required_observations": list(case.required_observations),
+        "observations": list(case.observations),
+        "aliases": list(case.aliases),
+        "near_duplicates": list(case.near_duplicates),
+        "material_id": case.material_id,
+        "artifact_digest": case.artifact_digest,
+    }
+
+
+def formal_plan_digest_parts(scope_digest: str, query_digest: str,
+                             cases_digest: str, evidence: str,
+                             touched_identities: tuple[str, ...],
+                             permits_digest: str, rescorer: str) -> str:
+    return canonical_digest({
+        "scope": scope_digest,
+        "query": query_digest,
+        "cases": cases_digest,
+        "evidence": evidence,
+        "touched": list(touched_identities),
+        "permits": permits_digest,
+        "rescorer": rescorer,
+    })
+
+
+def formal_plan_digests(plan: FormalP09Plan
+                        ) -> tuple[str, str, str, str, str, str]:
+    """Return plan/scope/query/cases/permits digests and rescorer identity."""
+    scope_digest = canonical_digest(formal_scope_plain(plan.scope))
+    query_digest = canonical_digest({
+        "old": formal_pin_plain(plan.query.old),
+        "new": formal_pin_plain(plan.query.new),
+    })
+    cases_digest = canonical_digest([_case_plain(case) for case in plan.cases])
+    permits_digest = canonical_digest([
+        {"seal_id": item.seal_id, "purposes": list(item.purposes),
+         "async_transfer": item.async_transfer}
+        for item in plan.permits])
+    rescorer = ("" if plan.rescorer is None else
+                f"{type(plan.rescorer).__module__}.{type(plan.rescorer).__qualname__}")
+    plan_digest = formal_plan_digest_parts(
+        scope_digest, query_digest, cases_digest, plan.frozen_evidence,
+        plan.touched_identities, permits_digest, rescorer)
+    return plan_digest, scope_digest, query_digest, cases_digest, permits_digest, rescorer
+
+
+def formal_plan_record(plan: FormalP09Plan, *,
+                       rescore_audit: str = "") -> dict[str, object]:
+    """Plain P09 record sealed into the formal index for replay verification."""
+    (plan_digest, scope_digest, query_digest, cases_digest,
+     permits_digest, rescorer) = formal_plan_digests(plan)
+    return {
+        "scope": formal_scope_plain(plan.scope),
+        "query": {"old": formal_pin_plain(plan.query.old),
+                  "new": formal_pin_plain(plan.query.new)},
+        "evidence": plan.frozen_evidence,
+        "touched_identities": list(plan.touched_identities),
+        "cases_digest": cases_digest,
+        "permits_digest": permits_digest,
+        "rescorer": rescorer,
+        "plan_digest": plan_digest,
+        "scope_digest": scope_digest,
+        "query_digest": query_digest,
+        "evidence_digest": plan.frozen_evidence,
+        "rescore_audit": rescore_audit,
+    }
 
 
 def check_formal_independent(
@@ -444,21 +853,45 @@ def check_formal_independent(
     touched_families: tuple[str, ...] = (),
     rescore: Callable[[tuple[IndependentRow, ...]], str | RescoreResult]
     | None = None,
+    anchor: FormalP09Anchor | None = None,
+    claim: FormalClaim | None = None,
+    design: FormalDesign | None = None,
 ) -> IndependentCheck:
     """Query old/new real bindings through main-line retrieval and match APIs.
 
-    Cases are converted to the shared ``check_independent`` record after real
-    retrieval/isolation/observation checks so publication, registration,
-    duplicate-name, family and rescore convergence semantics stay unified.
+    The plan must be anchored to the selected claim/design and P snapshot
+    (``FormalP09Anchor``); mismatched scope/old pin/evidence or malformed
+    plan/case inputs fail closed without raising TypeError/AttributeError.
     """
-    if not isinstance(plan, FormalP09Plan) or not isinstance(
-            plan.cases, tuple):
+    if not isinstance(plan, FormalP09Plan):
         raise ValueError("invalid formal P09 plan")
-    cases = plan.cases
+    cases = plan.cases if isinstance(plan.cases, tuple) else ()
+    problem = formal_p09_problem(plan, anchor, claim=claim, design=design)
+    if problem:
+        return _failed_formal_check(
+            cases, problem, registration_digest, frozen_digest, published)
+    assert isinstance(anchor, FormalP09Anchor)
+    assert isinstance(plan.scope, FormalScope)
+    assert isinstance(plan.query, FormalRetrievalQuery)
+    try:
+        (plan_digest, scope_digest, query_digest, cases_digest,
+         permits_digest, _rescorer) = formal_plan_digests(plan)
+    except Exception as exc:
+        return _failed_formal_check(
+            cases, f"invalid P09 plan digest: {type(exc).__name__}: {exc}",
+            registration_digest, frozen_digest, published)
+
+    def failed(reason: str) -> IndependentCheck:
+        return replace(
+            _failed_formal_check(cases, reason, registration_digest,
+                                 frozen_digest, published),
+            evidence_digest=plan.frozen_evidence, scope_digest=scope_digest,
+            query_digest=query_digest, cases_digest=cases_digest,
+            permits_digest=permits_digest, plan_digest=plan_digest)
+
     case_digests = tuple(
-        (case.name if isinstance(case.name, str) else "",
-         case.artifact_digest if isinstance(case.artifact_digest, str) else "")
-        for case in cases)
+        (case.name, case.artifact_digest) for case in cases
+        if isinstance(case, FormalIndependentCase))
     effective_rescore = rescore
     if effective_rescore is None and plan.rescorer is not None:
         request = RescoreRequest(
@@ -472,15 +905,11 @@ def check_formal_independent(
     try:
         loaded = plan.retrieval.bind(plan.query)
     except Exception as exc:
-        return _failed_formal_check(
-            cases, f"retrieval failed: {type(exc).__name__}: {exc}",
-            registration_digest, frozen_digest, published)
+        return failed(f"retrieval failed: {type(exc).__name__}: {exc}")
     if (not isinstance(loaded, tuple) or len(loaded) != 2
             or not isinstance(loaded[0], Binding)
             or not isinstance(loaded[1], Binding)):
-        return _failed_formal_check(
-            cases, "invalid retrieval bindings", registration_digest,
-            frozen_digest, published)
+        return failed("invalid retrieval bindings")
     old_binding, new_binding = loaded
     scope_problem = _scope_problem(plan.scope, plan.query, old_binding, new_binding)
     converted: list[IndependentCase] = []
@@ -489,7 +918,7 @@ def check_formal_independent(
     seen_identities: set[str] = set()
     for case in cases:
         if not isinstance(case, FormalIndependentCase):
-            raise ValueError("invalid formal independent case")
+            continue
         identities = _case_identities(case)
         isolation = independence_problem(
             case.name, case.family, case.aliases, identities,
@@ -503,33 +932,42 @@ def check_formal_independent(
         if isinstance(case.family, str):
             seen_families.add(case.family)
         for alias in case.aliases:
-            if isinstance(alias, str):
-                seen_families.add(alias)
+            seen_families.add(alias)
         seen_identities.update(identities)
-        outcome = retrieval_scope(
-            old_binding, new_binding, case.target, case.facts,
-            experience_id=plan.scope.experience_id,
-            old_revision=plan.scope.old_revision,
-            new_revision=plan.scope.new_revision,
-            claim=plan.scope.claim, retain=bool(case.retain), budget=1)
-        if scope_problem:
+        problem_text = ""
+        try:
+            outcome = retrieval_scope(
+                old_binding, new_binding, case.target, case.facts,
+                experience_id=plan.scope.experience_id,
+                old_revision=plan.scope.old_revision,
+                new_revision=plan.scope.new_revision,
+                claim=plan.scope.claim, retain=bool(case.retain), budget=1)
+            if scope_problem:
+                old_hit = new_hit = new_excluded = False
+            else:
+                old_hit = outcome.old_hit
+                new_hit = outcome.new_hit
+                new_excluded = outcome.new_excluded
+            observed = _observed_case(case)
+        except Exception as exc:
             old_hit = new_hit = new_excluded = False
-        else:
-            old_hit = outcome.old_hit
-            new_hit = outcome.new_hit
-            new_excluded = outcome.new_excluded
+            observed = False
+            problem_text = f"retrieval failed: {type(exc).__name__}: {exc}"
         converted.append(IndependentCase(
             name=case.name, retain=bool(case.retain), old_hit=old_hit,
             new_hit=new_hit, new_excluded=new_excluded,
-            observed=_observed_case(case), isolated=isolated,
+            observed=observed, isolated=isolated,
             family=case.family, registration=case.registration,
             required=case.required_observations,
             observations=case.observations,
-            evidence=case.evidence_digest))
-    evidence = plan.frozen_evidence if isinstance(
-        plan.frozen_evidence, str) else ""
-    return check_independent(
+            evidence=case.evidence_digest, problem=problem_text))
+    result = check_independent(
         tuple(converted), registration_digest=registration_digest,
         frozen_digest=frozen_digest, published=published,
         touched_families=touched_families, rescore=effective_rescore,
-        evidence_digest=evidence, require_evidence=True)
+        evidence_digest=plan.frozen_evidence, require_evidence=True)
+    return replace(
+        result, evidence_digest=plan.frozen_evidence,
+        scope_digest=scope_digest, query_digest=query_digest,
+        cases_digest=cases_digest, permits_digest=permits_digest,
+        plan_digest=plan_digest)

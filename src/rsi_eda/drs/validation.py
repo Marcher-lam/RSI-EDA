@@ -70,7 +70,9 @@ def observations_complete(required: tuple[str, ...],
 def retrieval_scope(old_binding: Binding, new_binding: Binding, target: Target,
                     facts: LocalFacts, *, experience_id: str,
                     old_revision: int, new_revision: int, claim: str,
-                    retain: bool, budget: int = 1) -> RetrievalScope:
+                    retain: bool, budget: int = 1,
+                    expected_reasons: tuple[str, ...] | None = None
+                    ) -> RetrievalScope:
     """Query old/new bindings with main-line retrieval and match logic."""
     old = retrieve(old_binding, target, facts, budget)
     new = retrieve(new_binding, target, facts, budget)
@@ -88,7 +90,9 @@ def retrieval_scope(old_binding: Binding, new_binding: Binding, target: Target,
          if entry.experience_id == experience_id
          and entry.revision == new_revision), None)
     expected: tuple[str, ...] = ()
-    if revision is not None:
+    if expected_reasons is not None:
+        expected = expected_reasons
+    elif revision is not None:
         decision = match_target(new_binding, target, facts, revision)
         if decision.outcome == "filtered":
             expected = decision.reasons
@@ -303,6 +307,7 @@ def check_scope(old_binding: Binding, new_binding: Binding, independent: tuple[I
         Observation("margin", "gte", d.margins[0], "dbu"), original.required_observations[1]))
     same_advice = (previous is not None and revision is not None and previous.match == original
                    and revision.match == narrowed and revision.guidance == previous.guidance
+                   and revision.status == "recommended"
                    and revision.previous_revision == claim.revision
                    and revision.evidence_refs == tuple(sorted(set(experiment.refs))))
     rows = []
@@ -321,7 +326,8 @@ def check_scope(old_binding: Binding, new_binding: Binding, independent: tuple[I
             old_binding, new_binding, case.target, case.facts,
             experience_id=claim.experience, old_revision=claim.revision,
             new_revision=claim.revision + 1, claim=claim.proposition,
-            retain=case.retain, budget=1)
+            retain=case.retain, budget=1,
+            expected_reasons=("condition not met: margin",))
         old, new = outcome.old, outcome.new
         correct = same_advice and outcome.correct
         reason = "" if correct and _observed(case, plan, baseline) else "scope not reproduced"

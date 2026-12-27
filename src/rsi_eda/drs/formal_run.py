@@ -28,6 +28,7 @@ from rsi_eda.drs.formal_model import (
     FormalStatus,
     FormalVerdict,
     PairBooking,
+    is_digest,
 )
 from rsi_eda.drs.formal_runtime import (
     BOUNDARIES,
@@ -47,6 +48,7 @@ from rsi_eda.drs.formal_source import (
     verify_claim_evidence,
 )
 from rsi_eda.drs.formal_validation import (
+    FormalP09Anchor,
     FormalP09Plan,
     IndependentCase,
     IndependentCheck,
@@ -54,8 +56,13 @@ from rsi_eda.drs.formal_validation import (
     RescoreResult,
     check_formal_independent,
     check_independent,
+    formal_p09_anchor,
+    formal_p09_problem,
+    formal_plan_digest_parts,
+    formal_plan_record,
 )
 from rsi_eda.memory.commit import Settlement
+from rsi_eda.memory.request import canonical_digest
 
 SIDES: tuple[Literal["C", "T"], ...] = ("C", "T")
 _COUNT_KEYS = ("planned", "valid", "supported", "refuted", "inconclusive",
@@ -273,6 +280,8 @@ def run_formal_drs(
         commit=str(state["commit"]), snapshot=str(state["snapshot"]["sha256"]),
         design=design, booking=booking, manifest=manifest, policy=policy,
         freeze=freeze, registration_digest=reg_digest, selection=selection)
+    p09_anchor: FormalP09Anchor | None = None
+    p09_info: dict[str, object] | None = None
 
     def finish(status: FormalStatus, *, planned: int, valid: int = 0,
                supported: int = 0, refuted: int = 0, inconclusive: int = 0,
@@ -307,7 +316,7 @@ def run_formal_drs(
             spent=ledger.spent, remaining=ledger.remaining, held=ledger.held,
             reasons=reasons, missing=missing, hits=hits, excluded=excluded,
             pending=pending, published=published, check=check,
-            supported_policy=supported_policy, learn=learn_info,
+            supported_policy=supported_policy, p09=p09_info, learn=learn_info,
             stages=None if stages is None else {
                 side: dict(initial=stages[side][0], final=stages[side][1])
                 for side in SIDES},
@@ -326,7 +335,10 @@ def run_formal_drs(
             spent=ledger.spent, remaining=ledger.remaining, held=ledger.held,
             receipt=receipt, check=check, reasons=reasons, missing=missing,
             hits=hits, excluded=excluded, pending=pending, published=published,
-            usage=ledger.resources(), supported_policy=supported_policy)
+            usage=ledger.resources(), supported_policy=supported_policy,
+            p09_plan_digest=(
+                check.plan_digest if p09_info is not None and check is not None
+                else ""))
 
     if design.pair_id != booking.pair_id:
         reason = "design pair mismatch"
@@ -342,6 +354,28 @@ def run_formal_drs(
         return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
                       missing=(reason,), claim=claim,
                       verdict=FormalVerdict("STALLED", (reason,)))
+    if p09 is not None:
+        snapshot_state = state.get("snapshot")
+        if not isinstance(snapshot_state, dict):
+            raise ValueError("formal P09 prefix snapshot malformed")
+        snapshot_id = snapshot_state.get("snapshot_id")
+        snapshot_sha = snapshot_state.get("sha256")
+        if (not isinstance(snapshot_id, str) or not snapshot_id.strip()
+                or not isinstance(snapshot_sha, str) or not snapshot_sha.strip()):
+            raise ValueError("formal P09 prefix snapshot malformed")
+        try:
+            p09_anchor = formal_p09_anchor(
+                claim, design,
+                old_store_root=Path(str(state["memory"])),
+                old_commit_id=str(state["commit"]),
+                old_snapshot_id=snapshot_id,
+                old_snapshot_sha256=snapshot_sha,
+                frozen_evidence=freeze.p09_evidence)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ValueError(f"formal P09 anchor: {exc}") from exc
+        problem = formal_p09_problem(p09, p09_anchor, claim=claim, design=design)
+        if problem:
+            raise ValueError(f"formal P09 plan mismatch: {problem}")
     if manifest is None:
         reason = "missing formal manifest"
         return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
@@ -477,7 +511,8 @@ def run_formal_drs(
             check = check_formal_independent(
                 p09, registration_digest=reg_digest,
                 frozen_digest=freeze.registration_sha256, published=published,
-                touched_families=touched, rescore=rescore)
+                touched_families=touched, rescore=rescore,
+                anchor=p09_anchor, claim=claim, design=design)
         else:
             check = check_independent(
                 validation, registration_digest=reg_digest,
@@ -489,6 +524,11 @@ def run_formal_drs(
         check = IndependentCheck((), False, reg_digest, freeze.registration_sha256,
                                  len(published), "interrupted")
         pending = "interrupted before completion"
+    if p09 is not None and p09_anchor is not None and interrupted is None:
+        try:
+            p09_info = formal_plan_record(p09, rescore_audit=check.rescore_audit)
+        except Exception:
+            p09_info = None
     hits = tuple(row.name for row in check.rows if row.keep and row.hit)
     excluded = tuple(row.name for row in check.rows if not row.keep and row.excluded)
     receipt: Settlement | None = None
@@ -578,6 +618,7 @@ class FormalRestored:
     published: bool
     formal: Literal[True] = True
     controlled: Literal[False] = False
+    p09_plan_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -594,6 +635,179 @@ def _manifest_digest(data: dict[str, object]) -> str:
         if isinstance(digest, str):
             return digest
     return ""
+
+
+_P09_PIN_KEYS = frozenset({
+    "store_root", "commit_id", "snapshot_id", "snapshot_sha256", "mode",
+    "view_id", "view_sha256", "retrieval_strategy",
+})
+_P09_SCOPE_KEYS = frozenset({
+    "experience_id", "old_revision", "new_revision", "claim",
+    "old_observations", "new_observations",
+})
+_P09_OBS_KEYS = frozenset({"fact", "operator", "value", "unit"})
+
+
+def _p09_int(value: object, label: str) -> int:
+    if type(value) is not int:
+        raise ValueError(label)
+    return value
+
+
+def _p09_pin_record_problem(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, dict) or set(value) != _P09_PIN_KEYS:
+        raise ValueError(f"invalid P09 {label} pin record")
+    data = cast(dict[str, object], value)
+    for key in ("store_root", "commit_id", "snapshot_id", "mode",
+                "retrieval_strategy"):
+        text = data[key]
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"invalid P09 {label} pin field")
+    if not is_digest(data["snapshot_sha256"]):
+        raise ValueError(f"invalid P09 {label} snapshot digest")
+    root = Path(str(data["store_root"]))
+    if not root.is_absolute():
+        raise ValueError(f"invalid P09 {label} store root")
+    mode = data["mode"]
+    if mode not in ("repair", "acceptance", "evaluation"):
+        raise ValueError(f"invalid P09 {label} mode")
+    view_id, view_sha = data["view_id"], data["view_sha256"]
+    if mode == "repair":
+        if view_id is not None or view_sha is not None:
+            raise ValueError(f"invalid P09 {label} repair view")
+    elif (not isinstance(view_id, str) or not view_id.strip()
+          or not is_digest(view_sha)):
+        raise ValueError(f"invalid P09 {label} view pins")
+    return data
+
+
+def _p09_scope_record_problem(value: object) -> dict[str, object]:
+    if not isinstance(value, dict) or set(value) != _P09_SCOPE_KEYS:
+        raise ValueError("invalid P09 scope record")
+    data = cast(dict[str, object], value)
+    for key in ("experience_id", "claim"):
+        text = data[key]
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("invalid P09 scope field")
+    old_rev, new_rev = data["old_revision"], data["new_revision"]
+    if (type(old_rev) is not int or old_rev < 1 or type(new_rev) is not int
+            or new_rev != old_rev + 1):
+        raise ValueError("invalid P09 scope revisions")
+    parsed: list[tuple[dict[str, object], dict[str, object]]] = []
+    for key in ("old_observations", "new_observations"):
+        group = data[key]
+        if not isinstance(group, list) or len(group) != 2:
+            raise ValueError("invalid P09 scope observations")
+        rows: list[dict[str, object]] = []
+        for item in group:
+            if not isinstance(item, dict) or set(item) != _P09_OBS_KEYS:
+                raise ValueError("invalid P09 scope observation")
+            obs = cast(dict[str, object], item)
+            fact, unit = obs["fact"], obs["unit"]
+            if (not isinstance(fact, str) or not fact.strip()
+                    or not isinstance(unit, str) or not unit.strip()
+                    or obs["operator"] not in ("gte", "lte")
+                    or type(obs["value"]) is not int):
+                raise ValueError("invalid P09 scope observation")
+            rows.append(obs)
+        low, high = rows
+        if (low["operator"], high["operator"]) != ("gte", "lte"):
+            raise ValueError("invalid P09 scope observation order")
+        if (low["fact"], low["unit"]) != (high["fact"], high["unit"]):
+            raise ValueError("invalid P09 scope observation bounds")
+        low_value = _p09_int(low["value"], "invalid P09 scope observation")
+        high_value = _p09_int(high["value"], "invalid P09 scope observation")
+        if low_value > high_value:
+            raise ValueError("invalid P09 scope observation bounds")
+        parsed.append((low, high))
+    old_low, old_high = parsed[0]
+    new_low, new_high = parsed[1]
+    if (new_low["fact"], new_low["unit"]) != (old_low["fact"], old_low["unit"]):
+        raise ValueError("P09 scope variable mismatch")
+    old_low_value = _p09_int(old_low["value"], "invalid P09 scope observation")
+    old_high_value = _p09_int(old_high["value"], "invalid P09 scope observation")
+    new_low_value = _p09_int(new_low["value"], "invalid P09 scope observation")
+    new_high_value = _p09_int(new_high["value"], "invalid P09 scope observation")
+    if new_low_value < old_low_value or new_high_value > old_high_value:
+        raise ValueError("P09 scope is not a narrowing")
+    return data
+
+
+def _verify_p09_record(data: dict[str, object], prefix: FormalPrefix) -> tuple[str, ...]:
+    check = data.get("check")
+    check_plan = ""
+    if isinstance(check, dict):
+        value = check.get("plan_digest", "")
+        if not isinstance(value, str):
+            raise ValueError("invalid P09 check digest")
+        check_plan = value
+    p09 = data.get("p09")
+    if p09 is None:
+        if check_plan:
+            raise ValueError("missing P09 plan record")
+        return ()
+    if not isinstance(p09, dict) or not isinstance(check, dict):
+        raise ValueError("invalid P09 record")
+    p09_data = cast(dict[str, object], p09)
+    check_data = cast(dict[str, object], check)
+    scope = _p09_scope_record_problem(p09_data.get("scope"))
+    query = p09_data.get("query")
+    if not isinstance(query, dict) or set(query) != {"old", "new"}:
+        raise ValueError("invalid P09 query record")
+    query_data = cast(dict[str, object], query)
+    old_pin = _p09_pin_record_problem(query_data["old"], "old")
+    new_pin = _p09_pin_record_problem(query_data["new"], "new")
+    state = prefix.prefix.state
+    snapshot_state = state.get("snapshot")
+    if not isinstance(snapshot_state, dict):
+        raise ValueError("invalid P09 prefix snapshot")
+    old_root = Path(str(old_pin["store_root"]))
+    if (old_root.resolve() != Path(str(state["memory"])).resolve()):
+        raise ValueError("P09 old snapshot store mismatch")
+    if (old_pin["commit_id"] != str(state["commit"])
+            or old_pin["snapshot_id"] != str(snapshot_state.get("snapshot_id", ""))
+            or old_pin["snapshot_sha256"] != str(snapshot_state.get("sha256", ""))):
+        raise ValueError("P09 old snapshot mismatch")
+    scope_digest = canonical_digest(scope)
+    query_digest = canonical_digest({"old": old_pin, "new": new_pin})
+    for source in (p09_data, check_data):
+        if source.get("scope_digest") != scope_digest:
+            raise ValueError("P09 scope digest mismatch")
+        if source.get("query_digest") != query_digest:
+            raise ValueError("P09 query digest mismatch")
+    evidence = p09_data.get("evidence")
+    if not isinstance(evidence, str) or not is_digest(evidence):
+        raise ValueError("invalid P09 evidence digest")
+    if (p09_data.get("evidence_digest") != evidence
+            or check_data.get("evidence_digest") != evidence):
+        raise ValueError("P09 evidence digest mismatch")
+    freeze = data.get("freeze")
+    if not isinstance(freeze, dict) or freeze.get("p09_evidence") != evidence:
+        raise ValueError("P09 evidence differs from freeze")
+    cases_digest = p09_data.get("cases_digest")
+    permits_digest = p09_data.get("permits_digest")
+    if not is_digest(cases_digest) or not is_digest(permits_digest):
+        raise ValueError("invalid P09 case or permit digest")
+    if (check_data.get("cases_digest") != cases_digest
+            or check_data.get("permits_digest") != permits_digest):
+        raise ValueError("P09 case or permit digest mismatch")
+    rescorer = p09_data.get("rescorer")
+    if not isinstance(rescorer, str):
+        raise ValueError("invalid P09 rescorer record")
+    touched = p09_data.get("touched_identities")
+    if (not isinstance(touched, list)
+            or any(not isinstance(item, str) or not item.strip()
+                   for item in touched)):
+        raise ValueError("invalid P09 touched identities")
+    plan_digest = formal_plan_digest_parts(
+        scope_digest, query_digest, str(cases_digest), evidence,
+        tuple(touched), str(permits_digest), rescorer)
+    if (p09_data.get("plan_digest") != plan_digest
+            or check_data.get("plan_digest") != plan_digest):
+        raise ValueError("P09 plan digest mismatch")
+    if p09_data.get("rescore_audit") != check_data.get("rescore_audit"):
+        raise ValueError("P09 rescore audit mismatch")
+    return ("p09",)
 
 
 def _verify_artifacts(output: Path, table: object) -> None:
@@ -687,10 +901,16 @@ def restore_formal(anchor_path: Path, prefix: FormalPrefix) -> FormalRestored:
         raise ValueError("unknown formal verdict")
     typed_status = cast(FormalStatus, status)
     clean_counts = {str(k): int(v) for k, v in counts.items()}
+    _verify_p09_record(data, prefix)
+    check_doc = data.get("check")
+    p09_digest = ""
+    if isinstance(check_doc, dict) and isinstance(check_doc.get("plan_digest"), str):
+        p09_digest = str(check_doc["plan_digest"])
     return FormalRestored(index, str(anchor["index_sha"]), prefix.prefix.digest,
                           _manifest_digest(data), str(data["commit"]),
                           str(data["snapshot"]), typed_status, clean_counts,
-                          spent, held, limit - spent - held, bool(data["published"]))
+                          spent, held, limit - spent - held, bool(data["published"]),
+                          p09_plan_digest=p09_digest)
 
 
 def restore_ledger(anchor_path: Path, prefix: FormalPrefix) -> FormalLedger:
@@ -764,7 +984,8 @@ def replay_formal(anchor_path: Path, prefix: FormalPrefix) -> FormalReplay:
         if (not isinstance(resources, dict)
                 or resources.get("drc") != restored.spent):
             raise ValueError("invalid formal resource ledger")
+        checked = ("anchor", "index", "artifacts", "ledger", "counts",
+                   "verdict", *_verify_p09_record(data, prefix))
     except (ValueError, OSError, LookupError, TypeError, KeyError) as exc:
         return FormalReplay(False, (), f"{type(exc).__name__}: {exc}")
-    return FormalReplay(True, ("anchor", "index", "artifacts", "ledger", "counts",
-                               "verdict"))
+    return FormalReplay(True, checked)

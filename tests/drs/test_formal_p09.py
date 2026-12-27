@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 
@@ -10,22 +11,31 @@ import pytest
 
 from rsi_eda.drs.formal_booking import FormalLedger
 from rsi_eda.drs.formal_model import FormalVerdict
-from rsi_eda.drs.formal_run import run_formal_drs
+from rsi_eda.drs.formal_run import (
+    close_formal,
+    replay_formal,
+    restore_formal,
+    run_formal_drs,
+)
 from rsi_eda.drs.formal_runtime import FormalStageResult
 from rsi_eda.drs.formal_settlement import FormalLearn, settle_formal
 from rsi_eda.drs.formal_source import registration_digest
 from rsi_eda.drs.formal_validation import (
     FixedFormalRetrieval,
     FormalIndependentCase,
+    FormalP09Anchor,
     FormalP09Plan,
     FormalRetrievalQuery,
     FormalScope,
     FormalSnapshotPin,
+    IndependentCase,
     IndependentRow,
     MemoryFormalRetrieval,
     RescoreRequest,
     RescoreResult,
     check_formal_independent,
+    check_independent,
+    formal_p09_anchor,
     formal_scope,
 )
 from rsi_eda.memory.binding import Binding, BindingRequest, bind
@@ -35,7 +45,7 @@ from rsi_eda.memory.history import read_pointer
 from rsi_eda.memory.match import LocalFacts, Target
 from rsi_eda.memory.objects import ObjectStore
 from rsi_eda.memory.request import canonical_digest
-from rsi_eda.memory.revision import Revision
+from rsi_eda.memory.revision import Observation
 from rsi_eda.memory.snapshot import SnapshotRef
 from .test_formal_p99 import (
     _ARTIFACTS,
@@ -59,6 +69,7 @@ class P09World:
     reg_digest: str
     source_memory: Path
     private_memory: Path
+    anchor: FormalP09Anchor
 
 
 def _p09_world(root: Path) -> P09World:
@@ -85,10 +96,29 @@ def _p09_world(root: Path) -> P09World:
         new_pointer.sha256, registry)
     query = FormalRetrievalQuery(old_pin, new_pin)
     scope = formal_scope(world.claim, world.design)
+    state = world.prefix.prefix.state
+    anchor = formal_p09_anchor(
+        world.claim, world.design, old_store_root=source_memory,
+        old_commit_id=str(state["commit"]),
+        old_snapshot_id=str(state["snapshot"]["snapshot_id"]),
+        old_snapshot_sha256=str(state["snapshot"]["sha256"]),
+        frozen_evidence=EVIDENCE)
     old_binding, new_binding = MemoryFormalRetrieval().bind(query)
     assert old_binding.status == "LOADED" and new_binding.status == "LOADED"
     return P09World(world, result, old_binding, new_binding, query, scope,
-                    reg_digest, source_memory, private_memory)
+                    reg_digest, source_memory, private_memory, anchor)
+
+
+def _anchor_for(world: _SeededFormal, *, evidence: str = EVIDENCE
+                ) -> FormalP09Anchor:
+    state = world.prefix.prefix.state
+    return formal_p09_anchor(
+        world.claim, world.design,
+        old_store_root=Path(str(state["memory"])),
+        old_commit_id=str(state["commit"]),
+        old_snapshot_id=str(state["snapshot"]["snapshot_id"]),
+        old_snapshot_sha256=str(state["snapshot"]["sha256"]),
+        frozen_evidence=evidence)
 
 
 def _case(name: str, margin: int | None, retain: bool, *,
@@ -140,12 +170,17 @@ def _plan(world: P09World, cases: tuple[FormalIndependentCase, ...], *,
 def _check(world: P09World, plan: FormalP09Plan, *,
            published: tuple[str, ...] = ("evt-1",),
            touched_families: tuple[str, ...] = ("devfam",),
-           frozen_digest: str | None = None, rescore: Any = None) -> Any:
+           frozen_digest: str | None = None, rescore: Any = None,
+           anchor: FormalP09Anchor | None = None,
+           claim: Any = None, design: Any = None) -> Any:
     return check_formal_independent(
         plan, registration_digest=world.reg_digest,
         frozen_digest=(world.reg_digest if frozen_digest is None
                        else frozen_digest),
-        published=published, touched_families=touched_families, rescore=rescore)
+        published=published, touched_families=touched_families, rescore=rescore,
+        anchor=world.anchor if anchor is None else anchor,
+        claim=world.seeded.claim if claim is None else claim,
+        design=world.seeded.design if design is None else design)
 
 
 def _synthetic_query_bindings(world: _SeededFormal
@@ -274,6 +309,18 @@ def test_formal_p09_isolation_alias_and_near_duplicate(tmp_path: Path) -> None:
     missing_family = _check(world, _plan(
         world, (replace(hold, family=""), excluded)))
     assert not missing_family.passed and missing_family.rows[0].reason == "missing family"
+    shared_target = replace(excluded, target=replace(
+        excluded.target, parent_digest=hold.target.parent_digest))
+    check = _check(world, _plan(world, (hold, shared_target)))
+    assert not check.passed and check.rows[1].reason == "not independent"
+    shared_facts = replace(excluded, facts=replace(
+        excluded.facts, report_digest=hold.facts.report_digest))
+    check = _check(world, _plan(world, (hold, shared_facts)))
+    assert not check.passed and check.rows[1].reason == "not independent"
+    shared_seal = replace(excluded, source=SealedSource(
+        "seal-hold", "acceptance", "acceptance", True, reserved=True))
+    check = _check(world, _plan(world, (hold, shared_seal)))
+    assert not check.passed and check.rows[1].reason == "not independent"
 
 
 def test_formal_p09_observations_registration_evidence_and_publication(
@@ -363,12 +410,314 @@ def test_formal_p09_rescore_interface_and_failures(tmp_path: Path) -> None:
         bad = _check(world, _plan(world, (hold, excluded),
                                   rescorer=RecordingScorer(result)))
         assert not bad.passed and "invalid rescore result" in bad.rescore
+    for value in ("0.75", "", None, 0.75,
+                  RescoreResult("ok", "0.9", "short"),
+                  RescoreResult(cast(Any, "bogus"), "0.9", "a" * 64),
+                  RescoreResult("ok", "0.9", "a" * 64, cast(Any, None))):
+        bad = _check(world, _plan(world, (hold, excluded),
+                                  rescorer=RecordingScorer(value)))
+        assert not bad.passed and "invalid rescore result" in bad.rescore
     interrupt = RecordingScorer(KeyboardInterrupt("stop"))
     with pytest.raises(KeyboardInterrupt):
         _check(world, _plan(world, (hold, excluded), rescorer=interrupt))
     override = _check(world, _plan(world, (hold, excluded), rescorer=scorer),
                       rescore=lambda rows: f"override:{len(rows)}")
     assert override.passed and override.rescore == "override:2"
+    legacy_cases = (
+        IndependentCase("hold", True, True, True, False, True, True,
+                        family="fam-hold", registration=world.reg_digest,
+                        evidence=EVIDENCE),
+        IndependentCase("excluded", False, True, False, True, True, True,
+                        family="fam-excluded", registration=world.reg_digest,
+                        evidence=EVIDENCE))
+
+    def legacy(rows: tuple[IndependentRow, ...]) -> str:
+        return f"legacy:{len(rows)}"
+
+    def malformed(rows: tuple[IndependentRow, ...]) -> Any:
+        return 42
+
+    accepted = check_independent(
+        legacy_cases, registration_digest=world.reg_digest,
+        frozen_digest=world.reg_digest, published=("evt-1",),
+        rescore=legacy, evidence_digest=EVIDENCE, require_evidence=True)
+    assert accepted.passed and accepted.rescore == "legacy:2"
+    rejected = check_independent(
+        legacy_cases, registration_digest=world.reg_digest,
+        frozen_digest=world.reg_digest, published=("evt-1",),
+        rescore=malformed, evidence_digest=EVIDENCE, require_evidence=True)
+    assert not rejected.passed and "invalid rescore result" in rejected.rescore
+
+
+def test_formal_p09_plan_anchor_scope_pin_and_evidence(tmp_path: Path) -> None:
+    world = _p09_world(tmp_path / "world")
+    hold = _case("hold", 7, True, registration=world.reg_digest)
+    excluded = _case("excluded", 4, False, registration=world.reg_digest)
+    fixed = FixedFormalRetrieval(world.old_binding, world.new_binding)
+    base = _plan(world, (hold, excluded), retrieval=fixed)
+    wrong_scope = replace(world.scope, experience_id="exp-999999",
+                          claim="unrelated proposition text for probe")
+    bad_scope = _check(world, replace(base, scope=wrong_scope))
+    assert not bad_scope.passed and fixed.queries == []
+    assert all(row.reason == "P09 scope mismatch" for row in bad_scope.rows)
+    wide_scope = replace(world.scope, new_observations=(
+        Observation("margin", "gte", 1, "dbu"),
+        Observation("margin", "lte", 9, "dbu")))
+    bad_wide = _check(world, replace(base, scope=wide_scope))
+    assert not bad_wide.passed and fixed.queries == []
+    assert all("scope is not a narrowing" in row.reason
+               for row in bad_wide.rows)
+    non_adjacent = replace(world.scope,
+                           new_revision=world.scope.old_revision + 2)
+    bad_adjacent = _check(world, replace(base, scope=non_adjacent))
+    assert not bad_adjacent.passed and fixed.queries == []
+    assert all("scope revisions must be adjacent" in row.reason
+               for row in bad_adjacent.rows)
+    claim_other = replace(world.seeded.claim, experience_id="exp-other")
+    anchor_other = formal_p09_anchor(
+        claim_other, world.seeded.design, old_store_root=world.source_memory,
+        old_commit_id=world.query.old.commit_id,
+        old_snapshot_id=world.query.old.snapshot_id,
+        old_snapshot_sha256=world.query.old.snapshot_sha256,
+        frozen_evidence=EVIDENCE)
+    bad_anchor = _check(world, base, anchor=anchor_other)
+    assert not bad_anchor.passed and fixed.queries == []
+    assert all("anchor scope mismatch" in row.reason
+               for row in bad_anchor.rows)
+    for pin, needle in (
+        (replace(world.query.old, commit_id="1" * 64),
+         "P09 old snapshot mismatch"),
+        (replace(world.query.old, snapshot_id="snap-other"),
+         "P09 old snapshot mismatch"),
+        (replace(world.query.old, snapshot_sha256="2" * 64),
+         "P09 old snapshot mismatch"),
+        (replace(world.query.old, store_root=tmp_path / "other-memory"),
+         "P09 old snapshot store mismatch"),
+    ):
+        bad_pin = _check(world, replace(
+            base, query=FormalRetrievalQuery(pin, world.query.new)))
+        assert not bad_pin.passed and fixed.queries == []
+        assert all(row.reason == needle for row in bad_pin.rows)
+    bad_evidence = _check(world, replace(base, frozen_evidence="f" * 64))
+    assert not bad_evidence.passed and fixed.queries == []
+    assert all(row.reason == "P09 evidence mismatch"
+               for row in bad_evidence.rows)
+    anchor_ev = _anchor_for(world.seeded, evidence="f" * 64)
+    bad_anchor_ev = _check(world, base, anchor=anchor_ev)
+    assert not bad_anchor_ev.passed and fixed.queries == []
+    assert all(row.reason == "P09 evidence mismatch"
+               for row in bad_anchor_ev.rows)
+    repair_view = replace(world.query.old, view_id="view-1",
+                          view_sha256="a" * 64)
+    bad_view = _check(world, replace(
+        base, query=FormalRetrievalQuery(repair_view, world.query.new)))
+    assert not bad_view.passed and fixed.queries == []
+    assert all("repair snapshot pin must not carry a view" in row.reason
+               for row in bad_view.rows)
+    accept_no_view = replace(world.query.old, mode="acceptance")
+    bad_accept = _check(world, replace(
+        base, query=FormalRetrievalQuery(accept_no_view, world.query.new)))
+    assert not bad_accept.passed and fixed.queries == []
+    assert all("acceptance/evaluation snapshot pin needs view pins" in row.reason
+               for row in bad_accept.rows)
+    accept_pin = replace(world.query.old, mode="acceptance",
+                         view_id="view-1", view_sha256="a" * 64)
+    bad_mode = _check(world, replace(
+        base, query=FormalRetrievalQuery(accept_pin, world.query.new)))
+    assert not bad_mode.passed
+    assert all(row.reason == "scope not reproduced" for row in bad_mode.rows)
+    bogus_pin = replace(world.query.old, mode=cast(Any, "bogus"))
+    fresh = FixedFormalRetrieval(world.old_binding, world.new_binding)
+    bad_enum = _check(world, replace(
+        base, query=FormalRetrievalQuery(bogus_pin, world.query.new),
+        retrieval=fresh))
+    assert not bad_enum.passed and fresh.queries == []
+    assert all("invalid snapshot pin mode" in row.reason
+               for row in bad_enum.rows)
+    bad_registry = replace(world.query.old, registry=cast(Any, object()))
+    fresh_reg = FixedFormalRetrieval(world.old_binding, world.new_binding)
+    bad_reg = _check(world, replace(
+        base, query=FormalRetrievalQuery(bad_registry, world.query.new),
+        retrieval=fresh_reg))
+    assert not bad_reg.passed and fresh_reg.queries == []
+    assert all("invalid snapshot pin registry" in row.reason
+               for row in bad_reg.rows)
+    no_anchor = check_formal_independent(
+        base, registration_digest=world.reg_digest,
+        frozen_digest=world.reg_digest, published=("evt-1",),
+        touched_families=("devfam",), claim=world.seeded.claim,
+        design=world.seeded.design)
+    assert not no_anchor.passed
+    assert all(row.reason == "missing formal P09 anchor"
+               for row in no_anchor.rows)
+    no_claim = check_formal_independent(
+        base, registration_digest=world.reg_digest,
+        frozen_digest=world.reg_digest, published=("evt-1",),
+        touched_families=("devfam",), anchor=world.anchor)
+    assert not no_claim.passed
+    assert all(row.reason == "claim and design are required"
+               for row in no_claim.rows)
+
+
+def test_formal_p09_malformed_plan_and_cases_fail_closed(tmp_path: Path) -> None:
+    world = _p09_world(tmp_path / "world")
+    hold = _case("hold", 7, True, registration=world.reg_digest)
+    excluded = _case("excluded", 4, False, registration=world.reg_digest)
+    base = _plan(world, (hold, excluded))
+    for bad_case, needle in (
+        (replace(hold, name=cast(Any, None)), "invalid independent case name"),
+        (replace(hold, aliases=cast(Any, None)),
+         "invalid independent case aliases"),
+        (replace(hold, near_duplicates=cast(Any, None)),
+         "invalid independent case near duplicates"),
+        (replace(hold, target=cast(Any, None)), "invalid independent case target"),
+        (replace(hold, facts=cast(Any, None)), "invalid independent case facts"),
+        (replace(hold, source=cast(Any, None)), "invalid independent case source"),
+        (replace(hold, required_observations=cast(Any, None)),
+         "invalid independent case required observations"),
+    ):
+        check = _check(world, replace(base, cases=(bad_case, excluded)))
+        assert not check.passed
+        assert check.rows
+        assert all(needle in row.reason for row in check.rows)
+    for plan_bad, needle in (
+        (replace(base, query=cast(Any, None)), "invalid P09 query"),
+        (replace(base, scope=cast(Any, None)), "invalid P09 scope"),
+        (replace(base, cases=cast(Any, None)), "invalid P09 cases"),
+        (replace(base, touched_identities=cast(Any, None)),
+         "invalid P09 touched identities"),
+        (replace(base, permits=cast(Any, None)), "invalid P09 permits"),
+        (replace(base, rescorer=cast(Any, object())), "invalid P09 rescorer"),
+        (replace(base, retrieval=cast(Any, object())), "invalid P09 retrieval"),
+        (replace(base, cases=(cast(Any, None), hold)),
+         "invalid independent case"),
+    ):
+        check = _check(world, plan_bad)
+        assert not check.passed
+        if plan_bad.cases:
+            assert check.rows
+            assert all(needle in row.reason for row in check.rows)
+    bad_query = FormalRetrievalQuery(cast(Any, object()), world.query.new)
+    check = _check(world, replace(base, query=bad_query))
+    assert not check.passed and check.rows
+    assert all("invalid old snapshot pin" in row.reason for row in check.rows)
+    with pytest.raises(ValueError, match="invalid formal P09 plan"):
+        check_formal_independent(
+            cast(Any, object()), registration_digest=world.reg_digest,
+            frozen_digest=world.reg_digest, published=("evt-1",),
+            anchor=world.anchor, claim=world.seeded.claim,
+            design=world.seeded.design)
+
+
+class _RaisingRetrieval:
+    def bind(self, query: FormalRetrievalQuery) -> tuple[Binding, Binding]:
+        raise RuntimeError("bind down")
+
+
+def test_formal_p09_retrieval_exceptions_fail_rows(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _p09_world(tmp_path / "world")
+    hold = _case("hold", 7, True, registration=world.reg_digest)
+    excluded = _case("excluded", 4, False, registration=world.reg_digest)
+    bind_bad = _check(world, _plan(world, (hold, excluded),
+                                   retrieval=_RaisingRetrieval()))
+    assert not bind_bad.passed and bind_bad.rows
+    assert all(row.reason == "retrieval failed: RuntimeError: bind down"
+               for row in bind_bad.rows)
+    import rsi_eda.drs.formal_validation as formal_validation
+    from rsi_eda.drs.validation import retrieval_scope as original_scope
+
+    def boom(old: Binding, new: Binding, target: Target, facts: LocalFacts, *,
+             experience_id: str, old_revision: int, new_revision: int,
+             claim: str, retain: bool, budget: int = 1) -> Any:
+        if target.parent_digest == hold.target.parent_digest:
+            raise RuntimeError("match boom")
+        return original_scope(old, new, target, facts,
+                              experience_id=experience_id,
+                              old_revision=old_revision,
+                              new_revision=new_revision,
+                              claim=claim, retain=retain, budget=budget)
+
+    monkeypatch.setattr(formal_validation, "retrieval_scope", boom)
+    check = _check(world, _plan(world, (hold, excluded)))
+    assert not check.passed
+    assert check.rows[0].reason == "retrieval failed: RuntimeError: match boom"
+    assert check.rows[1].reason == ""
+
+
+def test_formal_p09_retrieval_failure_seals_and_replays(tmp_path: Path) -> None:
+    world = _seeded_formal(tmp_path / "world",
+                           outcomes=("violation", "violation"),
+                           g2s=("ADVANCE", "REJECTED"))
+    plan = replace(_run_plan(world), retrieval=_RaisingRetrieval())
+    result = run_formal_drs(
+        world.prefix, world.registration, world.design, world.booking,
+        world.manifest, world.policy, world.runtime, FormalLedger(10),
+        world.output, freeze=replace(world.freeze, p09_evidence=EVIDENCE),
+        learn=world.learn, p09=plan, published=("evt-1",))
+    assert result.refuted == 1 and result.published is False
+    assert result.receipt is None and result.check is not None
+    assert not result.check.passed
+    assert result.pending == "independent validation failed or missing"
+    assert not (world.output / "memory").exists()
+    assert len(result.p09_plan_digest) == 64
+    close_formal(world.output, world.prefix)
+    anchor_path = world.output / "anchor.json"
+    restored = restore_formal(anchor_path, world.prefix)
+    assert restored.p09_plan_digest == result.p09_plan_digest
+    assert replay_formal(anchor_path, world.prefix).ok
+
+
+def test_formal_p09_run_rejects_unanchored_plan_before_runtime(
+        tmp_path: Path) -> None:
+    world = _seeded_formal(tmp_path / "world",
+                           outcomes=("violation", "violation"),
+                           g2s=("ADVANCE", "REJECTED"))
+    source = ObjectStore(Path(str(world.prefix.prefix.state["memory"])))
+    before = read_pointer(source)
+    plan = _run_plan(world)
+    freeze = replace(world.freeze, p09_evidence=EVIDENCE)
+    bad_props = (
+        replace(plan, scope=replace(
+            plan.scope, experience_id="exp-999999",
+            claim="unrelated proposition text for probe")),
+        replace(plan, query=FormalRetrievalQuery(
+            replace(plan.query.old, commit_id="1" * 64), plan.query.new)),
+        replace(plan, query=FormalRetrievalQuery(
+            replace(plan.query.old, store_root=tmp_path / "other-memory"),
+            plan.query.new)),
+        replace(plan, query=FormalRetrievalQuery(
+            replace(plan.query.old, snapshot_id="snap-other"),
+            plan.query.new)),
+        replace(plan, query=FormalRetrievalQuery(
+            replace(plan.query.old, snapshot_sha256="2" * 64),
+            plan.query.new)),
+        replace(plan, frozen_evidence="f" * 64),
+    )
+    for bad in bad_props:
+        with pytest.raises(ValueError, match="formal P09 plan mismatch"):
+            run_formal_drs(
+                world.prefix, world.registration, world.design, world.booking,
+                world.manifest, world.policy, world.runtime, FormalLedger(10),
+                world.output, freeze=freeze, learn=world.learn, p09=bad,
+                published=("evt-1",))
+        assert world.runtime.calls == []
+        assert not world.output.exists()
+        assert read_pointer(source) == before
+    for bad_freeze, pattern in (
+        (replace(world.freeze, p09_evidence=""), "formal P09 anchor"),
+        (replace(world.freeze, p09_evidence="f" * 64),
+         "formal P09 plan mismatch"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            run_formal_drs(
+                world.prefix, world.registration, world.design, world.booking,
+                world.manifest, world.policy, world.runtime, FormalLedger(10),
+                world.output, freeze=bad_freeze, learn=world.learn, p09=plan,
+                published=("evt-1",))
+        assert world.runtime.calls == []
+        assert not world.output.exists()
+        assert read_pointer(source) == before
 
 
 def _run_plan(world: _SeededFormal, *, rescorer: Any = None
@@ -392,10 +741,11 @@ def test_formal_p09_run_integration_refuted_supported_and_failures(
                            g2s=("ADVANCE", "REJECTED"))
     scorer = RecordingScorer(RescoreResult("ok", "0.9", "c" * 64))
     plan = _run_plan(world, rescorer=scorer)
+    freeze = replace(world.freeze, p09_evidence=EVIDENCE)
     result = run_formal_drs(
         world.prefix, world.registration, world.design, world.booking,
         world.manifest, world.policy, world.runtime, FormalLedger(10),
-        world.output, freeze=world.freeze, learn=world.learn, p09=plan,
+        world.output, freeze=freeze, learn=world.learn, p09=plan,
         published=("evt-1",))
     assert result.refuted == 1 and result.published is True
     assert result.receipt is not None and result.pending == ""
@@ -403,10 +753,41 @@ def test_formal_p09_run_integration_refuted_supported_and_failures(
     assert result.check.rescore == "0.9" and result.check.rescore_audit == "c" * 64
     assert result.hits == ("hold",) and result.excluded == ("excluded",)
     assert result.supported_policy == ""
+    assert len(result.p09_plan_digest) == 64
     row = json.loads(result.index.read_bytes())
     assert row["learn"]["published"] is True
     assert row["learn"]["replay"]["ok"] is True
     assert row["supported_policy"] == ""
+    assert row["p09"]["plan_digest"] == result.p09_plan_digest
+    assert row["p09"]["evidence"] == EVIDENCE
+    assert row["check"]["plan_digest"] == result.p09_plan_digest
+    assert row["check"]["evidence_digest"] == EVIDENCE
+    state = world.prefix.prefix.state
+    assert (Path(row["p09"]["query"]["old"]["store_root"]).resolve()
+            == Path(str(state["memory"])).resolve())
+    close_formal(world.output, world.prefix)
+    anchor_path = world.output / "anchor.json"
+    restored = restore_formal(anchor_path, world.prefix)
+    assert restored.p09_plan_digest == result.p09_plan_digest
+    replay = replay_formal(anchor_path, world.prefix)
+    assert replay.ok and "p09" in replay.checked
+    original_index = result.index.read_bytes()
+    original_anchor = anchor_path.read_bytes()
+    node = json.loads(original_index)
+    node["p09"]["evidence"] = "f" * 64
+    result.index.write_bytes(json.dumps(
+        node, sort_keys=True, separators=(",", ":")).encode())
+    anchor_node = json.loads(original_anchor)
+    anchor_node["index_sha"] = sha256(result.index.read_bytes()).hexdigest()
+    anchor_path.write_bytes(json.dumps(
+        anchor_node, sort_keys=True, separators=(",", ":")).encode())
+    tampered = replay_formal(anchor_path, world.prefix)
+    assert not tampered.ok and "P09 evidence digest mismatch" in tampered.detail
+    with pytest.raises(ValueError, match="P09 evidence digest mismatch"):
+        restore_formal(anchor_path, world.prefix)
+    result.index.write_bytes(original_index)
+    anchor_path.write_bytes(original_anchor)
+    assert replay_formal(anchor_path, world.prefix).ok
     fail_root = tmp_path / "refuted-fail"
     world_fail = _seeded_formal(fail_root, outcomes=("violation", "violation"),
                                 g2s=("ADVANCE", "REJECTED"))
@@ -418,8 +799,8 @@ def test_formal_p09_run_integration_refuted_supported_and_failures(
         world_fail.prefix, world_fail.registration, world_fail.design,
         world_fail.booking, world_fail.manifest, world_fail.policy,
         world_fail.runtime, FormalLedger(10), world_fail.output,
-        freeze=world_fail.freeze, learn=world_fail.learn, p09=plan_fail,
-        published=("evt-1",))
+        freeze=replace(world_fail.freeze, p09_evidence=EVIDENCE),
+        learn=world_fail.learn, p09=plan_fail, published=("evt-1",))
     assert failed.refuted == 1 and failed.receipt is None
     assert failed.published is False
     assert failed.pending == "independent validation failed or missing"
@@ -432,7 +813,8 @@ def test_formal_p09_run_integration_refuted_supported_and_failures(
         world_sup.prefix, world_sup.registration, world_sup.design,
         world_sup.booking, world_sup.manifest, world_sup.policy,
         world_sup.runtime, FormalLedger(10), world_sup.output,
-        freeze=world_sup.freeze, learn=world_sup.learn, p09=plan_sup)
+        freeze=replace(world_sup.freeze, p09_evidence=EVIDENCE),
+        learn=world_sup.learn, p09=plan_sup)
     assert supported.supported == 1 and supported.receipt is None
     assert supported.published is False
     assert supported.supported_policy == "no_widen_no_append"

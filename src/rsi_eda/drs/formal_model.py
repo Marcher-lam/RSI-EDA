@@ -379,6 +379,7 @@ class FormalFreeze:
     manifest_digest: str
     permits: tuple[LearningPermit, ...]
     authorization: str
+    p09_evidence: str = ""
 
     def validate(self) -> None:
         if not is_digest(self.prefix_digest) or not is_digest(self.index_sha):
@@ -394,6 +395,8 @@ class FormalFreeze:
             raise ValueError("formal freeze needs approved permits")
         if not isinstance(self.authorization, str) or not self.authorization.strip():
             raise ValueError("formal freeze needs an authorization")
+        if self.p09_evidence != "" and not is_digest(self.p09_evidence):
+            raise ValueError("formal freeze p09 evidence must be a sha256 digest")
 
 
 @dataclass(frozen=True)
@@ -450,5 +453,6 @@ class FormalRunResult:
     published: bool = False
     usage: dict[str, int] = field(default_factory=dict)
     supported_policy: str = ""
+    p09_plan_digest: str = ""
     formal: Literal[True] = True
     controlled: Literal[False] = False
