@@ -248,7 +248,7 @@ def _installation(
     klayout: str = "0.30.1",
 ) -> Installation:
     return Installation(
-        image_tag="h-dac26-test:latest",
+        image_tag="rsi-eda-dac26-test:latest",
         image_digest=digest,
         klayout_version=klayout,
         python_version="3.6.8",
@@ -267,21 +267,21 @@ def _installation(
 def test_an_image_or_tool_identity_that_does_not_match_is_refused(tmp_path: Path) -> None:
     assets = _bench(tmp_path / "bench")
     expected = _installation(assets)
-    same = {"H:before": expected, "H:after": expected}
+    same = {"RSI-EDA:before": expected, "RSI-EDA:after": expected}
     checks = install_checks(assets, expected, same)
     assert [check.valid for check in checks] == [True, True]
     assert install_problem(checks) == ""
 
     other_digest = replace(expected, image_digest="sha256:" + "0" * 64)
     mismatched = install_checks(
-        assets, expected, {"H:before": other_digest, "H:after": expected}
+        assets, expected, {"RSI-EDA:before": other_digest, "RSI-EDA:after": expected}
     )
     problem = install_problem(mismatched)
     assert "mismatch.image_digest@before" in problem
 
     other_tool = replace(expected, klayout_version="0.30.2")
     tools = install_checks(
-        assets, expected, {"H:before": expected, "H:after": other_tool}
+        assets, expected, {"RSI-EDA:before": expected, "RSI-EDA:after": other_tool}
     )
     assert "mismatch.klayout_version@after" in install_problem(tools)
 
@@ -321,7 +321,7 @@ def _official(
 
 def _installed(phase: str) -> InstallCheck:
     return InstallCheck(
-        "H",
+        "RSI-EDA",
         phase,
         True,
         (),
@@ -647,7 +647,9 @@ def _block_case(
         parser=parser, opening=opening, official_open=official,
         catalog=("S.1",), ledger=ledger, charge=_charge(), orig_gds=gds.path,
         orig_gds_sha=gds.sha256, deck_sha=deck, policy=Policy(strategy="block_progress"),
-        installs=install_checks(assets, expected, {"H:before": expected, "H:after": expected}),
+        installs=install_checks(
+            assets, expected, {"RSI-EDA:before": expected, "RSI-EDA:after": expected}
+        ),
         routes=routes, runtime=runtime, work_root=tmp_path / "candidate",
     )
     moved = replace(parent.objects["p893"], bounds=Rect(4, 0, 24, 20))

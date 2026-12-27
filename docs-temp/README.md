@@ -1,6 +1,6 @@
 # RSI-EDA 多会话开发计划
 
-**只执行 H 任务。** 所有会话遵守[执行范围](../doc/workflow.md#执行范围)。H 使用自身环境和官方 DAC26 输入独立验收。
+**只执行 RSI-EDA 任务。** 所有会话遵守[执行范围](../doc/workflow.md#执行范围)，使用本系统的环境和官方 DAC26 输入独立验收。
 
 **从 [M00　用整数 DBU 表示一对金属矩形](10-pair/M00.md) 开始。** 第一轮交付是把一个指定位置的间距修好，拿出三份真实 KLayout 报告。先看[最小闭环的 5 批任务](07-first-run.md)，不用先读完全部任务卡。
 
@@ -26,6 +26,6 @@
 
 **可直接复制到第一场会话**
 
-> 本次只执行 `docs-temp/10-pair/M00.md`。先读该卡、`doc/workflow.md` 和 `doc/contracts.md`，核对当前仓库状态。逐个 AC 做 Red → Green，绿后按需重构，跑 H 的回归和严格类型检查，末尾做 Standards 与 Spec 两项 code-review。交付可核验记录到 `doc/records/M00.md`，说明下游能使用的接口。不要代做其他卡。
+> 本次只执行 `docs-temp/10-pair/M00.md`。先读该卡、`doc/workflow.md` 和 `doc/contracts.md`，核对当前仓库状态。逐个 AC 做 Red → Green，绿后按需重构，跑 RSI-EDA 的回归和严格类型检查，末尾做 Standards 与 Spec 两项 code-review。交付可核验记录到 `doc/records/M00.md`，说明下游能使用的接口。不要代做其他卡。
 
 长期开发约定见 [doc](../doc/README.md)，物理和评测契约以[原设计](../drc-harness-design.md)为准。任务卡自带出处，不依赖某台机器上的私人文件。

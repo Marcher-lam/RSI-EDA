@@ -6,11 +6,11 @@
 
 ## 执行范围
 
-H 独立完成开发、校准、运行和评测。只接受 H 自身的配置、实际运行证据和经过核验的官方输入。任务总数、预算及验收前置均以[现行分派表](../docs-temp/03-sessions.md)为准。
+RSI-EDA 独立完成开发、校准、运行和评测。只接受本系统的配置、实际运行证据和经过核验的官方输入。任务总数、预算及验收前置均以[现行分派表](../docs-temp/03-sessions.md)为准。
 
-- [G02](../docs-temp/20-dac26/README.md) 以 D01–D15 完成 H 自身的 DAC26 接入。保留官方原图回环、合法和违规动作、远端破坏拦截、当次起点初验、全图 DRC、sanity、评分及独立复评分。
-- [G08](../docs-temp/50-evaluation/README.md) 只接收 H 的数据。E2 从同一 P 比较继续 Wide 和配对 DRS。E99 按两种预算分别汇总，保留无效行、分母、实耗与独立审计。
-- 开始回归或集成前，核对工作树、外部驱动和测试清单，确保所有入口只运行 H。
+- [G02](../docs-temp/20-dac26/README.md) 以 D01–D15 完成 RSI-EDA 自身的 DAC26 接入。保留官方原图回环、合法和违规动作、远端破坏拦截、当次起点初验、全图 DRC、sanity、评分及独立复评分。
+- [G08](../docs-temp/50-evaluation/README.md) 只接收 RSI-EDA 的数据。E2 从同一 P 比较继续 Wide 和配对 DRS。E99 按两种预算分别汇总，保留无效行、分母、实耗与独立审计。
+- 开始回归或集成前，核对工作树、外部驱动和测试清单，确保所有入口只运行 RSI-EDA。
 
 ## 外层循环 · Superpowers
 
@@ -35,7 +35,7 @@ H 独立完成开发、校准、运行和评测。只接受 H 自身的配置、
 
 ## 建议的检查入口
 
-主仓使用 Python、`src/rsi_eda/` 布局、pytest 与 mypy 严格模式。下列命令适用于已切换到 H 独立范围的工作树，安装项目时会同时安装 KLayout Python 绑定。真实 DRC 另需核实可执行工具、规则和权限。
+主仓使用 Python、`src/rsi_eda/` 布局、pytest 与 mypy 严格模式。下列命令适用于已切换到 RSI-EDA 独立版本的工作树，安装项目时会同时安装 KLayout Python 绑定。真实 DRC 另需核实可执行工具、规则和权限。
 
 ```sh
 python -m pip install -e '.[dev]'
