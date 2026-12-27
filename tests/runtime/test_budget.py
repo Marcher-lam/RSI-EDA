@@ -318,3 +318,37 @@ def test_live_deadline_inherits_only_applicable_limits(
     permit.complete()
     with pytest.raises(RuntimeError):
         _ = permit.deadline
+
+
+def test_closed_scope_prohibits_new_charges_including_child_ledgers() -> None:
+    root = Ledger("root", {"api": 5})
+    task = Ledger("task", {"api": 3}, parent=root)
+    before = Ledger("before", {"api": 2}, parent=task)
+    request = replace(INITIAL, resource="api")
+    permit = reserve(before, request)
+    permit.start(lambda _: None)
+    task.close()
+    task.close()
+    permit.complete()
+    for index, scope in enumerate((task, before, Ledger("after", {"api": 1}, parent=task))):
+        with pytest.raises(BudgetExhausted, match="closed"):
+            reserve(scope, replace(request, event_id=f"blocked-{index}"))
+    assert [e.state for e in task.events][-3:] == ["denied"] * 3
+    assert task.balance("api") == Balance(limit=3, charged=1, started=1, completed=1)
+    sibling = Ledger("sibling", {"api": 1}, parent=root)
+    reserve(sibling, replace(request, event_id="independent")).cancel("unused")
+    assert root.balance("api") == Balance(limit=5, charged=1, started=1, completed=1)
+
+
+def test_reservation_cannot_start_after_parent_closed() -> None:
+    parent = Ledger("task", {"measure": 2})
+    child = Ledger("tool", {"measure": 2}, parent=parent)
+    pending = reserve(child, replace(INITIAL, resource="measure"))
+    parent.close()
+    with pytest.raises(BudgetExhausted, match="closed"):
+        pending.start(lambda _: pytest.fail("launched after close"))
+    assert [event.state for event in child.events] == ["reserved", "cancelled"]
+    assert parent.events == child.events
+    assert parent.balance("measure") == child.balance("measure") == Balance(limit=2)
+    with pytest.raises(RuntimeError):
+        pending.cancel("already released")

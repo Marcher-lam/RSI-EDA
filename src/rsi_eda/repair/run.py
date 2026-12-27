@@ -26,7 +26,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast
 
 from rsi_eda.actor.interpreter import Exchange
-from rsi_eda.actor.request import EditBasis
+from rsi_eda.actor.request import EditBasis, decode
 from rsi_eda.core.geometry import Rect
 from rsi_eda.gates.g2 import Policy, Verdict, judge
 from rsi_eda.gates.locations import Location
@@ -576,6 +576,7 @@ def _turn(turn: Round, policy: Policy | None) -> list[dict[str, object]]:
                 "decision": None if answer is None else answer.kind,
                 "reason": deciding.reason,
                 "response": deciding.response,
+                "usage": dict(deciding.usage),
             }
         )
     if turn.accepted and turn.read is not None:
@@ -833,6 +834,59 @@ def _judged(found: Verdict) -> tuple[object, ...]:
     return (found.decision, found.reason, found.removed, found.added, found.retained)
 
 
+def _ordered_decisions(events: list[dict[str, Any]]) -> bool:
+    """Check the original sequence before accepting the grouped reconstruction."""
+    phases = ("ask", "program", "expansion", "check", "submit", "accept")
+    number, previous = 0, -1
+    expected: dict[str, tuple[str, str]] = {}
+    actual: dict[str, list[str]] = {}
+    prefix: str | None = None
+    billing = False
+    for seq, event in enumerate(events, 1):
+        if type(event["seq"]) is not int or event["seq"] != seq:
+            return False
+        kind = event["kind"]
+        if kind == "spend":
+            billing = True
+            if event["resource"] == "api":
+                key = event["event_id"]
+                if key not in expected or event["purpose"] != expected[key][0]:
+                    return False
+                actual.setdefault(key, []).append(event["state"])
+            continue
+        if billing or type(event["round"]) is not int or kind not in phases:
+            return False
+        if kind == "ask":
+            number += 1
+            previous = -1
+        current = phases.index(kind)
+        if not number or number != event["round"] or current <= previous:
+            return False
+        previous = current
+        if kind in ("ask", "submit"):
+            phase = "act" if kind == "ask" else "submit"
+            key = event["event_id"]
+            suffix = f":{number}.{phase}"
+            if prefix is None:
+                prefix = key.removesuffix(suffix)
+            if key != prefix + suffix or key in expected:
+                return False
+            expected[key] = (phase, event["outcome"])
+    completed = ["reserved", "charged", "started", "completed"]
+    failed = ["reserved", "charged", "started", "failed"]
+    allowed = {
+        "ANSWERED": [completed],
+        "FAILED": [failed, ["reserved", "charged", "not_started"]],
+        "EXPIRED": [failed],
+        "TIMED_OUT": [failed],
+        "NOT_BOOKED": [["denied"]],
+        "NOT_STARTED": [["reserved", "cancelled"], ["reserved", "charged", "not_started"]],
+    }
+    return list(actual) == list(expected) and all(
+        actual[key] in allowed.get(outcome, []) for key, (_, outcome) in expected.items()
+    )
+
+
 def _replayed(record: dict[str, Any]) -> RepairReplay:
     """The replay of one record that could be read."""
     differs: list[str] = []
@@ -869,7 +923,10 @@ def _replayed(record: dict[str, Any]) -> RepairReplay:
     turns: dict[int, dict[str, dict[str, Any]]] = {}
     for one in events:
         if one["kind"] != "spend":
-            turns.setdefault(one["round"], {})[one["kind"]] = one
+            current = turns.setdefault(one["round"], {})
+            if one["kind"] == "submit" and "submit" in current:
+                raise ValueError("duplicate submit decision")
+            current[one["kind"]] = one
     parent, report, left = start["parent"], start["report"], start["left"]
     drafts = [list(one) for one in record["attempts"]]
     asks = checks = takes = 0
@@ -913,6 +970,18 @@ def _replayed(record: dict[str, Any]) -> RepairReplay:
                 )
         put = turn.get("submit")
         applied = asked["submit"] is True
+        if advance:
+            edit = decode(json.loads(asked["response"]), "act")
+            same(f"the application of round {number}",
+                 (asked["outcome"], asked["decision"], asked["submit"] is edit.submit),
+                 ("ANSWERED", edit.kind, True))
+            program = turn.get("program")
+            same(f"the program of round {number}",
+                 edit.program is not None and program is not None, True)
+            if edit.program and program:
+                same(f"the edited source of round {number}",
+                     (program["source"], program["basis"]),
+                     (edit.program.source, _of_basis(edit.program.basis)))
         if put is not None:
             # The submit is asked for only when no application came with the program.
             same(
@@ -920,7 +989,25 @@ def _replayed(record: dict[str, Any]) -> RepairReplay:
                 (advance, applied),
                 (True, False),
             )
-        due = advance and (applied or (put is not None and put["decision"] == "submit"))
+            if advance and not applied:
+                # Both yes and no are submit decisions. Recover the original
+                # choice without changing the format of existing records.
+                if put["outcome"] == "ANSWERED":
+                    raw = put["response"]
+                    if not isinstance(raw, str):
+                        raise ValueError("missing submit response")
+                    try:
+                        body = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        body = None  # R10 treats a non-JSON answer as refused.
+                    choice = decode(body, "submit")
+                    same(f"the submit decision of round {number}", put["decision"], choice.kind)
+                    if choice.kind == "stop":
+                        same(f"stop at round {number}", number, max(turns))
+                    applied = choice.kind == "submit" and choice.submit
+                else:
+                    same(f"the unanswered submit of round {number}", put["decision"], None)
+        due = advance and applied
         read = turn.get("accept")
         if due and read is None:
             # Due and not come: the accepted candidate could not be read back as
@@ -930,8 +1017,11 @@ def _replayed(record: dict[str, Any]) -> RepairReplay:
                 outcome in ("UNVERIFIED", "INVALID"),
                 True,
             )
+            same(f"end after failed read-back in round {number}", number, max(turns))
         else:
             same(f"the acceptance of round {number}", read is not None, due)
+        if advance and asked["submit"] is False:
+            same(f"the submit reply of round {number}", put is not None, True)
         if read is not None:
             takes += 1
             parent, report, left = read["parent"], read["report"], read["left"]
@@ -1002,6 +1092,8 @@ def _replayed(record: dict[str, Any]) -> RepairReplay:
         same(said, outcome, "INVALID")
     else:
         same("the outcome of a run that delivered", outcome != "INVALID", True)
+    if not differs:
+        same("decision sequence and API bookings", _ordered_decisions(events), True)
     if differs:
         return RepairReplay(
             ok=False, reason="the record does not agree with itself", difference=differs[0]

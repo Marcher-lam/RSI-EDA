@@ -536,6 +536,16 @@ class Session:
         self._turns: list[Turn] = []
         self._takes: list[Take] = []
         self._task = task
+        self._last_decision: RecordedDecision | None = None
+
+    @property
+    def last_decision(self) -> "RecordedDecision | None":
+        """The last result returned by ask on this session, including failed calls.
+
+        Only answered calls enter history and replay. Previewing a request or
+        raising a caller error does not replace the last returned result.
+        """
+        return self._last_decision
 
     @property
     def frozen(self) -> Frozen:
@@ -552,8 +562,10 @@ class Session:
         """What a replay needs: each answer with its request's digest."""
         return tuple(self._takes)
 
-    def _request(self, visible_input: str, phase: Phase) -> Request:
-        """What is sent this time: the prompt, past turns, and what is shown now."""
+    def request_for(self, visible_input: str, phase: Phase) -> Request:
+        """Build the redacted request for this history without booking or sending it."""
+        if phase not in _PHASES:
+            raise ValueError(f"unknown phase: {phase}")
         shown = _hide(_text(visible_input, "the visible input"), self._secrets)
         messages = [Message(role="system", content=self._frozen.prompt)]
         for turn in self._turns:
@@ -719,9 +731,7 @@ def ask(
     ended. A wrong phase or visible input, or a budget of another task, is
     the caller's error, and is refused before anything is booked.
     """
-    if phase not in _PHASES:
-        raise ValueError(f"unknown phase: {phase}")
-    request = session._request(visible_input, phase)
+    request = session.request_for(visible_input, phase)
     charge = replace(budget.charge, resource="api", input_digest=request.digest)
     secrets = session._secrets
     task = (charge.run_id, charge.task_id)
@@ -744,7 +754,7 @@ def ask(
         ):
             session.service.cancel_pending()
         seconds, state = _spent(budget.ledger, charge)
-        return RecordedDecision(
+        result = RecordedDecision(
             outcome=outcome,
             reason=_hide(reason, secrets),
             state=state,
@@ -756,6 +766,8 @@ def ask(
             seconds=seconds,
             event_id=charge.event_id,
         )
+        session._last_decision = result
+        return result
 
     try:
         permit = reserve(budget.ledger, charge)
