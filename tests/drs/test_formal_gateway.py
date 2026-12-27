@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 from xml.etree import ElementTree as ET
 
@@ -34,6 +35,9 @@ from rsi_eda.drs.formal_gateway import (
     container_create_args,
     drc_command,
     probe_shell_script,
+    sanity_command,
+    validate_container_inspection,
+    validate_container_state,
 )
 from rsi_eda.drs.formal_booking import FormalLedger
 from rsi_eda.drs.formal_model import (
@@ -214,7 +218,9 @@ def _gw_manifest(tools: tuple[str, ...] = BOUNDARIES) -> FormalManifest:
 
 def _config(*, catalog: tuple[str, ...] = ("SPACE",),
             ledger: Ledger | None = None,
-            route_requirement: RouteRequirement | None = None) -> GatewayConfig:
+            route_requirement: RouteRequirement | None = None,
+            calibration_ledger: Ledger | None = None,
+            calibration_charge: Charge | None = None) -> GatewayConfig:
     return GatewayConfig(
         catalog=catalog, policy=Policy("block_progress"),
         ledger=ledger if ledger is not None
@@ -223,9 +229,17 @@ def _config(*, catalog: tuple[str, ...] = ("SPACE",),
                       revision=1, attempt_id=1, event_id="gw",
                       purpose="formal"),
         limits=GatewayLimits(drc_seconds=30.0, sanity_seconds=20.0,
-                             render_seconds=10.0),
+                             render_seconds=10.0, probe_seconds=15.0),
         route_requirement=route_requirement
-        if route_requirement is not None else RouteRequirement())
+        if route_requirement is not None else RouteRequirement(),
+        calibration_ledger=calibration_ledger,
+        calibration_charge=calibration_charge)
+
+
+def _calibration_charge() -> Charge:
+    return Charge(resource="drc", run_id="cal-1", task_id="cal-1",
+                  revision=1, attempt_id=1, event_id="cal",
+                  purpose="calibration")
 
 
 def _gateway(built: Fixture, executor: FakeExecutor, *,
@@ -295,9 +309,13 @@ class FakeExecutor:
             self.materials.gds[side].path: (side, "initial")
             for side in ("C", "T")}
         self.last_sanity_command: tuple[str, ...] | None = None
+        self.last_probe_timeout: float | None = None
+        self.last_render_timeout: float | None = None
 
-    def probe_install(self, phase: str, request: FormalSideSpec) -> Installation:
+    def probe_install(self, phase: str, request: FormalSideSpec,
+                      timeout: float) -> Installation:
         detail = f"{phase}:{request.side}"
+        self.last_probe_timeout = timeout
         self.calls.append(("probe_install", detail))
         error = self.install_error.get((phase, request.side))
         if error is not None:
@@ -352,7 +370,8 @@ class FakeExecutor:
         self._stage_of_gds[gds_path] = (side, "final")
         return CandidateFiles(script_path, gds_path)
 
-    def render(self, script: Path, gds: Path) -> RenderOutcome:
+    def render(self, script: Path, gds: Path, timeout: float) -> RenderOutcome:
+        self.last_render_timeout = timeout
         self.calls.append(("render", script.name))
         if self.render_bytes is not None:
             gds.write_bytes(self.render_bytes)
@@ -439,10 +458,15 @@ class FakeExecutor:
             stage = "prepare" if drc_stage == "initial" else "final"
         self.calls.append(("start_sanity", f"{side}:{stage}"))
         mode = self.sanity_modes.get((side, stage), "ok")
+        if mode == "launch_raise":
+            raise RuntimeError("sanity launch refused")
 
         def wait() -> ProcessResult:
             if mode == "timeout":
                 raise TimeoutError("fake sanity timeout")
+            if mode == "log_error":
+                (output.parent / "sanity.log").mkdir()
+                return ProcessResult(0, "sanity ok\n")
             if mode == "reject":
                 output.write_text(json.dumps({
                     "passed": False, "connectivity_preserved": False,
@@ -514,6 +538,12 @@ def test_gateway_boundaries_and_drc_report_fields(tmp_path: Path) -> None:
     assert names.count("start_drc") == 4
     assert names.count("start_sanity") == 4
     assert "render" not in names
+    sanity_ids = {event.request.event_id for event in config.ledger.events
+                  if event.request.resource == "sanity"}
+    assert len(sanity_ids) == 4
+    assert sum(".initial.sanity" in item for item in sanity_ids) == 2
+    assert sum(".final.sanity" in item for item in sanity_ids) == 2
+    assert executor.last_probe_timeout == 15.0
     with pytest.raises(GatewayError, match="no retry"):
         gateway.drc_report(spec_c, "initial", "")
     assert [name for name, _ in executor.calls].count("start_drc") == 4
@@ -667,10 +697,13 @@ def test_real_executor_command_builders_without_subprocess(
         "-rd", "in_gds=/input/input.gds", "-rd", "report_file=/out/report.lyrpt")
     with pytest.raises(ValueError):
         drc_command("relative", "/input/input.gds", "/out/report.lyrpt")
+    base = tmp_path.resolve()
+    (base / "bench").mkdir()
+    (base / "root").mkdir()
     executor = RealToolExecutor(
-        bench=tmp_path / "bench", root=tmp_path / "root", case=CASE,
+        bench=base / "bench", root=base / "root", case=CASE,
         image_tag="drc-benchmark:latest", image_digest=digest,
-        allowed_roots=(tmp_path.resolve(),))
+        allowed_roots=(base,))
     assert executor.image_digest == digest and executor.docker == "docker"
     with pytest.raises(PermissionError):
         executor.prepare_candidate(
@@ -679,19 +712,24 @@ def test_real_executor_command_builders_without_subprocess(
             tmp_path / "script.py", tmp_path / "out", 1.0)
     with pytest.raises(ValueError):
         RealToolExecutor(
-            bench=tmp_path / "bench", root=tmp_path / "bench" / "root",
+            bench=base / "bench", root=base / "bench" / "root",
             case=CASE, image_tag="tag", image_digest=digest,
-            allowed_roots=(tmp_path.resolve(),))
+            allowed_roots=(base,))
     with pytest.raises(ValueError):
         RealToolExecutor(
-            bench=tmp_path / "bench", root=tmp_path / "root", case=CASE,
+            bench=base / "bench", root=base / "root", case=CASE,
             image_tag="tag", image_digest="latest",
-            allowed_roots=(tmp_path.resolve(),))
+            allowed_roots=(base,))
     with pytest.raises(ValueError):
         RealToolExecutor(
-            bench=Path("relative-bench"), root=tmp_path / "root", case=CASE,
+            bench=Path("relative-bench"), root=base / "root", case=CASE,
             image_tag="tag", image_digest=digest,
-            allowed_roots=(tmp_path.resolve(),))
+            allowed_roots=(base,))
+    with pytest.raises(ValueError):
+        RealToolExecutor(
+            bench=base / "outside-bench", root=base / "root", case=CASE,
+            image_tag="tag", image_digest=digest,
+            allowed_roots=(base / "root",))
 
 
 def test_gateway_install_route_and_parser_failures_no_retry(
@@ -1009,7 +1047,9 @@ def test_gateway_d11_calibration_wiring(tmp_path: Path) -> None:
     original_digest = built.materials.assets.entries["gds"].sha256
     assert original_digest is not None
     executor.drc_by_digest = {original_digest: raw, _sha(clean): raw}
-    config = _config(catalog=("S.1",))
+    cal_ledger = Ledger("calibration", {"drc": 2, "sanity": 1})
+    config = _config(catalog=("S.1",), calibration_ledger=cal_ledger,
+                     calibration_charge=_calibration_charge())
     gateway = _gateway(built, executor, config=config)
     workdir = root / "calibration"
     result = gateway.calibrate(workdir, ("S.1",))
@@ -1023,6 +1063,15 @@ def test_gateway_d11_calibration_wiring(tmp_path: Path) -> None:
     assert names.count("start_sanity") == 1
     assert names.count("load_parser") == 1
     assert config.ledger.balance("drc").charged == 0
+    assert config.ledger.balance("sanity").charged == 0
+    assert cal_ledger.balance("drc").charged == 2
+    assert cal_ledger.balance("drc").completed == 2
+    assert cal_ledger.balance("sanity").charged == 1
+    assert cal_ledger.balance("sanity").completed == 1
+    with pytest.raises(GatewayError, match="no retry"):
+        gateway.calibrate(root / "calibration2", ("S.1",))
+    names_after = [name for name, _ in executor.calls]
+    assert names_after.count("start_drc") == 2
     root2 = tmp_path.resolve() / "cal-fail"
     built2 = _calibration_fixture(root2)
     _mutated2, clean2 = _gds_pair(root2 / "pair")
@@ -1032,11 +1081,17 @@ def test_gateway_d11_calibration_wiring(tmp_path: Path) -> None:
     assert digest2 is not None
     executor2.drc_by_digest = {digest2: raw, _sha(clean2): raw}
     executor2.calibration_drc_rc = 1
-    gateway2 = _gateway(built2, executor2, config=_config(catalog=("S.1",)))
+    cal_ledger2 = Ledger("calibration", {"drc": 2, "sanity": 1})
+    gateway2 = _gateway(
+        built2, executor2,
+        config=_config(catalog=("S.1",), calibration_ledger=cal_ledger2,
+                       calibration_charge=_calibration_charge()))
     failed = gateway2.calibrate(root2 / "calibration", ("S.1",))
     assert failed.status == "UNVERIFIED"
     assert "drc unverified" in failed.reason
     assert [name for name, _ in executor2.calls].count("start_drc") == 2
+    assert cal_ledger2.balance("drc").charged == 2
+    assert cal_ledger2.balance("drc").failed == 2
     root3 = tmp_path.resolve() / "cal-gate"
     built3 = _calibration_fixture(root3)
     executor3 = FakeExecutor(built3)
@@ -1071,3 +1126,438 @@ def test_gateway_d10_failure_and_missing_material_fail_closed(
     with pytest.raises((FormalAdapterError, ValueError)):
         _gateway(built2, executor2)
     assert executor2.calls == []
+
+
+def test_gateway_sanity_hook_final_budget_and_launch_failure(
+        tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "log-error"
+    root.mkdir()
+    built = _fixture(root)
+    executor = FakeExecutor(built)
+    executor.sanity_modes[("C", "prepare")] = "log_error"
+    config = _config()
+    gateway = _gateway(built, executor, config=config)
+    adapter = _adapter(built, gateway)
+    spec = _spec("C", _design())
+    adapter.normalize(spec)
+    with pytest.raises(OSError):
+        adapter.sanity(spec)
+    balance = config.ledger.balance("sanity")
+    assert balance.charged == 1 and balance.failed == 1 and balance.reserved == 0
+    states = [event.state for event in config.ledger.events
+              if event.request.resource == "sanity"]
+    assert states[-1] == "failed"
+    root2 = tmp_path.resolve() / "final-budget"
+    root2.mkdir()
+    built2 = _fixture(root2)
+    executor2 = FakeExecutor(built2)
+    ledger2 = Ledger("gw-test", {"drc": 4, "sanity": 1})
+    gateway2 = _gateway(built2, executor2, config=_config(ledger=ledger2))
+    adapter2 = _adapter(built2, gateway2)
+    spec2 = _spec("C", _design())
+    _prepare(adapter2, spec2)
+    initial = adapter2.initial_drc(spec2)
+    assert initial.status == "ADMITTED"
+    with pytest.raises(GatewayError, match="final sanity: sanity was not booked"):
+        adapter2.final_drc(spec2, initial, "translate_x")
+    assert [name for name, _ in executor2.calls].count("start_drc") == 1
+    assert ledger2.balance("sanity").charged == 1
+    root3 = tmp_path.resolve() / "final-launch"
+    root3.mkdir()
+    built3 = _fixture(root3)
+    executor3 = FakeExecutor(built3)
+    executor3.sanity_modes[("C", "final")] = "launch_raise"
+    gateway3 = _gateway(built3, executor3)
+    adapter3 = _adapter(built3, gateway3)
+    spec3 = _spec("C", _design())
+    _prepare(adapter3, spec3)
+    initial3 = adapter3.initial_drc(spec3)
+    with pytest.raises(GatewayError,
+                       match="final sanity: sanity did not start"):
+        adapter3.final_drc(spec3, initial3, "translate_x")
+    assert [name for name, _ in executor3.calls].count("start_drc") == 1
+
+
+def _two_poly_script(second_x: int) -> bytes:
+    text = (
+        "import pya\n"
+        "layout = pya.Layout()\n"
+        "layout.dbu = 0.00025\n"
+        "cell_Block2 = layout.create_cell(\"Block2\")\n"
+        "p0 = pya.Polygon([pya.Point(0, 0), pya.Point(100, 0), "
+        "pya.Point(100, 20), pya.Point(0, 20)])\n"
+        f"p1 = pya.Polygon([pya.Point({second_x}, 0), "
+        f"pya.Point({second_x + 100}, 0), pya.Point({second_x + 100}, 20), "
+        f"pya.Point({second_x}, 20)])\n"
+        "cell_Block2.shapes(layout.layer(pya.LayerInfo(20, 0))).insert(p0)\n"
+        "cell_Block2.shapes(layout.layer(pya.LayerInfo(20, 0))).insert(p1)\n"
+        "layout.write(\"C.gds\")\n"
+    )
+    return text.encode()
+
+
+def test_gateway_d10_unverified_and_rejected_combination(
+        tmp_path: Path) -> None:
+    touching = _two_poly_script(50)
+    split = _two_poly_script(150)
+    root = tmp_path.resolve() / "d10-combo"
+    root.mkdir()
+    built = _fixture(root, layout_script=touching,
+                     scripts={"C": touching, "T": touching})
+    executor = FakeExecutor(built)
+    executor.candidate_scripts["C"] = split
+    gateway = _gateway(built, executor)
+    adapter = _adapter(built, gateway)
+    spec = _spec("C", _design())
+    _prepare(adapter, spec)
+    initial = adapter.initial_drc(spec)
+    assert initial.status == "ADMITTED"
+    executor.sanity_modes[("C", "final")] = "unverified"
+    final = adapter.final_drc(spec, initial, "translate_x")
+    assert final.hard_status == "UNVERIFIED"
+    assert final.status == "UNVERIFIED"
+    assert final.reason and "protection" in final.reason
+    assert "partitions" in final.reason
+
+
+def _calibration_executor(root: Path) -> tuple[Fixture, FakeExecutor, bytes, bytes, bytes]:
+    built = _calibration_fixture(root)
+    _mutated, clean = _gds_pair(root / "pair")
+    executor = FakeExecutor(built, parser=ControlledParser())
+    executor.render_bytes = clean
+    raw = _raw([("S.1", "v1")])
+    original_digest = built.materials.assets.entries["gds"].sha256
+    assert original_digest is not None
+    executor.drc_by_digest = {original_digest: raw, _sha(clean): raw}
+    return built, executor, clean, raw, original_digest.encode()
+
+
+def test_gateway_calibration_accounting_budget_and_failures(
+        tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "cal-missing"
+    built, executor, clean, raw, _digest = _calibration_executor(root)
+    gateway = _gateway(built, executor, config=_config(catalog=("S.1",)))
+    with pytest.raises(GatewayError, match="missing calibration accounting"):
+        gateway.calibrate(root / "calibration", ("S.1",))
+    assert executor.calls == []
+    root2 = tmp_path.resolve() / "cal-budget"
+    built2, executor2, clean2, raw2, _d2 = _calibration_executor(root2)
+    ledger2 = Ledger("calibration", {"drc": 1, "sanity": 1})
+    gateway2 = _gateway(
+        built2, executor2,
+        config=_config(catalog=("S.1",), calibration_ledger=ledger2,
+                       calibration_charge=_calibration_charge()))
+    result2 = gateway2.calibrate(root2 / "calibration", ("S.1",))
+    assert result2.status == "UNVERIFIED"
+    assert "calibration drc not booked" in result2.reason
+    assert [name for name, _ in executor2.calls].count("start_drc") == 1
+    assert ledger2.balance("drc").charged == 1
+    assert ledger2.balance("drc").completed == 1
+    with pytest.raises(GatewayError, match="no retry"):
+        gateway2.calibrate(root2 / "calibration2", ("S.1",))
+    assert [name for name, _ in executor2.calls].count("start_drc") == 1
+    root3 = tmp_path.resolve() / "cal-render-fail"
+    built3, executor3, clean3, raw3, _d3 = _calibration_executor(root3)
+    executor3.render_code = 1
+    ledger3 = Ledger("calibration", {"drc": 2, "sanity": 1})
+    gateway3 = _gateway(
+        built3, executor3,
+        config=_config(catalog=("S.1",), calibration_ledger=ledger3,
+                       calibration_charge=_calibration_charge()))
+    result3 = gateway3.calibrate(root3 / "calibration", ("S.1",))
+    assert result3.status == "MISMATCH"
+    assert "render failed" in result3.reason
+    assert [name for name, _ in executor3.calls].count("render") == 1
+    assert ledger3.balance("drc").charged == 0
+    root4 = tmp_path.resolve() / "cal-sanity-fail"
+    built4, executor4, clean4, raw4, _d4 = _calibration_executor(root4)
+    executor4.sanity_modes[("?", "calibration")] = "abnormal"
+    ledger4 = Ledger("calibration", {"drc": 2, "sanity": 1})
+    gateway4 = _gateway(
+        built4, executor4,
+        config=_config(catalog=("S.1",), calibration_ledger=ledger4,
+                       calibration_charge=_calibration_charge()))
+    result4 = gateway4.calibrate(root4 / "calibration", ("S.1",))
+    assert result4.status == "MISMATCH"
+    assert "no-mod sanity failed" in result4.reason
+    assert ledger4.balance("drc").charged == 2
+    assert ledger4.balance("drc").completed == 2
+    assert ledger4.balance("sanity").charged == 1
+    assert ledger4.balance("sanity").failed == 1
+    _ = (clean, raw, clean2, raw2, clean3, raw3, clean4, raw4)
+
+
+def test_real_executor_container_command_construction(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path.resolve()
+    built = _fixture(root)
+    exec_root = root / "exec-root"
+    exec_root.mkdir()
+    image_digest = "sha256:" + "a" * 64
+    executor = RealToolExecutor(
+        bench=built.bench, root=exec_root, case=CASE,
+        image_tag="drc-benchmark:latest", image_digest=image_digest,
+        allowed_roots=(root,))
+    captured: list[tuple[str, tuple[str, ...], tuple[tuple[Path, str, bool], ...],
+                         float | None]] = []
+    rendered_texts: list[str] = []
+    probe_lines = (
+        "KLayout 0.30.14", "3.12.14", "2.0.6", "2.5.1", "4.9.1",
+        "a" * 64 + " /benchmark/testcase/asap7/asap7.lydrc",
+    )
+
+    def fake_run(step: str, command: tuple[str, ...],
+                 mounts: Sequence[tuple[Path, str, bool]],
+                 timeout: float | None) -> tuple[int, str]:
+        captured.append((step, command, tuple(mounts), timeout))
+        if step == "render":
+            source = next(source for source, dest, _ in mounts
+                          if dest == "/input/layout.py")
+            rendered_texts.append(source.read_text())
+            target = next(source for source, dest, _ in mounts
+                          if dest == "/out")
+            (target / "layout.gds").write_bytes(b"fake-rendered-gds")
+            return 0, "render log"
+        if step.startswith("probe"):
+            return 0, "\n".join(probe_lines) + "\n"
+        return 0, f"{step} log"
+
+    monkeypatch.setattr(executor, "_run_container", fake_run)
+    assets = built.materials.assets
+    sanity_out = root / "work" / "sanity-p1-C"
+    sanity_out.mkdir(parents=True)
+    host_command = (
+        "klayout", "-b", "-r", str(assets.entries["sanity_check"].path),
+        "-rd", f"original_gds_path={assets.entries['gds'].path}",
+        "-rd", f"modified_gds_path={built.materials.gds['C'].path}",
+        "-rd", f"original_script_path={assets.entries['layout_script'].path}",
+        "-rd", f"modified_script_path={built.materials.scripts['C'].path}",
+        "-rd", "design_type=block",
+        "-rd", f"sanity_json_out={sanity_out / 'sanity.json'}",
+    )
+    wait = executor.start_sanity(host_command, 12.5)
+    assert captured == []
+    result = wait()
+    assert result == ProcessResult(0, "sanity log")
+    step, command, mounts, timeout = captured[-1]
+    assert step == "sanity" and timeout == 12.5
+    assert command == sanity_command(
+        original_gds="/benchmark/testcase/asap7/block/gds/Block2.gds",
+        modified_gds="/input/C.gds",
+        original_script="/benchmark/testcase/asap7/block/layout_script/Block2.py",
+        modified_script="/input/C.py")
+    assert command[3] == "/benchmark/evaluator/sanity_check.py"
+    assert set(mounts) == {
+        (built.bench, "/benchmark", False),
+        (built.materials.gds["C"].path, "/input/C.gds", False),
+        (built.materials.scripts["C"].path, "/input/C.py", False),
+        (sanity_out, "/out", True),
+    }
+    captured.clear()
+    with pytest.raises(ValueError):
+        executor.start_sanity(("klayout", "-b", "-r", "-rd", "x=y"), 1.0)
+    assert captured == []
+    drc_gds = built.materials.gds["C"].path
+    drc_out = exec_root / "drc-1"
+    wait_drc = executor.start_drc(drc_gds, drc_out, 7.25)
+    assert captured == []
+    report, code = wait_drc()
+    assert report == drc_out / "report.lyrpt" and code == 0
+    step, command, mounts, timeout = captured[-1]
+    assert step == "drc" and timeout == 7.25
+    assert command == drc_command("/benchmark/testcase/asap7/asap7.lydrc",
+                                  "/input/input.gds", "/out/report.lyrpt")
+    assert set(mounts) == {
+        (built.bench, "/benchmark", False),
+        (drc_gds, "/input/input.gds", False),
+        (drc_out, "/out", True),
+    }
+    captured.clear()
+    render_out = exec_root / "render-1"
+    render_out.mkdir()
+    gds_target = render_out / "layout.gds"
+    outcome = executor.render(built.materials.scripts["C"].path, gds_target, 5.5)
+    assert outcome == RenderOutcome(0, "render log")
+    assert gds_target.read_bytes() == b"fake-rendered-gds"
+    assert rendered_texts and 'layout.write("/out/layout.gds")' in rendered_texts[0]
+    step, command, mounts, timeout = captured[-1]
+    assert step == "render" and timeout == 5.5
+    assert command == ("klayout", "-b", "-r", "/input/layout.py")
+    assert any(dest == "/input/layout.py" and not writable
+               for _, dest, writable in mounts)
+    assert (render_out, "/out", True) in mounts
+    assert not (render_out / "layout.container.py").exists()
+    captured.clear()
+    installation = executor.probe_install("before", _spec("C", _design()), 3.5)
+    step, command, mounts, timeout = captured[-1]
+    assert step == "probe-before" and timeout == 3.5
+    assert command == ("/bin/sh", "-ec",
+                       probe_shell_script("testcase/asap7/asap7.lydrc"))
+    assert mounts == ((built.bench, "/benchmark", False),)
+    assert installation.klayout_version == "0.30.14"
+    assert installation.python_version == "3.12.14"
+    assert installation.fixed_deck_sha256 == "a" * 64
+    assert dict(installation.dependencies) == {
+        "lxml": "4.9.1", "networkx": "2.5.1", "shapely": "2.0.6"}
+    parser_path = root / "parser_module.py"
+    parser_path.write_text(
+        "def parse_lyrpt(path):\n"
+        "    return {'path': path}\n"
+        "def build_drc_json(parsed, case_name, design_type):\n"
+        "    return {'rules': {}, 'case': case_name}\n"
+        "def apply_dot_to_polygon_lookup(data, script):\n"
+        "    return 0\n"
+        "def dedupe_violations(data):\n"
+        "    return 0\n"
+        "def _violation_dedupe_key(violation):\n"
+        "    return 'k'\n")
+    parser = executor.load_parser(parser_path, _sha(parser_path.read_bytes()))
+    assert parser.parse_lyrpt("x") == {"path": "x"}
+    assert parser._violation_dedupe_key({}) == "k"
+    with pytest.raises(ValueError):
+        executor.load_parser(parser_path, "0" * 64)
+
+
+def test_real_executor_docker_validation_semantics(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    digest = "sha256:" + "a" * 64
+    command = ("klayout", "-b", "-r", "/deck")
+    mount = (Path("/tmp/input"), "/out", True)
+    container = "a" * 64
+    item: dict[str, Any] = {
+        "Id": container, "Image": digest, "Path": command[0],
+        "Args": list(command[1:]), "Name": "/rsi-test",
+        "Config": {"User": "1000:1000"},
+        "HostConfig": {
+            "NetworkMode": "none", "ReadonlyRootfs": True,
+            "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges:true"],
+            "Privileged": False, "NanoCpus": 2_000_000_000,
+            "Memory": 2 * 1024 ** 3, "MemorySwap": 2 * 1024 ** 3,
+            "PidsLimit": 128,
+        },
+        "Mounts": [{"Type": "bind", "Source": "/tmp/input",
+                    "Destination": "/out", "RW": True}],
+    }
+    validated = validate_container_inspection(
+        [item], container=container, image_digest=digest, command=command,
+        mounts=(mount,), uid=1000, gid=1000, name="rsi-test")
+    assert validated["Id"] == container
+    alternate = json.loads(json.dumps(item))
+    alternate["HostConfig"]["SecurityOpt"] = ["no-new-privileges"]
+    validate_container_inspection(
+        [alternate], container=container, image_digest=digest,
+        command=command, mounts=(mount,), uid=1000, gid=1000)
+    inspect_breaks: tuple[Callable[[dict[str, Any]], None], ...] = (
+        lambda node: node["HostConfig"].__setitem__(
+            "SecurityOpt", ["no-new-privileges:false"]),
+        lambda node: node["HostConfig"].__setitem__("Memory", 1),
+        lambda node: node["Mounts"][0].__setitem__("RW", False),
+        lambda node: node.__setitem__("Args", ["-b"]),
+        lambda node: node["Config"].__setitem__("User", "0:0"),
+    )
+    for mutate in inspect_breaks:
+        broken = json.loads(json.dumps(item))
+        mutate(broken)
+        with pytest.raises(ValueError):
+            validate_container_inspection(
+                [broken], container=container, image_digest=digest,
+                command=command, mounts=(mount,), uid=1000, gid=1000)
+    state: dict[str, Any] = {
+        "Status": "exited", "Running": False, "Dead": False,
+        "OOMKilled": False, "Error": "", "StartedAt": "2026-12-28T00:00:00Z",
+        "ExitCode": 1,
+    }
+    assert validate_container_state(state, 1) == 1
+    assert validate_container_state(state, 0) == 1
+    with pytest.raises(RuntimeError):
+        validate_container_state(state, 2)
+    state_breaks: tuple[Callable[[dict[str, Any]], None], ...] = (
+        lambda node: node.__setitem__("OOMKilled", True),
+        lambda node: node.__setitem__("ExitCode", True),
+        lambda node: node.__setitem__("StartedAt", "0001-01-01T00:00:00Z"),
+        lambda node: node.__setitem__("Status", "running"),
+    )
+    for mutate in state_breaks:
+        broken_state = dict(state)
+        mutate(broken_state)
+        with pytest.raises(ValueError):
+            validate_container_state(broken_state, 1)
+    with pytest.raises(ValueError):
+        sanity_command(original_gds="relative", modified_gds="/out/gds",
+                       original_script="/benchmark/s.py",
+                       modified_script="/out/layout.py")
+    with pytest.raises(ValueError):
+        container_create_args(
+            docker="docker", name="rsi-test", image_digest=digest,
+            command=("klayout",), mounts=((Path("/tmp"), "/out,x", True),),
+            uid=1, gid=1)
+    with pytest.raises(ValueError):
+        container_create_args(
+            docker="docker", name="rsi-test", image_digest=digest,
+            command=("klayout",), mounts=(), uid=-1, gid=1)
+    for bad_deck in ("a;b", "/absolute", "a b", "../x"):
+        with pytest.raises(ValueError):
+            probe_shell_script(bad_deck)
+    base = tmp_path.resolve()
+    (base / "bench").mkdir()
+    (base / "root").mkdir()
+    executor = RealToolExecutor(
+        bench=base / "bench", root=base / "root", case=CASE,
+        image_tag="drc-benchmark:latest", image_digest=digest,
+        allowed_roots=(base,))
+    calls: list[list[str]] = []
+
+    class Result:
+        returncode = 0
+        stdout = "sha256:" + "b" * 64
+        stderr = ""
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Result:
+        _ = kwargs
+        calls.append(list(cmd))
+        return Result()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    with pytest.raises(RuntimeError, match="fixed container image digest mismatch"):
+        executor._run_container(
+            "x", ("klayout", "-b"), [(base / "root", "/out", True)], 5.0)
+    assert calls and calls[0][:5] == [
+        "docker", "image", "inspect", "--format", "{{.Id}}"]
+    assert calls[0][-1] == "drc-benchmark:latest"
+    with pytest.raises(ValueError, match="writable mount overlaps frozen bench"):
+        executor._run_container(
+            "x", ("klayout", "-b"), [(base / "bench", "/out", True)], 5.0)
+
+
+def test_real_executor_create_cleanup_on_bad_identity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path.resolve()
+    (base / "bench").mkdir()
+    (base / "root").mkdir()
+    digest = "sha256:" + "a" * 64
+    executor = RealToolExecutor(
+        bench=base / "bench", root=base / "root", case=CASE,
+        image_tag="drc-benchmark:latest", image_digest=digest,
+        allowed_roots=(base,))
+    calls: list[list[str]] = []
+    responses = (
+        SimpleNamespace(returncode=0, stdout=digest, stderr=""),
+        SimpleNamespace(returncode=0, stdout="not-an-id", stderr=""),
+        SimpleNamespace(returncode=0, stdout="c" * 64, stderr=""),
+        SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        _ = kwargs
+        calls.append(list(cmd))
+        return responses[len(calls) - 1]
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    with pytest.raises(ValueError, match="invalid container identity"):
+        executor._run_container(
+            "x", ("klayout", "-b"), [(base / "root", "/out", True)], 5.0)
+    assert calls[0][:5] == ["docker", "image", "inspect", "--format", "{{.Id}}"]
+    assert calls[1][1] == "create"
+    assert calls[2][:4] == ["docker", "inspect", "--format", "{{.Id}}"]
+    assert calls[3][:3] == ["docker", "rm", "--force"]
+    assert calls[3][3] == "c" * 64

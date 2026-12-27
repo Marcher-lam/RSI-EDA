@@ -34,7 +34,12 @@ The gateway adds the frozen authorization gate (``FormalManifest``,
 authorization and allowed roots) before any executor call, validates every
 derived path under the frozen workdir/roots, requires one attempt per boundary
 and side (no retry), and turns DRC/sanity/D10 failures into fail-closed
-``GatewayError`` values that keep the original reason.
+``GatewayError`` values that keep the original reason.  Pair-boundary
+sanity/DRC use ``GatewayConfig.ledger``; D11 calibration is one separate
+preflight attempt using the explicit ``calibration_ledger`` (never the pair
+ledger) for its two DRCs and one sanity launch, with render bounded by its
+timeout.  D10's policy verdict is diagnostic only: formal G2 is recomputed by
+``FormalAdapter.g2`` from the mapped hard items and registered targets.
 """
 from __future__ import annotations
 
@@ -169,9 +174,11 @@ class GatewayLimits:
     drc_seconds: float = 600.0
     sanity_seconds: float = 600.0
     render_seconds: float = 300.0
+    probe_seconds: float = 120.0
 
     def __post_init__(self) -> None:
-        for name in ("drc_seconds", "sanity_seconds", "render_seconds"):
+        for name in ("drc_seconds", "sanity_seconds", "render_seconds",
+                     "probe_seconds"):
             value = getattr(self, name)
             if (type(value) not in (int, float) or not math.isfinite(value)
                     or value <= 0):
@@ -188,7 +195,12 @@ class CandidateFiles:
 
 @dataclass(frozen=True)
 class GatewayConfig:
-    """Frozen policy, catalog, accounting scope and limits for a gateway."""
+    """Frozen policy, catalog, accounting scopes and limits for a gateway.
+
+    ``ledger``/``charge`` cover the formal pair boundaries; D11 calibration
+    uses the separate optional ``calibration_ledger``/``calibration_charge``
+    (both or neither), never the pair ledger.
+    """
 
     catalog: tuple[str, ...]
     policy: Policy
@@ -196,6 +208,8 @@ class GatewayConfig:
     charge: Charge
     limits: GatewayLimits = GatewayLimits()
     route_requirement: RouteRequirement = BLOCK5_ROUTES
+    calibration_ledger: Ledger | None = None
+    calibration_charge: Charge | None = None
 
     def validate(self) -> None:
         if (not isinstance(self.catalog, tuple) or not self.catalog
@@ -211,6 +225,15 @@ class GatewayConfig:
             raise ValueError("invalid gateway limits")
         if not isinstance(self.route_requirement, RouteRequirement):
             raise ValueError("invalid route requirement")
+        if ((self.calibration_ledger is None)
+                != (self.calibration_charge is None)):
+            raise ValueError("calibration accounting needs ledger and charge")
+        if (self.calibration_ledger is not None
+                and not isinstance(self.calibration_ledger, Ledger)):
+            raise ValueError("invalid calibration ledger")
+        if (self.calibration_charge is not None
+                and not isinstance(self.calibration_charge, Charge)):
+            raise ValueError("invalid calibration charge")
 
 
 @dataclass(frozen=True)
@@ -235,7 +258,8 @@ class _PendingSanity:
 class ToolExecutor(Protocol):
     """Explicit external executor.  Nothing here is run at import/construction."""
 
-    def probe_install(self, phase: str, request: FormalSideSpec) -> Installation: ...
+    def probe_install(self, phase: str, request: FormalSideSpec,
+                      timeout: float) -> Installation: ...
 
     def read_bytes(self, path: Path) -> bytes: ...
 
@@ -245,7 +269,7 @@ class ToolExecutor(Protocol):
                           assets: AssetSet, source_script: Path,
                           out_dir: Path, timeout: float) -> CandidateFiles: ...
 
-    def render(self, script: Path, gds: Path) -> RenderOutcome: ...
+    def render(self, script: Path, gds: Path, timeout: float) -> RenderOutcome: ...
 
     def start_drc(self, gds: Path, out_dir: Path, timeout: float | None
                   ) -> Callable[[], tuple[Path, int]]: ...
@@ -336,7 +360,7 @@ class _ExecutorBlockRuntime:
         self._limits = limits
 
     def render(self, script: Path, gds: Path) -> tuple[int, str]:
-        outcome = self._executor.render(script, gds)
+        outcome = self._executor.render(script, gds, self._limits.render_seconds)
         if not isinstance(outcome, RenderOutcome):
             raise ValueError("invalid render outcome")
         return (outcome.exit_code, outcome.log)
@@ -378,6 +402,7 @@ class FormalToolGateway:
         self._stages: dict[tuple[str, str], _StageEvidence] = {}
         self._reports: dict[tuple[str, str], DrcReport] = {}
         self._calibration_seq = 0
+        self._calibration_attempted = False
 
     # -------------------------------------------------------------- authorization
 
@@ -475,7 +500,8 @@ class FormalToolGateway:
             raise GatewayError("missing before installation")
         self._once(side, tool)
         try:
-            measured = self._executor.probe_install(phase, request)
+            measured = self._executor.probe_install(
+                phase, request, self._config.limits.probe_seconds)
         except BaseException as exc:
             if not isinstance(exc, Exception):
                 raise
@@ -588,7 +614,9 @@ class FormalToolGateway:
             raise GatewayError("unexpected sanity command")
         charge = replace(
             self._config.charge, resource="sanity", purpose="sanity",
-            event_id=f"{self._config.charge.event_id}.{spec.pair_id}.{side}.sanity",
+            event_id=(
+                f"{self._config.charge.event_id}.{spec.pair_id}.{side}"
+                ".initial.sanity"),
             input_digest=self._materials.gds[side].sha256,
             pair_id=spec.pair_id, arm=side)
         try:
@@ -659,9 +687,24 @@ class FormalToolGateway:
         else:
             self._fail_permit(pending.permit, check.reason or check.status)
 
+    def sanity_failed(self, request: FormalSideSpec, reason: str) -> None:
+        """Optional adapter hook: fail a started sanity permit on D09 errors."""
+        if not isinstance(request, FormalSideSpec) or request.side not in SIDES:
+            return
+        pending = self._pending_sanity.pop(request.side, None)
+        if pending is None:
+            return
+        text = reason.strip() if isinstance(reason, str) and reason.strip() else (
+            "sanity failed before result")
+        self._fail_permit(pending.permit, text)
+
     def _require_prepared(self, side: str
                           ) -> tuple[ReportParser, SanityCheck, RouteCheck,
                                      tuple[InstallCheck, ...], ScriptIndex]:
+        pending = self._pending_sanity.pop(side, None)
+        if pending is not None:
+            self._fail_permit(pending.permit, "sanity result was not observed")
+            raise GatewayError("sanity result was not observed")
         parser = self._parsers.get(side)
         if parser is None:
             raise GatewayError("missing report parser for side")
@@ -756,6 +799,15 @@ class FormalToolGateway:
     def _drc_from_d10(self, result: BlockVerification, official: OfficialReport,
                       request: FormalSideSpec, gds_sha256: str,
                       deck_sha256: str) -> DrcReport:
+        """Map verified D10 evidence to DrcReport.
+
+        Markers come from D08 positions, deck digest from frozen assets/D10
+        binding, hard items/status from D10.  ``rule_bundle``/``unit``/
+        ``measure`` are the registered ``FormalDesign`` definition values
+        (not parsed from raw DRC XML); the adapter cross-checks them against
+        the same frozen design.  D10's ``policy.verdict`` is diagnostic only
+        and is not consumed here; formal G2 is recomputed by the adapter.
+        """
         v = result.verification
         if v.status != "VERIFIED" or v.hard_status is None or not result.hard_items:
             detail = v.reason or "missing hard checks"
@@ -990,7 +1042,14 @@ class FormalToolGateway:
     # --------------------------------------------------------------- calibration
 
     def calibrate(self, workdir: Path, required_rules: Sequence[str]) -> Calibration:
-        """Run D11 ``calibrate_case`` with executor-backed DRC/render/sanity."""
+        """Run D11 ``calibrate_case`` with executor-backed DRC/render/sanity.
+
+        Calibration is one separate preflight attempt: it is refused on a
+        second call, uses the independent ``calibration_ledger`` (never the
+        pair ledger) for its two DRCs and one sanity launch, is bounded by
+        ``GatewayLimits`` and has no retry.  Render is not a runtime Ledger
+        resource and is bounded by its single attempt/timeout.
+        """
         for tool in ("route", "normalize", "sanity", "initial_drc"):
             require_tool_access(self._grant, tool)
         verify_materials(self._materials, self._roots)
@@ -1011,6 +1070,13 @@ class FormalToolGateway:
             raise GatewayError("calibration workdir must be a directory")
         if workdir.is_symlink():
             raise GatewayError("calibration workdir must not be a symlink")
+        cal_ledger = self._config.calibration_ledger
+        cal_charge = self._config.calibration_charge
+        if cal_ledger is None or cal_charge is None:
+            raise GatewayError("missing calibration accounting")
+        if self._calibration_attempted:
+            raise GatewayError("duplicate calibration; no retry")
+        self._calibration_attempted = True
         assets = self._materials.assets
         parser_asset, _ = self._asset_bytes("process_klayout_reports")
         assert parser_asset.sha256 is not None
@@ -1036,11 +1102,12 @@ class FormalToolGateway:
         top_cell = index.top_cell
         dbu_nm = Decimal(str(index.dbu)) * 1000
 
-        def next_drc_dir(gds: Path) -> Path:
+        def next_drc_dir(gds: Path) -> tuple[Path, int]:
             self._calibration_seq += 1
+            seq = self._calibration_seq
             stem = re.sub(r"[^A-Za-z0-9._-]", "_", gds.stem)
-            name = f"cal-drc-{self._calibration_seq}-{stem}"
-            return self._derived_dir(name, "calibration DRC output")
+            name = f"cal-drc-{seq}-{stem}"
+            return self._derived_dir(name, "calibration DRC output"), seq
 
         def drc(gds: Path, script: Path) -> RoundtripDrc:
             _ = script
@@ -1056,32 +1123,41 @@ class FormalToolGateway:
                 if not isinstance(before, (bytes, bytearray)):
                     return RoundtripDrc("UNVERIFIED", None, "invalid calibration GDS")
                 gds_sha = _digest_bytes(bytes(before))
-                out_dir = next_drc_dir(gds)
+                out_dir, seq = next_drc_dir(gds)
+                charge = replace(
+                    cal_charge, resource="drc", purpose="calibration",
+                    event_id=f"{cal_charge.event_id}.{seq}.drc",
+                    input_digest=gds_sha)
                 try:
-                    wait = self._executor.start_drc(
-                        gds, out_dir, self._config.limits.drc_seconds)
-                    report_path, code = wait()
+                    permit = reserve(cal_ledger, charge)
+                except BudgetExhausted as exc:
+                    return RoundtripDrc(
+                        "UNVERIFIED", None, f"calibration drc not booked: {exc}")
+                runtime = _ExecutorBlockRuntime(self._executor, self._config.limits)
+                try:
+                    report_path = run_drc(runtime, permit, gds, out_dir)
                 except BaseException as exc:
                     if not isinstance(exc, Exception):
                         raise
-                    return RoundtripDrc("UNVERIFIED", None,
-                                        f"calibration drc: {_named(exc)}")
+                    return RoundtripDrc(
+                        "UNVERIFIED", None, f"calibration drc: {_named(exc)}")
                 after = self._executor.read_bytes(gds)
                 if (not isinstance(after, (bytes, bytearray))
                         or _digest_bytes(bytes(after)) != gds_sha):
                     return RoundtripDrc("UNVERIFIED", None,
                                         "calibration GDS changed")
-                if (code != 0 or report_path != out_dir / "report.lyrpt"
+                if (report_path != out_dir / "report.lyrpt"
                         or report_path.is_symlink() or not report_path.is_file()):
                     return RoundtripDrc("UNVERIFIED", None,
-                                        f"calibration drc exit {code}")
+                                        "calibration drc report missing")
                 return RoundtripDrc("VERIFIED", report_path, "")
             except Exception as exc:
                 return RoundtripDrc("UNVERIFIED", None, _named(exc))
 
         def render(script: Path, gds: Path) -> RenderOutcome:
             try:
-                outcome = self._executor.render(script, gds)
+                outcome = self._executor.render(
+                    script, gds, self._config.limits.render_seconds)
             except Exception as exc:
                 return RenderOutcome(1, _named(exc))
             if not isinstance(outcome, RenderOutcome):
@@ -1089,14 +1165,42 @@ class FormalToolGateway:
             return outcome
 
         def sanity_runner(command: tuple[str, ...]) -> ProcessResult:
+            charge = replace(
+                cal_charge, resource="sanity", purpose="calibration",
+                event_id=f"{cal_charge.event_id}.sanity", input_digest=None)
             try:
-                wait = self._executor.start_sanity(
-                    command, self._config.limits.sanity_seconds)
-                result = wait()
-            except Exception as exc:
+                permit = reserve(cal_ledger, charge)
+            except BudgetExhausted as exc:
+                return ProcessResult(254, f"calibration sanity not booked: {exc}")
+            try:
+                handle = permit.start(
+                    lambda timeout: self._executor.start_sanity(
+                        command,
+                        _cap_timeout(timeout, self._config.limits.sanity_seconds)))
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    raise
                 return ProcessResult(254, _named(exc))
-            if not isinstance(result, ProcessResult) or type(result.exit_code) is not int:
+            try:
+                result = handle()
+            except BaseException as exc:
+                self._fail_permit(permit, _named(exc))
+                if not isinstance(exc, Exception):
+                    raise
+                return ProcessResult(254, _named(exc))
+            if (not isinstance(result, ProcessResult)
+                    or type(result.exit_code) is not int
+                    or not isinstance(result.log, str)):
+                self._fail_permit(permit, "invalid sanity process result")
                 return ProcessResult(254, "invalid sanity process result")
+            if result.exit_code in (0, 1):
+                try:
+                    permit.complete()
+                except BudgetExhausted as exc:
+                    return ProcessResult(
+                        254, f"calibration sanity time exhausted: {exc}")
+            else:
+                self._fail_permit(permit, f"sanity exit {result.exit_code}")
             return result
 
         profile = RoundtripProfile(
@@ -1109,32 +1213,42 @@ class FormalToolGateway:
 
 # ---------------------------------------------------------------- real executor
 
+_DEFAULT_CPUS = 2
+_DEFAULT_MEMORY = 2 * 1024 ** 3
+_GUEST_PATH = re.compile(r"/[A-Za-z0-9._/-]+")
+_RELATIVE_SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
 def container_create_args(
     *, docker: str, name: str, image_digest: str, command: tuple[str, ...],
     mounts: Sequence[tuple[Path, str, bool]], uid: int, gid: int,
-    cpus: int = 2, memory_bytes: int = 2 * 1024 ** 3,
+    cpus: int = _DEFAULT_CPUS, memory_bytes: int = _DEFAULT_MEMORY,
 ) -> list[str]:
     """Build one fixed-image, network-none, read-only container create command."""
     if not _IMAGE_DIGEST.fullmatch(image_digest):
         raise ValueError("a fixed sha256 image digest is required")
     if not _CONTAINER_NAME.fullmatch(name):
         raise ValueError("invalid container name")
-    if not command or any(not isinstance(item, str) for item in command):
+    if (not command or any(not isinstance(item, str) for item in command)
+            or not command[0].strip()):
         raise ValueError("invalid container command")
     if type(cpus) is not int or cpus < 1 or type(memory_bytes) is not int or memory_bytes < 1:
         raise ValueError("invalid container limits")
+    if (type(uid) is not int or uid < 0 or type(gid) is not int or gid < 0):
+        raise ValueError("invalid container user")
     args: list[str] = [
         docker, "create", "--name", name, *ISOLATION_FLAGS,
         "--user", f"{uid}:{gid}", "--cpus", str(cpus),
         "--memory", str(memory_bytes), "--memory-swap", str(memory_bytes),
         "--pids-limit", "128",
+        "--label", f"rsi-gw.owner={name}",
     ]
     seen: set[str] = set()
     for source, destination, writable in mounts:
         if (not isinstance(source, Path) or not source.is_absolute()
-                or not isinstance(destination, str) or not destination.startswith("/")
+                or not isinstance(destination, str) or not _GUEST_PATH.fullmatch(destination)
                 or destination in seen or "," in str(source)
-                or type(writable) is not bool):
+                or "\n" in str(source) or type(writable) is not bool):
             raise ValueError("invalid container mount")
         seen.add(destination)
         rule = f"type=bind,src={source},dst={destination}"
@@ -1147,8 +1261,10 @@ def container_create_args(
 
 def probe_shell_script(deck_relative: str) -> str:
     """The fixed installation probe run inside the approved image."""
-    if (not isinstance(deck_relative, str) or not deck_relative.strip()
-            or deck_relative.startswith("/") or ".." in deck_relative.split("/")):
+    if (not isinstance(deck_relative, str)
+            or not _RELATIVE_SAFE.fullmatch(deck_relative)
+            or ".." in deck_relative.split("/")
+            or "//" in deck_relative):
         raise ValueError("invalid deck relative path")
     return (
         "klayout -v\n"
@@ -1165,10 +1281,110 @@ def drc_command(deck_guest: str, gds_guest: str, report_guest: str
     """The frozen KLayout batch DRC command used inside the container."""
     for value, label in ((deck_guest, "deck"), (gds_guest, "gds"),
                          (report_guest, "report")):
-        if not isinstance(value, str) or not value.startswith("/"):
+        if (not isinstance(value, str) or not _GUEST_PATH.fullmatch(value)
+                or ".." in value.split("/")):
             raise ValueError(f"invalid {label} guest path")
     return ("klayout", "-b", "-r", deck_guest, "-rd", f"in_gds={gds_guest}",
             "-rd", f"report_file={report_guest}")
+
+
+def sanity_command(
+    *, original_gds: str, modified_gds: str, original_script: str,
+    modified_script: str, output_json: str = "/out/sanity.json",
+    script: str = "/benchmark/evaluator/sanity_check.py",
+) -> tuple[str, ...]:
+    """The frozen KLayout sanity command used inside the container."""
+    for value, label in (
+            (original_gds, "original gds"), (modified_gds, "modified gds"),
+            (original_script, "original script"),
+            (modified_script, "modified script"),
+            (output_json, "sanity output"), (script, "sanity script")):
+        if (not isinstance(value, str) or not _GUEST_PATH.fullmatch(value)
+                or ".." in value.split("/")):
+            raise ValueError(f"invalid {label} guest path")
+    return (
+        "klayout", "-b", "-r", script,
+        "-rd", f"original_gds_path={original_gds}",
+        "-rd", f"modified_gds_path={modified_gds}",
+        "-rd", f"original_script_path={original_script}",
+        "-rd", f"modified_script_path={modified_script}",
+        "-rd", "design_type=block",
+        "-rd", f"sanity_json_out={output_json}",
+    )
+
+
+def validate_container_inspection(
+    data: object, *, container: str, image_digest: str,
+    command: tuple[str, ...], mounts: Sequence[tuple[Path, str, bool]],
+    uid: int, gid: int, cpus: int = _DEFAULT_CPUS,
+    memory_bytes: int = _DEFAULT_MEMORY, name: str | None = None,
+) -> dict[str, object]:
+    """Validate one docker inspect record against frozen container parameters."""
+    if (not isinstance(data, list) or len(data) != 1
+            or not isinstance(data[0], dict)):
+        raise ValueError("invalid container inspection")
+    item = cast(dict[str, object], data[0])
+    config, host = item.get("Config"), item.get("HostConfig")
+    if (item.get("Id") != container or item.get("Image") != image_digest
+            or item.get("Path") != command[0]
+            or item.get("Args") != list(command[1:])):
+        raise ValueError("container identity or command mismatch")
+    if name is not None and item.get("Name") != "/" + name:
+        raise ValueError("wrong container name")
+    if (not isinstance(config, dict) or config.get("User") != f"{uid}:{gid}"
+            or not isinstance(host, dict)):
+        raise ValueError("container user mismatch")
+    security = host.get("SecurityOpt")
+    if (host.get("NetworkMode") != "none"
+            or host.get("ReadonlyRootfs") is not True
+            or host.get("CapDrop") != ["ALL"]
+            or host.get("Privileged") is not False
+            or not isinstance(security, list) or len(security) != 1
+            or security[0] not in ("no-new-privileges",
+                                   "no-new-privileges:true")
+            or host.get("NanoCpus") != cpus * 1_000_000_000
+            or host.get("Memory") != memory_bytes
+            or host.get("MemorySwap") != memory_bytes
+            or host.get("PidsLimit") != 128):
+        raise ValueError("container isolation or limits mismatch")
+    observed_mounts = item.get("Mounts")
+    expected = {(str(source), destination, writable)
+                for source, destination, writable in mounts}
+    if (not isinstance(observed_mounts, list)
+            or len(observed_mounts) != len(expected)):
+        raise ValueError("container mount mismatch")
+    observed: set[tuple[str, str, bool]] = set()
+    for mount in observed_mounts:
+        if (not isinstance(mount, dict) or mount.get("Type") != "bind"
+                or not isinstance(mount.get("Source"), str)
+                or not isinstance(mount.get("Destination"), str)
+                or type(mount.get("RW")) is not bool):
+            raise ValueError("invalid container mount")
+        observed.add((cast(str, mount["Source"]),
+                      cast(str, mount["Destination"]),
+                      cast(bool, mount["RW"])))
+    if observed != expected:
+        raise ValueError("container mount mismatch")
+    return item
+
+
+def validate_container_state(data: object, client_code: int) -> int:
+    """Read the daemon-reported container exit code and cross-check the client."""
+    if not isinstance(data, dict):
+        raise ValueError("invalid container state")
+    started = data.get("StartedAt")
+    exit_code = data.get("ExitCode")
+    if (data.get("Status") != "exited" or data.get("Running") is not False
+            or data.get("Dead") is not False or data.get("OOMKilled") is not False
+            or data.get("Error") not in ("", None)
+            or not isinstance(started, str) or not started
+            or started.startswith("0001-")
+            or type(exit_code) is not int
+            or type(client_code) is not int):
+        raise ValueError("container did not exit cleanly")
+    if client_code != 0 and client_code != exit_code:
+        raise RuntimeError("docker client exit disagrees with container state")
+    return exit_code
 
 
 class _ModuleParser:
@@ -1204,7 +1420,15 @@ class _ModuleParser:
 
 
 class RealToolExecutor:
-    """Concrete Docker/KLayout executor.  Nothing runs at import/construction."""
+    """Concrete Docker/KLayout executor.  Nothing runs at import/construction.
+
+    ``image_digest`` is the frozen Docker image ID (``sha256:`` + 64 hex);
+    each container resolves ``image_tag`` with ``docker image inspect`` and
+    requires the resolved ID to equal that frozen value.  The frozen parser
+    module is loaded in the host process by ``importlib`` after its digest is
+    checked (no container isolation or host import time limit; documented as a
+    real-stage boundary).
+    """
 
     def __init__(
         self, *, bench: Path, root: Path, case: str, image_tag: str,
@@ -1215,35 +1439,49 @@ class RealToolExecutor:
                                  tuple[tuple[EditPermit, ...], BlockDraft]]
         | None = None,
     ) -> None:
-        for value, label in ((bench, "bench"), (root, "work root")):
-            if not isinstance(value, Path) or not value.is_absolute():
-                raise ValueError(f"{label} must be absolute")
-        if bench == root or root.is_relative_to(bench) or bench.is_relative_to(root):
-            raise ValueError("bench and work root must be disjoint")
+        if not _IMAGE_DIGEST.fullmatch(image_digest):
+            raise ValueError("a fixed sha256 image digest is required")
         if not isinstance(image_tag, str) or not image_tag.strip():
             raise ValueError("missing image tag")
-        if not isinstance(image_digest, str) or not _IMAGE_DIGEST.fullmatch(image_digest):
-            raise ValueError("a fixed sha256 image digest is required")
         if not isinstance(case, str) or not case.strip():
             raise ValueError("missing case name")
-        if (not isinstance(allowed_roots, tuple) or not allowed_roots
-                or any(not isinstance(item, Path) or not item.is_absolute()
-                       for item in allowed_roots)):
-            raise ValueError("invalid allowed roots")
         if not isinstance(docker, str) or not docker.strip():
             raise ValueError("missing docker executable")
         if type(timeout_seconds) not in (int, float) or not math.isfinite(
                 timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("invalid timeout")
+        if (not isinstance(allowed_roots, tuple) or not allowed_roots):
+            raise ValueError("invalid allowed roots")
+        roots: list[Path] = []
+        for item in allowed_roots:
+            if (not isinstance(item, Path) or not item.is_absolute()
+                    or item.resolve() != item):
+                raise ValueError("allowed roots must be absolute resolved paths")
+            roots.append(item)
+        for value, label in ((bench, "bench"), (root, "work root")):
+            if (not isinstance(value, Path) or not value.is_absolute()
+                    or value.resolve() != value):
+                raise ValueError(f"{label} must be a resolved absolute path")
+        if bench == root or root.is_relative_to(bench) or bench.is_relative_to(root):
+            raise ValueError("bench and work root must be disjoint")
+        if not any(bench == item or bench.is_relative_to(item) for item in roots):
+            raise ValueError("bench outside allowed roots")
+        if not any(root == item or root.is_relative_to(item) for item in roots):
+            raise ValueError("work root outside allowed roots")
+        actual_uid = os.getuid() if uid is None else uid
+        actual_gid = os.getgid() if gid is None else gid
+        if (type(actual_uid) is not int or actual_uid < 0
+                or type(actual_gid) is not int or actual_gid < 0):
+            raise ValueError("invalid container user")
         self.bench = bench
         self.root = root
         self.case = case
         self.image_tag = image_tag
         self.image_digest = image_digest
-        self.allowed_roots = allowed_roots
+        self.allowed_roots = tuple(roots)
         self.docker = docker
-        self.uid = os.getuid() if uid is None else uid
-        self.gid = os.getgid() if gid is None else gid
+        self.uid = actual_uid
+        self.gid = actual_gid
         self.timeout_seconds = float(timeout_seconds)
         self.candidate_plan = candidate_plan
         self._run_counter = 0
@@ -1280,92 +1518,142 @@ class RealToolExecutor:
 
     # -- container runner ------------------------------------------------------
 
+    def _bounded_timeout(self, timeout: float | None) -> float:
+        if timeout is None:
+            return self.timeout_seconds
+        if (type(timeout) not in (int, float) or not math.isfinite(timeout)
+                or timeout <= 0):
+            raise TimeoutError("deadline exhausted")
+        return min(float(timeout), self.timeout_seconds)
+
+    def _cleanup_by_name(self, name: str) -> None:
+        try:
+            found = subprocess.run(
+                [self.docker, "inspect", "--format", "{{.Id}}", name],
+                capture_output=True, text=True, timeout=5)
+            candidate = found.stdout.strip()
+            if found.returncode == 0 and _CONTAINER_ID.fullmatch(candidate):
+                subprocess.run([self.docker, "rm", "--force", candidate],
+                               capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
     def _run_container(self, step: str, command: tuple[str, ...],
                        mounts: Sequence[tuple[Path, str, bool]],
                        timeout: float | None) -> tuple[int, str]:
-        if timeout is None:
-            timeout = self.timeout_seconds
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise TimeoutError("deadline exhausted")
+        timeout = self._bounded_timeout(timeout)
         if not command:
             raise ValueError("missing container command")
-        for source, _, _ in mounts:
-            self._validate_path(source, "mount source")
+        for source, _, writable in mounts:
+            path = self._validate_path(source, "mount source")
+            if writable and (path == self.bench or path.is_relative_to(self.bench)
+                             or self.bench.is_relative_to(path)):
+                raise ValueError("writable mount overlaps frozen bench")
         self._run_counter += 1
         safe_step = re.sub(r"[^A-Za-z0-9_.-]", "-", step)
         name = f"rsi-gw-{safe_step}-{self._run_counter}-{uuid.uuid4().hex[:12]}"
         create = container_create_args(
             docker=self.docker, name=name, image_digest=self.image_digest,
             command=command, mounts=mounts, uid=self.uid, gid=self.gid)
-        image = subprocess.run(
-            [self.docker, "image", "inspect", "--format", "{{.Id}}",
-             self.image_digest], capture_output=True, text=True, timeout=timeout)
-        if image.returncode != 0 or image.stdout.strip() != self.image_digest:
-            raise RuntimeError("fixed container image digest mismatch")
-        created = subprocess.run(create, capture_output=True, text=True,
-                                 timeout=timeout)
-        if created.returncode != 0:
-            raise RuntimeError(f"docker create failed: {created.stderr.strip()}")
-        container = created.stdout.strip()
-        if not _CONTAINER_ID.fullmatch(container):
-            raise ValueError("invalid container identity")
+        deadline = time.monotonic() + timeout
+
+        def remaining(cap: float | None = None) -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("container deadline exhausted")
+            return left if cap is None else min(left, cap)
+
+        def cleanup_deadline() -> float:
+            left = deadline - time.monotonic()
+            return left if left > 0 else 5.0
+
+        container: str | None = None
         try:
-            inspected = subprocess.run(
-                [self.docker, "inspect", container], capture_output=True,
-                text=True, timeout=min(5.0, timeout))
-            data = json.loads(inspected.stdout)
-            if (not isinstance(data, list) or len(data) != 1
-                    or not isinstance(data[0], dict)):
-                raise ValueError("invalid container inspection")
-            item = data[0]
-            config = item.get("Config")
-            host = item.get("HostConfig")
-            if (item.get("Id") != container or item.get("Image") != self.image_digest
-                    or not isinstance(config, dict) or not isinstance(host, dict)
-                    or host.get("NetworkMode") != "none"
-                    or host.get("ReadonlyRootfs") is not True
-                    or host.get("CapDrop") != ["ALL"]
-                    or host.get("SecurityOpt") != ["no-new-privileges"]):
-                raise ValueError("container isolation mismatch")
+            try:
+                image = subprocess.run(
+                    [self.docker, "image", "inspect", "--format", "{{.Id}}",
+                     self.image_tag], capture_output=True, text=True,
+                    timeout=remaining())
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError("docker image inspect timeout") from exc
+            if image.returncode != 0 or image.stdout.strip() != self.image_digest:
+                raise RuntimeError("fixed container image digest mismatch")
+            try:
+                created = subprocess.run(
+                    create, capture_output=True, text=True, timeout=remaining())
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError("docker create timeout") from exc
+            if created.returncode != 0:
+                raise RuntimeError(
+                    f"docker create failed: {created.stderr.strip()}")
+            candidate = created.stdout.strip()
+            if not _CONTAINER_ID.fullmatch(candidate):
+                raise ValueError("invalid container identity")
+            container = candidate
+            try:
+                inspected = subprocess.run(
+                    [self.docker, "inspect", container],
+                    capture_output=True, text=True, timeout=remaining(5.0))
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError("docker inspect timeout") from exc
+            if inspected.returncode != 0:
+                raise RuntimeError(
+                    f"docker inspect failed: {inspected.stderr.strip()}")
+            try:
+                data: object = json.loads(inspected.stdout)
+            except json.JSONDecodeError as exc:
+                raise ValueError("invalid container inspection") from exc
+            validate_container_inspection(
+                data, container=container, image_digest=self.image_digest,
+                command=command, mounts=mounts, uid=self.uid, gid=self.gid,
+                name=name)
             process = subprocess.Popen(
                 [self.docker, "start", "--attach", container],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True)
             try:
-                output, _ = process.communicate(timeout=timeout)
+                output, _ = process.communicate(timeout=remaining())
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate()
                 raise TimeoutError("container timeout") from None
-            state = subprocess.run(
-                [self.docker, "inspect", "--format", "{{json .State}}", container],
-                capture_output=True, text=True, timeout=min(5.0, timeout))
             try:
-                detail = json.loads(state.stdout)
+                state = subprocess.run(
+                    [self.docker, "inspect", "--format", "{{json .State}}",
+                     container], capture_output=True, text=True,
+                    timeout=cleanup_deadline())
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError("docker state inspect timeout") from exc
+            if state.returncode != 0:
+                raise RuntimeError(
+                    f"docker state inspect failed: {state.stderr.strip()}")
+            try:
+                detail: object = json.loads(state.stdout)
             except json.JSONDecodeError as exc:
                 raise ValueError("invalid container state") from exc
-            if (not isinstance(detail, dict) or detail.get("Status") != "exited"
-                    or detail.get("OOMKilled") is True
-                    or detail.get("Error") not in ("", None)):
-                raise ValueError("container did not exit cleanly")
-            return process.returncode, output
+            exit_code = validate_container_state(detail, process.returncode)
+            return exit_code, output or ""
         finally:
-            try:
-                subprocess.run([self.docker, "rm", "--force", container],
-                               capture_output=True, timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            if container is None:
+                self._cleanup_by_name(name)
+            else:
+                try:
+                    subprocess.run([self.docker, "rm", "--force", container],
+                                   capture_output=True, timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
 
     # -- ToolExecutor ----------------------------------------------------------
 
-    def probe_install(self, phase: str, request: FormalSideSpec) -> Installation:
+    def probe_install(self, phase: str, request: FormalSideSpec,
+                      timeout: float) -> Installation:
         _ = request
         if phase not in ("before", "after"):
             raise ValueError("invalid probe phase")
         deck_relative = "testcase/asap7/asap7.lydrc"
         code, answer = self._run_container(
             f"probe-{phase}", ("/bin/sh", "-ec", probe_shell_script(deck_relative)),
-            [(self.bench, "/benchmark", False)], self.timeout_seconds)
+            [(self.bench, "/benchmark", False)], timeout)
         lines = answer.strip().splitlines()
         if (code != 0 or len(lines) != 6 or not lines[0].startswith("KLayout ")
                 or not re.fullmatch(
@@ -1407,7 +1695,7 @@ class RealToolExecutor:
                 return cast(ReportParser, value)
         raise ValueError("invalid frozen parser module")
 
-    def render(self, script: Path, gds: Path) -> RenderOutcome:
+    def render(self, script: Path, gds: Path, timeout: float) -> RenderOutcome:
         self._validate_file(script, "render script")
         self._validate_path(gds, "render gds")
         if gds.exists() or gds.is_symlink():
@@ -1423,10 +1711,16 @@ class RealToolExecutor:
         rewritten = _LAYOUT_WRITE.sub(
             f"layout.write({json.dumps('/out/' + gds.name)})", source)
         runtime_script.write_text(rewritten, encoding="utf-8")
-        code, log = self._run_container(
-            "render", ("klayout", "-b", "-r", "/input/layout.py"),
-            [(runtime_script, "/input/layout.py", False),
-             (gds.parent, "/out", True)], self.timeout_seconds)
+        try:
+            code, log = self._run_container(
+                "render", ("klayout", "-b", "-r", "/input/layout.py"),
+                [(runtime_script, "/input/layout.py", False),
+                 (gds.parent, "/out", True)], timeout)
+        finally:
+            try:
+                runtime_script.unlink()
+            except OSError:
+                pass
         if code == 0 and (gds.is_symlink() or not gds.is_file()):
             raise ValueError("render output missing")
         return RenderOutcome(code, log)
@@ -1454,9 +1748,10 @@ class RealToolExecutor:
         deadline = time.monotonic() + timeout
 
         def render(script: Path, gds: Path) -> RenderOutcome:
-            if time.monotonic() >= deadline:
+            left = deadline - time.monotonic()
+            if left <= 0:
                 raise TimeoutError("candidate render deadline")
-            return self.render(script, gds)
+            return self.render(script, gds, left)
 
         candidate = materialize_block(
             side_assets, index, permits, draft, out_dir, render=render)
@@ -1494,47 +1789,67 @@ class RealToolExecutor:
         if (not isinstance(command, tuple) or len(command) < 4
                 or any(not isinstance(item, str) for item in command)):
             raise ValueError("invalid sanity command")
-        if (command[0:3] != ("klayout", "-b", "-r")
-                or Path(command[3]) != self.bench / "evaluator/sanity_check.py"):
+        if command[0:3] != ("klayout", "-b", "-r"):
             raise ValueError("unexpected sanity command")
+        script_path = Path(command[3])
+        self._validate_file(script_path, "sanity script")
+        if script_path != self.bench / "evaluator/sanity_check.py":
+            raise ValueError("unexpected sanity command")
+        keys = ("original_gds_path", "modified_gds_path",
+                "original_script_path", "modified_script_path",
+                "sanity_json_out")
         values: dict[str, str] = {}
         for item in command:
-            for key in ("original_gds_path", "modified_gds_path",
-                        "original_script_path", "modified_script_path",
-                        "sanity_json_out"):
+            for key in keys:
                 prefix = key + "="
                 if item.startswith(prefix):
                     if key in values:
                         raise ValueError("duplicate sanity command value")
                     values[key] = item[len(prefix):]
-        if set(values) != {"original_gds_path", "modified_gds_path",
-                           "original_script_path", "modified_script_path",
-                           "sanity_json_out"}:
+        if set(values) != set(keys):
             raise ValueError("incomplete sanity command")
+        expected = (
+            "klayout", "-b", "-r", str(script_path),
+            "-rd", f"original_gds_path={values['original_gds_path']}",
+            "-rd", f"modified_gds_path={values['modified_gds_path']}",
+            "-rd", f"original_script_path={values['original_script_path']}",
+            "-rd", f"modified_script_path={values['modified_script_path']}",
+            "-rd", "design_type=block",
+            "-rd", f"sanity_json_out={values['sanity_json_out']}",
+        )
+        if command != expected:
+            raise ValueError("unexpected sanity command")
         output = Path(values["sanity_json_out"])
+        if output.name != "sanity.json":
+            raise ValueError("unexpected sanity output")
         out_dir = output.parent
         self._validate_dir(out_dir, "sanity output")
         if output.is_symlink() or output.exists():
             raise ValueError("sanity output already exists")
         mounts = [(self.bench, "/benchmark", False)]
-        args: list[str] = ["klayout", "-b", "-r"]
+        guest_values: dict[str, str] = {}
         for key in ("original_gds_path", "modified_gds_path",
                     "original_script_path", "modified_script_path"):
             path = Path(values[key])
             self._validate_file(path, key)
-            if path.is_relative_to(self.bench):
-                guest = "/benchmark/" + str(path.relative_to(self.bench))
+            if path == self.bench or path.is_relative_to(self.bench):
+                guest = "/benchmark/" + path.relative_to(self.bench).as_posix()
             else:
                 guest = "/input/" + path.name
                 mounts.append((path, guest, False))
-            args.extend(["-rd", f"{key}={guest}"])
+            guest_values[key] = guest
         mounts.append((out_dir, "/out", True))
-        args.extend(["-rd", "design_type=block", "-rd",
-                     "sanity_json_out=/out/sanity.json"])
+        guest_script = "/benchmark/" + script_path.relative_to(self.bench).as_posix()
+        guest_command = sanity_command(
+            original_gds=guest_values["original_gds_path"],
+            modified_gds=guest_values["modified_gds_path"],
+            original_script=guest_values["original_script_path"],
+            modified_script=guest_values["modified_script_path"],
+            script=guest_script)
 
         def wait() -> ProcessResult:
             code, log = self._run_container(
-                "sanity", tuple(args), mounts, timeout)
+                "sanity", guest_command, mounts, timeout)
             return ProcessResult(code, log)
 
         return wait

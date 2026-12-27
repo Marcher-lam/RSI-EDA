@@ -233,10 +233,10 @@ def _check_hard_items(items: object, hard_status: str
     states = [state for _, state, _ in rows]
     if hard_status == "PASSED" and any(state != "PASSED" for state in states):
         raise FormalAdapterError("hard status contradicts items")
-    if hard_status == "REJECTED" and "REJECTED" not in states:
+    if hard_status == "REJECTED" and ("REJECTED" not in states
+                                      or "UNVERIFIED" in states):
         raise FormalAdapterError("hard status contradicts items")
-    if hard_status == "UNVERIFIED" and ("UNVERIFIED" not in states
-                                        or "REJECTED" in states):
+    if hard_status == "UNVERIFIED" and "UNVERIFIED" not in states:
         raise FormalAdapterError("hard status contradicts items")
     return tuple(rows)
 
@@ -469,8 +469,17 @@ class FormalAdapter:
             raise FormalAdapterError("sanity output outside frozen roots")
         candidate = SanityCandidate(self._materials.scripts[request.side].path,
                                     self._materials.gds[request.side].path)
-        check = run_sanity(self._materials.assets, candidate, out,
-                           run=self._gateway.sanity_run)
+        try:
+            check = run_sanity(self._materials.assets, candidate, out,
+                               run=self._gateway.sanity_run)
+        except BaseException as exc:
+            aborted = getattr(self._gateway, "sanity_failed", None)
+            if callable(aborted):
+                try:
+                    aborted(request, f"{type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+            raise
         observer = getattr(self._gateway, "sanity_checked", None)
         if callable(observer):
             observer(request, check)
