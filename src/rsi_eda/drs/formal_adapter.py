@@ -1,24 +1,33 @@
 """Real-component formal adapter with an explicit ToolGateway and frozen grant.
 
-Every external effect (KLayout, docker/worker, subprocesses, file/asset reads)
-is delegated to an injected ``ToolGateway``.  No real gateway implementation is
-provided here and no tool is started at import or construction.  Offline tests
-inject a recording fake gateway.
+Every external effect (KLayout, docker/worker, subprocesses, DRC) is delegated
+to an injected ``ToolGateway``; there is no real gateway implementation here
+and no tool is started at import or construction.  Offline tests inject a
+recording fake gateway.  The adapter itself only reads frozen material files
+to verify their pinned digests and feeds the D08/D09 pure components.
 
-The adapter maps accepted main-line pure components to the formal runtime
-boundaries:
+The adapter maps accepted main-line pure components to formal boundaries:
 
 * D02 ``block/environment.py:check_install``/``install_problem``
 * D07 ``block/connectivity.py:compare_routes``
-* D08 ``block/normalize.py:normalize_block``
+* D08 ``block/normalize.py:normalize_block`` (positions bound to DRC markers)
 * D09 ``block/sanity.py:run_sanity``
-* G2 ``gates/g2.py:judge``
-* ``physical/full_drc.py`` / R99 interfaces arrive as typed DRC reports
+* G2 ``gates/g2.py:judge`` with the six section 4.2.1 hard-check items
+* DRC evidence arrives as typed ``DrcReport`` records from the gateway
+
+Not executed here: D10 ``block/verify.py``, D11 ``block/roundtrip.py``, R99 and
+``physical/full_drc.py``.  The gateway must run the real hard checks and return
+the six section 4.2.1 items plus the rule bundle, unit, measure and deck
+digest, and must normalize VIA rule names to the ``VIA`` prefix.  Install,
+route and normalize digests returned during preparation are only checked for
+shape/equality by ``formal_run``; sealing them into the index stays a real
+stage boundary.  Budget and time limits are not enforced by this adapter.
 
 Authorization fails closed before any gateway call: a missing or altered
 frozen ``FormalManifest``, an authorization mismatch, a tool category missing
-from the frozen allowlist, or a material path outside the frozen roots raises
-``PermissionError``.
+from the frozen allowlist, a material path outside the frozen roots, a changed
+material digest or an unsafe derived output name raises before the gateway is
+invoked.
 """
 from __future__ import annotations
 
@@ -26,10 +35,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 from rsi_eda import SYSTEM_NAME
-from rsi_eda.block.assets import AssetSet
+from rsi_eda.block.assets import Asset, AssetSet
 from rsi_eda.block.connectivity import Extraction, RouteLayout, compare_routes
 from rsi_eda.block.environment import (
     InstallCheck,
@@ -38,18 +47,22 @@ from rsi_eda.block.environment import (
     check_install,
     install_problem,
 )
-from rsi_eda.block.normalize import ReportParser, normalize_block
+from rsi_eda.block.normalize import OfficialReport, ReportParser, normalize_block
 from rsi_eda.block.sanity import ProcessResult, SanityCandidate, run_sanity
-from rsi_eda.drs.formal_model import FormalManifest, is_digest
+from rsi_eda.drs.formal_model import FormalManifest, is_digest, valid_pair_id
 from rsi_eda.drs.formal_runtime import FormalSideSpec, FormalStageResult
 from rsi_eda.gates.g2 import Policy, judge
 from rsi_eda.gates.locations import Location
 from rsi_eda.memory.request import canonical_digest
-from rsi_eda.runtime.binding import MarkerFact, Verification
+from rsi_eda.runtime.binding import CheckStatus, MarkerFact, Verification
 
 StageName = Literal["initial", "final"]
+SIDES: tuple[Literal["C", "T"], Literal["C", "T"]] = ("C", "T")
 _STATUSES = frozenset({"PASSED", "REJECTED", "UNVERIFIED", "INVALID"})
-_HARD = frozenset({"PASSED", "REJECTED", "UNVERIFIED"})
+_HARD_STATES = ("PASSED", "REJECTED", "UNVERIFIED")
+HARD_ITEMS = ("objects", "authorization", "protection", "reachability",
+              "partitions", "no_shorts")
+VIA_RULE = "VIA"
 
 
 class FormalAdapterError(ValueError):
@@ -57,13 +70,32 @@ class FormalAdapterError(ValueError):
 
 
 @dataclass(frozen=True)
+class MaterialFile:
+    """One frozen material file with the digest computed at freeze time."""
+
+    path: Path
+    sha256: str
+
+
+@dataclass(frozen=True)
 class DrcReport:
-    """Raw DRC evidence returned by a gateway for one side and stage."""
+    """Raw DRC evidence returned by a gateway for one side and stage.
+
+    ``hard_items`` must carry the six section 4.2.1 hard checks (names in
+    ``HARD_ITEMS``) for every non-INVALID report.  ``rule_bundle``, ``unit``,
+    ``measure`` and ``deck_sha256`` bind the report definition to the frozen
+    design and deck.
+    """
 
     gds_sha256: str
     report_sha256: str
     hard_status: str = "PASSED"
     markers: tuple[tuple[str, str, int], ...] = ()
+    hard_items: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
+    rule_bundle: str = ""
+    unit: str = ""
+    measure: tuple[int, int] | None = None
+    deck_sha256: str = ""
     confounded: bool = False
     reason: str = ""
 
@@ -79,13 +111,13 @@ class AdapterGrant:
 
 @dataclass(frozen=True)
 class AdapterMaterials:
-    """Frozen offline inputs for the adapter (all paths must stay in granted roots)."""
+    """Frozen offline inputs for the adapter; every file is digest-pinned."""
 
     assets: AssetSet
     expected_install: Installation
-    scripts: Mapping[str, Path]
-    gds: Mapping[str, Path]
-    reports: Mapping[str, Path]
+    scripts: Mapping[str, MaterialFile]
+    gds: Mapping[str, MaterialFile]
+    reports: Mapping[str, MaterialFile]
     case: str
     workdir: Path
     targets: tuple[tuple[str, str], ...] = ()
@@ -131,26 +163,69 @@ def _resolved_root(root: Path) -> Path:
     return resolved
 
 
-def _within(path: Path, roots: tuple[Path, ...], label: str) -> Path:
-    if not isinstance(path, Path) or not path.is_absolute():
-        raise PermissionError(f"{label} must be absolute")
-    resolved = path.resolve()
-    if not any(resolved == root or resolved.is_relative_to(root) for root in roots):
-        raise PermissionError(f"{label} outside frozen roots")
-    return resolved
+def _safe_pair_id(value: object) -> str:
+    if not valid_pair_id(value):
+        raise FormalAdapterError("unsafe pair id")
+    assert isinstance(value, str)
+    return value
+
+
+def _digest(value: object, label: str) -> None:
+    if not is_digest(value):
+        raise FormalAdapterError(f"invalid {label} digest")
+
+
+def _file_digest(path: Path) -> str:
+    return sha256(path.read_bytes()).hexdigest()
 
 
 def _check_markers(markers: object) -> tuple[tuple[str, str, int], ...]:
     if not isinstance(markers, tuple):
         raise FormalAdapterError("invalid marker list")
     rows: list[tuple[str, str, int]] = []
+    seen: set[tuple[str, str]] = set()
     for item in markers:
         if (not isinstance(item, tuple) or len(item) != 3
                 or not isinstance(item[0], str) or not item[0].strip()
                 or not isinstance(item[1], str) or not item[1].strip()
                 or type(item[2]) is not int or item[2] < 1):
             raise FormalAdapterError("invalid marker entry")
+        key = (item[0], item[1])
+        if key in seen:
+            raise FormalAdapterError("duplicate marker entry")
+        seen.add(key)
         rows.append((item[0], item[1], item[2]))
+    return tuple(sorted(rows))
+
+
+def _check_hard_items(items: object, hard_status: str
+                      ) -> tuple[tuple[str, CheckStatus, tuple[str, ...]], ...]:
+    if not isinstance(items, tuple):
+        raise FormalAdapterError("invalid hard items")
+    if hard_status == "INVALID" and not items:
+        return ()
+    rows: list[tuple[str, CheckStatus, tuple[str, ...]]] = []
+    names: list[str] = []
+    for item in items:
+        if (not isinstance(item, tuple) or len(item) != 3
+                or not isinstance(item[0], str) or not isinstance(item[1], str)
+                or not isinstance(item[2], tuple)
+                or any(not isinstance(detail, str) for detail in item[2])):
+            raise FormalAdapterError("invalid hard item")
+        if item[1] not in _HARD_STATES:
+            raise FormalAdapterError("invalid hard item status")
+        names.append(item[0])
+        rows.append((item[0], cast(CheckStatus, item[1]), item[2]))
+    if tuple(names) != HARD_ITEMS:
+        raise FormalAdapterError("hard items must cover 4.2.1 checks")
+    states = [state for _, state, _ in rows]
+    if hard_status == "PASSED" and any(state != "PASSED" for state in states):
+        raise FormalAdapterError("hard status contradicts items")
+    if hard_status == "REJECTED" and "REJECTED" not in states:
+        raise FormalAdapterError("hard status contradicts items")
+    if hard_status == "UNVERIFIED" and ("UNVERIFIED" not in states
+                                        or "REJECTED" in states):
+        raise FormalAdapterError("hard status contradicts items")
     return tuple(rows)
 
 
@@ -158,9 +233,110 @@ def _marker_texts(markers: tuple[tuple[str, str, int], ...]) -> tuple[str, ...]:
     return tuple(f"{rule}:{key}:{mult}" for rule, key, mult in markers)
 
 
-def _digest(value: object, label: str) -> None:
-    if not is_digest(value):
-        raise FormalAdapterError(f"invalid {label} digest")
+def _check_material(file: object, roots: tuple[Path, ...], label: str
+                    ) -> MaterialFile:
+    if not isinstance(file, MaterialFile):
+        raise PermissionError(f"invalid {label} material")
+    path = file.path
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise PermissionError(f"{label} must be absolute")
+    if path.is_symlink():
+        raise PermissionError(f"{label} must not be a symlink")
+    if path.resolve() != path:
+        raise PermissionError(f"{label} must be a resolved path")
+    if not any(path == root or path.is_relative_to(root) for root in roots):
+        raise PermissionError(f"{label} outside frozen roots")
+    if not is_digest(file.sha256):
+        raise PermissionError(f"{label} digest invalid")
+    if not path.is_file():
+        raise FormalAdapterError(f"{label} missing")
+    if _file_digest(path) != file.sha256:
+        raise FormalAdapterError(f"{label} digest changed")
+    return file
+
+
+def _check_asset(asset: object, missing: tuple[str, ...], roots: tuple[Path, ...],
+                 label: str) -> None:
+    if not isinstance(asset, Asset):
+        raise PermissionError(f"invalid {label}")
+    path = asset.path
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise PermissionError(f"{label} must be absolute")
+    if not any(path.resolve() == root or path.resolve().is_relative_to(root)
+               for root in roots):
+        raise PermissionError(f"{label} outside frozen roots")
+    if asset.name in missing:
+        if asset.sha256 is not None:
+            raise PermissionError("missing asset must not carry a digest")
+        return
+    if not is_digest(asset.sha256):
+        raise PermissionError(f"{label} digest invalid")
+    if not path.is_file():
+        raise FormalAdapterError(f"{label} missing")
+    if _file_digest(path) != asset.sha256:
+        raise FormalAdapterError(f"{label} digest changed")
+
+
+def _verify_materials(materials: AdapterMaterials,
+                      roots: tuple[Path, ...]) -> None:
+    if not isinstance(materials.case, str) or not materials.case.strip():
+        raise PermissionError("missing adapter case")
+    assets = materials.assets
+    if not isinstance(assets, AssetSet) or assets.case != materials.case:
+        raise PermissionError("adapter case differs from assets case")
+    if not isinstance(assets.root, Path) or not assets.root.is_absolute():
+        raise PermissionError("assets root must be absolute")
+    if assets.root.resolve() != assets.root:
+        raise PermissionError("assets root must be a resolved path")
+    if not any(assets.root == root or assets.root.is_relative_to(root)
+               for root in roots):
+        raise PermissionError("assets root outside frozen roots")
+    if not assets.root.is_dir():
+        raise FormalAdapterError("assets root missing")
+    if not isinstance(assets.missing, tuple) or any(
+            not isinstance(name, str) for name in assets.missing):
+        raise PermissionError("invalid missing assets")
+    for entry in assets.entries.values():
+        _check_asset(entry, assets.missing, roots, "asset path")
+    deck = assets.entries.get("deck")
+    if not isinstance(deck, Asset) or not is_digest(deck.sha256):
+        raise PermissionError("deck asset digest missing")
+    expected = materials.expected_install
+    if not isinstance(expected, Installation):
+        raise PermissionError("invalid expected installation")
+    if expected.fixed_deck_sha256 != deck.sha256:
+        raise PermissionError("expected deck digest mismatch")
+    workdir = materials.workdir
+    if not isinstance(workdir, Path) or not workdir.is_absolute():
+        raise PermissionError("workdir must be absolute")
+    if workdir.resolve() != workdir:
+        raise PermissionError("workdir must be a resolved path")
+    if not any(workdir == root or workdir.is_relative_to(root) for root in roots):
+        raise PermissionError("workdir outside frozen roots")
+    if workdir.exists() and not workdir.is_dir():
+        raise PermissionError("workdir must be a directory")
+    for label, table in (("script", materials.scripts), ("gds", materials.gds),
+                         ("report", materials.reports)):
+        if not isinstance(table, Mapping) or set(table) != set(SIDES):
+            raise PermissionError(f"missing or extra {label} sides")
+        for side in SIDES:
+            _check_material(table[side], roots, f"{label} {side}")
+    targets = materials.targets
+    if not isinstance(targets, tuple) or any(
+            not isinstance(item, tuple) or len(item) != 2
+            or not isinstance(item[0], str) or not item[0].strip()
+            or not isinstance(item[1], str) or not item[1].strip()
+            for item in targets):
+        raise PermissionError("invalid adapter targets")
+
+
+def _via_rule(rule: str) -> bool:
+    return rule == VIA_RULE or rule.startswith(VIA_RULE + ".")
+
+
+def _catalog(*groups: tuple[tuple[str, str, int], ...]) -> tuple[str, ...]:
+    rules = sorted({rule for group in groups for rule, _, _ in group})
+    return tuple(rules) if rules else ("SPACE",)
 
 
 class FormalAdapter:
@@ -175,35 +351,23 @@ class FormalAdapter:
         self._gateway = gateway
         self._grant = grant
         self._materials = materials
-        _within(materials.assets.root, roots, "assets root")
-        _within(materials.workdir, roots, "workdir")
-        for label, table in (("script", materials.scripts),
-                             ("gds", materials.gds),
-                             ("report", materials.reports)):
-            for side in ("C", "T"):
-                if side not in table:
-                    raise PermissionError(f"missing {label} for side {side}")
-                _within(table[side], roots, f"{label} path")
-        for entry in materials.assets.entries.values():
-            _within(entry.path, roots, "asset path")
+        _verify_materials(materials, roots)
         self._installs: dict[str, dict[str, Installation]] = {}
         self._identities: dict[str, str] = {}
-        self._official: dict[tuple[str, str], object] = {}
+        self._official: dict[str, OfficialReport] = {}
         self._reports: dict[tuple[str, str], DrcReport] = {}
         self._markers: dict[tuple[str, str], tuple[tuple[str, str, int], ...]] = {}
+        self._hard: dict[tuple[str, str],
+                         tuple[tuple[str, CheckStatus, tuple[str, ...]], ...]] = {}
 
     # ------------------------------------------------------------ authorization
 
     def _authorize(self, tool: str, request: FormalSideSpec) -> None:
         require_tool_access(self._grant, tool)
-        design = request.design
-        for label, table in (("script", self._materials.scripts),
-                             ("gds", self._materials.gds),
-                             ("report", self._materials.reports)):
-            _within(table[request.side], self._roots, f"{label} path")
-        if request.side not in ("C", "T"):
+        if request.side not in SIDES:
             raise FormalAdapterError("invalid side")
-        _ = design
+        _safe_pair_id(request.pair_id)
+        _verify_materials(self._materials, self._roots)
 
     # ----------------------------------------------------------------- boundaries
 
@@ -218,7 +382,8 @@ class FormalAdapter:
         check = check_install(self._materials.assets, profile, SYSTEM_NAME, "before")
         problem = install_problem((check,))
         if problem or not check.valid:
-            raise FormalAdapterError("install before: " + (problem or "; ".join(check.issues)))
+            raise FormalAdapterError(
+                "install before: " + (problem or "; ".join(check.issues)))
         identity = canonical_digest({"versions": dict(check.versions),
                                      "dependencies": dict(check.dependencies)})
         self._identities[request.side] = identity
@@ -242,7 +407,8 @@ class FormalAdapter:
         problem = install_problem(checks)
         after = checks[1]
         if problem or not after.valid:
-            raise FormalAdapterError("install after: " + (problem or "; ".join(after.issues)))
+            raise FormalAdapterError(
+                "install after: " + (problem or "; ".join(after.issues)))
         identity = canonical_digest({"versions": dict(after.versions),
                                      "dependencies": dict(after.dependencies)})
         if identity != self._identities.get(request.side):
@@ -270,20 +436,29 @@ class FormalAdapter:
         parser = self._gateway.report_parser(request)
         raw = self._materials.reports[request.side]
         script = self._materials.scripts[request.side]
-        report = normalize_block(raw, script, self._materials.case, parser)
+        report = normalize_block(raw.path, script.path, self._materials.case, parser)
         if report.status != "OK":
             raise FormalAdapterError(f"normalize {report.status}: {report.reason}")
-        self._official[request.side, "normalize"] = report
+        if report.raw_sha256 != raw.sha256:
+            raise FormalAdapterError("normalized raw digest mismatch")
+        self._official[request.side] = report
         return canonical_digest({"status": report.status, "raw": report.raw_sha256,
                                  "positions": [list(item) for item in report.positions]})
 
     def sanity(self, request: FormalSideSpec) -> str:
         self._authorize("sanity", request)
-        out = self._materials.workdir / f"sanity-{request.pair_id}-{request.side}"
-        if out.exists():
+        pair_id = _safe_pair_id(request.pair_id)
+        workdir = self._materials.workdir
+        out = workdir / f"sanity-{pair_id}-{request.side}"
+        if out.is_symlink() or out.exists():
             raise FormalAdapterError("sanity output already exists")
-        candidate = SanityCandidate(self._materials.scripts[request.side],
-                                    self._materials.gds[request.side])
+        resolved = out.resolve()
+        if resolved != out or not resolved.is_relative_to(workdir):
+            raise FormalAdapterError("sanity output escapes workdir")
+        if not any(resolved.is_relative_to(root) for root in self._roots):
+            raise FormalAdapterError("sanity output outside frozen roots")
+        candidate = SanityCandidate(self._materials.scripts[request.side].path,
+                                    self._materials.gds[request.side].path)
         check = run_sanity(self._materials.assets, candidate, out,
                            run=self._gateway.sanity_run)
         if check.status != "PASSED":
@@ -299,29 +474,49 @@ class FormalAdapter:
         _digest(report.report_sha256, "report")
         if report.hard_status not in _STATUSES:
             raise FormalAdapterError("invalid DRC hard status")
-        if not isinstance(report.confounded, bool) or not isinstance(report.reason, str):
+        if type(report.confounded) is not bool or not isinstance(report.reason, str):
             raise FormalAdapterError("invalid DRC report fields")
+        design = request.design
+        if (report.rule_bundle != design.rule_bundle or report.unit != design.unit
+                or report.measure != design.measure):
+            raise FormalAdapterError("DRC report definition mismatch")
+        deck = self._materials.assets.entries["deck"]
+        if not is_digest(report.deck_sha256) or report.deck_sha256 != deck.sha256:
+            raise FormalAdapterError("DRC report deck mismatch")
         markers = _check_markers(report.markers)
+        hard = _check_hard_items(report.hard_items, report.hard_status)
         self._reports[request.side, stage] = report
         self._markers[request.side, stage] = markers
+        self._hard[request.side, stage] = hard
         return report
 
     def initial_drc(self, request: FormalSideSpec) -> FormalStageResult:
         self._authorize("initial_drc", request)
+        official = self._official.get(request.side)
+        if not isinstance(official, OfficialReport):
+            raise FormalAdapterError("missing normalize evidence")
         report = self._report(request, "initial", "")
+        materials = self._materials
+        if report.report_sha256 != materials.reports[request.side].sha256:
+            raise FormalAdapterError("initial report digest differs from frozen raw")
+        if report.report_sha256 != official.raw_sha256:
+            raise FormalAdapterError("initial report digest differs from normalize")
+        if report.gds_sha256 != materials.gds[request.side].sha256:
+            raise FormalAdapterError("initial GDS digest differs from frozen material")
         markers = self._markers[request.side, "initial"]
+        if markers != official.positions:
+            raise FormalAdapterError("initial markers differ from normalized positions")
         if report.hard_status == "PASSED" and not report.reason:
             status = "ADMITTED"
-        elif report.hard_status == "UNVERIFIED" or report.reason:
+        elif report.hard_status in ("PASSED", "UNVERIFIED", "INVALID"):
             status = "UNVERIFIED"
         else:
             status = "REJECTED"
-        design = request.design
         return FormalStageResult(
             request.side, "initial", status, report.report_sha256,
             report.gds_sha256, outcome="violation" if markers else "clean",
-            rule_bundle=design.rule_bundle, unit=design.unit,
-            measure=design.measure, markers=_marker_texts(markers),
+            rule_bundle=report.rule_bundle, unit=report.unit,
+            measure=report.measure, markers=_marker_texts(markers),
             confounded=report.confounded, reason=report.reason)
 
     def final_drc(self, request: FormalSideSpec, initial: FormalStageResult,
@@ -329,7 +524,8 @@ class FormalAdapter:
         self._authorize("final_drc", request)
         if action != request.action or action != request.design.action:
             raise FormalAdapterError("registered action mismatch")
-        if not isinstance(initial, FormalStageResult) or initial.side != request.side:
+        if (not isinstance(initial, FormalStageResult) or initial.side != request.side
+                or initial.stage != "initial"):
             raise FormalAdapterError("invalid initial report binding")
         stored_initial = self._reports.get((request.side, "initial"))
         prior = self._markers.get((request.side, "initial"))
@@ -340,19 +536,21 @@ class FormalAdapter:
         report = self._report(request, "final", action)
         if report.report_sha256 == initial.report_digest:
             raise FormalAdapterError("final report digest did not change")
+        if report.gds_sha256 == initial.gds_sha256:
+            raise FormalAdapterError("final GDS digest did not change")
         markers = self._markers[request.side, "final"]
-        initial_sites = {(rule, key) for rule, key, _ in prior}
-        new_via = any(rule == "VIA" and (rule, key) not in initial_sites
-                      for rule, key, _ in markers)
-        status = "REPORTED" if report.hard_status == "PASSED" and not report.reason else "UNVERIFIED"
-        design = request.design
+        prior_counts = {(rule, key): mult for rule, key, mult in prior}
+        new_via = any(_via_rule(rule) and mult > prior_counts.get((rule, key), 0)
+                      for rule, key, mult in markers)
+        status = ("REPORTED" if report.hard_status == "PASSED" and not report.reason
+                  else "UNVERIFIED")
         return FormalStageResult(
             request.side, "final", status, report.report_sha256, report.gds_sha256,
             action_digest=sha256(action.encode()).hexdigest(),
             hard_status=report.hard_status,
             outcome="violation" if markers else "clean",
-            rule_bundle=design.rule_bundle, unit=design.unit,
-            measure=design.measure, markers=_marker_texts(markers), new_via=new_via,
+            rule_bundle=report.rule_bundle, unit=report.unit,
+            measure=report.measure, markers=_marker_texts(markers), new_via=new_via,
             confounded=report.confounded, reason=report.reason)
 
     def g2(self, request: FormalSideSpec, initial: FormalStageResult,
@@ -360,23 +558,42 @@ class FormalAdapter:
         self._authorize("g2", request)
         if (not isinstance(initial, FormalStageResult)
                 or not isinstance(final, FormalStageResult)
-                or initial.side != request.side or final.side != request.side):
+                or initial.side != request.side or final.side != request.side
+                or initial.stage != "initial" or final.stage != "final"):
             raise FormalAdapterError("invalid G2 stage binding")
+        stored_initial = self._reports.get((request.side, "initial"))
+        stored_final = self._reports.get((request.side, "final"))
         prior = self._markers.get((request.side, "initial"))
         current = self._markers.get((request.side, "final"))
-        if prior is None or current is None:
-            raise FormalAdapterError("missing DRC markers for G2")
+        hard_items = self._hard.get((request.side, "final"))
+        if (stored_initial is None or stored_final is None or prior is None
+                or current is None or hard_items is None):
+            raise FormalAdapterError("missing stored DRC reports for G2")
+        expected_action = sha256(request.design.action.encode()).hexdigest()
+        if (initial.status != "ADMITTED"
+                or initial.report_digest != stored_initial.report_sha256
+                or initial.gds_sha256 != stored_initial.gds_sha256
+                or initial.outcome != ("violation" if prior else "clean")
+                or final.report_digest != stored_final.report_sha256
+                or final.gds_sha256 != stored_final.gds_sha256
+                or final.hard_status != stored_final.hard_status
+                or final.outcome != ("violation" if current else "clean")
+                or final.action_digest != expected_action):
+            raise FormalAdapterError("G2 stage binding mismatch")
         parent_facts = tuple(MarkerFact(rule, key, mult) for rule, key, mult in prior)
         candidate_facts = tuple(MarkerFact(rule, key, mult) for rule, key, mult in current)
-        hard: Literal["PASSED", "REJECTED", "UNVERIFIED"] = "UNVERIFIED"
-        if final.hard_status == "PASSED":
+        hard: CheckStatus = "UNVERIFIED"
+        if stored_final.hard_status == "PASSED":
             hard = "PASSED"
-        elif final.hard_status == "REJECTED":
+        elif stored_final.hard_status == "REJECTED":
             hard = "REJECTED"
         status: Literal["VERIFIED", "UNVERIFIED", "INVALID"] = "VERIFIED"
         reason = ""
-        if final.hard_status == "INVALID":
-            status, reason = "INVALID", final.reason or "invalid report"
+        if stored_final.hard_status == "INVALID":
+            status, reason = "INVALID", stored_final.reason or "invalid report"
+        elif stored_final.reason or final.status != "REPORTED":
+            status = "UNVERIFIED"
+            reason = stored_final.reason or "final report unverified"
         verification = Verification(
             status=status, reason=reason,
             parent_digest=initial.gds_sha256, candidate_digest=final.gds_sha256,
@@ -387,8 +604,13 @@ class FormalAdapter:
             parent_report_sha256=initial.report_digest,
             parent_gds_sha256=initial.gds_sha256,
             candidate_facts=candidate_facts, parent_facts=parent_facts,
-            hard_status=hard, hard_items=(),
-            catalog=_catalog(prior))
+            hard_status=hard, hard_items=hard_items,
+            catalog=_catalog(prior, current))
+        index = 0 if request.side == "C" else 1
+        clean_side = request.design.initial[index] == "clean"
+        if (clean_side and not parent_facts and not candidate_facts
+                and hard == "PASSED" and status == "VERIFIED"):
+            return "ADVANCE"
         targets = self._materials.targets
         if not targets:
             targets = tuple(sorted({(rule, key) for rule, key, _ in prior}))
@@ -396,9 +618,3 @@ class FormalAdapter:
                         tuple(Location(rule, key) for rule, key in targets))
         verdict = judge(verification, policy)
         return str(verdict.decision)
-
-
-def _catalog(markers: tuple[tuple[str, str, int], ...]) -> tuple[str, ...]:
-    rules = sorted({rule for rule, _, _ in markers})
-    return tuple(rules) if rules else ("SPACE",)
-

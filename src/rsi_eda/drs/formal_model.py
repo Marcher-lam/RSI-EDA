@@ -24,11 +24,18 @@ Side = Literal["C", "T"]
 
 _OUTCOMES = frozenset({"clean", "violation"})
 _PLACEHOLDERS = ("tbd", "todo", "pending", "unknown")
+_PAIR_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def is_digest(value: object) -> bool:
     return (isinstance(value, str) and len(value) == 64
             and all(char in "0123456789abcdef" for char in value))
+
+
+def valid_pair_id(value: object) -> bool:
+    """A pair id is one safe path segment used in derived output names."""
+    return (isinstance(value, str) and bool(_PAIR_ID.fullmatch(value))
+            and value not in (".", "..") and ".." not in value)
 
 
 def proposition_problem(proposition: object) -> str:
@@ -286,8 +293,8 @@ class PairBooking:
     output: str
 
     def validate(self) -> None:
-        if not isinstance(self.pair_id, str) or not self.pair_id.strip():
-            raise ValueError("pair booking needs a pair id")
+        if not valid_pair_id(self.pair_id):
+            raise ValueError("pair booking needs a safe pair id")
         if not isinstance(self.claim_id, str) or not self.claim_id.strip():
             raise ValueError("pair booking needs a claim id")
         if not isinstance(self.base_commit, str) or not self.base_commit.strip():
