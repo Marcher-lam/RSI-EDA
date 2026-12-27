@@ -1766,3 +1766,163 @@ def test_an_edit_after_the_verify_changes_nothing(tmp_path: Path) -> None:
     )
     assert sent.draft.objects["B"].bounds == Rect(121, 0, 211, 18)
     assert replay(tmp_path / "late").ok is True
+
+
+def test_replay_respects_explicit_submit_false(tmp_path: Path) -> None:
+    # G2 允许推进，提交阶段明确拒绝，下一轮仍在原图上停止。
+    out = tmp_path / "declined"
+    bench = Bench()
+    declined = json.dumps({"submit": False})
+    actor = Recorded(_move("B", 4, "S.1@B@117", apply=False), declined, _stop("keep original"))
+    result = run_repair(_binding("S.1"), actor, bench, _budget(), out)
+
+    first, second = result.trace.rounds
+    assert first.verdict is not None and first.verdict.advance
+    assert first.submit is not None and first.submit.decision is not None
+    assert first.submit.decision.kind == "submit" and first.submit.decision.submit is False
+    assert not first.accepted and first.read is None and second.parent == _ORIGINAL
+    assert (result.outcome, result.reason) == ("UNREPAIRED", "the Actor stopped: keep original")
+    assert (result.trace.accepted, result.trace.formal_checks) == (0, 1)
+    assert len(bench.checked) == 1 and not bench.read
+    assert result.delivered.status == "ORIGINAL"
+    assert result.delivered.digest == result.parent_digest == _ORIGINAL
+    assert (out / "final.gds").read_text(encoding="utf-8") == _ORIGINAL
+    assert _markers(result) == ["S.1@B@117"]
+    assert result.report_sha256 == sha256(b"S.1@B@117").hexdigest()
+    assert (result.cost.model_calls, result.cost.replays) == (0, 3)
+    assert result.cost.charged == result.cost.completed == {
+        "api": 3, "program": 1, "preview": 1, "drc": 1,
+    }
+
+    record = _record_of(result)
+    assert _event(record, "ask", 1)["submit"] is False
+    assert _event(record, "submit", 1)["response"] == declined
+    assert _event(record, "ask", 2)["decision"] == "stop"
+    assert not any(event["kind"] == "accept" for event in record["events"])
+    original = replay(out)
+    assert original.ok, original.difference
+
+    # 只改提交回复，原先没有接受事件的轨迹就不再自洽。
+    def reversed_answer(said: dict[str, Any]) -> None:
+        _event(said, "submit", 1)["response"] = json.dumps({"submit": True})
+
+    assert _finding(result, reversed_answer)
+    assert replay(out).ok
+
+
+def test_submission_must_agree_with_its_response_and_outcome(tmp_path: Path) -> None:
+    actor = Recorded(_move("B", 4, "S.1@B@117", apply=False),
+                     json.dumps({"submit": False}), _stop("done"))
+    run = run_repair(_binding("S.1"), actor, Bench(), _budget(), tmp_path / "declined")
+    assert replay(run.archive.parent).ok
+
+    for name, substitute in (("decision", "stop"), ("outcome", "EXPIRED"),
+                             ("response", '{"submit": 0}'), ("response", "invalid")):
+        def alter(record: dict[str, Any]) -> None:
+            _event(record, "submit", 1)[name] = substitute
+
+        assert _finding(run, alter), name
+
+
+def test_declined_submit_event_cannot_disappear(tmp_path: Path) -> None:
+    for i, answer in enumerate(('{"submit": false}', 'not JSON', _stop("decline"))):
+        actor = Recorded(_move("B", 4, "S.1@B@117", apply=False), answer, _stop("done"))
+        result = run_repair(_binding("S.1"), actor, Bench(), _budget(), tmp_path / str(i))
+        assert result.trace.accepted == 0 and replay(result.archive.parent).ok
+
+        def remove(record: dict[str, Any]) -> None:
+            record["events"].remove(_event(record, "submit", 1))
+
+        assert _finding(result, remove)
+
+
+def test_duplicate_submission_not_silently_overwritten(tmp_path: Path) -> None:
+    actor = Recorded(_move("B", 4, "S.1@B@117", apply=False), '{"submit": true}')
+    result = run_repair(_binding("S.1"), actor, Bench(), _budget(), tmp_path / "accepted")
+    assert result.trace.accepted == 1 and replay(result.archive.parent).ok
+
+    def duplicate(record: dict[str, Any]) -> None:
+        record["events"].append(copy.deepcopy(_event(record, "submit", 1)))
+
+    assert _finding(result, duplicate)
+
+
+def test_application_flag_must_match_the_original_edit(tmp_path: Path) -> None:
+    actor = Recorded(_move("B", 4, "S.1@B@117", apply=True))
+    result = run_repair(_binding("S.1"), actor, Bench(), _budget(), tmp_path / "accepted")
+    assert result.trace.accepted == 1 and replay(result.archive.parent).ok
+
+    def remove_request(record: dict[str, Any]) -> None:
+        _event(record, "ask", 1)["response"] = _move("B", 4, "S.1@B@117", apply=False)
+
+    assert _finding(result, remove_request)
+
+
+@pytest.mark.parametrize("fault", ("stop", "accept", "ask_id", "new_id", "spent", "shift",
+                                   "early", "late", "moved", "duplicate_ask",
+                                   "duplicate_check", "duplicate_accept", "kind"))
+def test_submit_replay_requires_ordered_original_decisions_and_bookings(tmp_path: Path, fault: str) -> None:
+    original = _move("B", 4, "S.1@B@117", apply=False)
+    decline = fault in ("stop", "accept", "late", "kind")
+    answer = json.dumps({"submit": not decline})
+    actor = Recorded(original, answer, _stop("done"))
+    run = run_repair(_binding("S.1"), actor, Bench(corrupt=fault == "accept"),
+                     _budget(), tmp_path / fault)
+    assert replay(run.archive.parent).ok
+    assert run.trace.accepted == int(not decline)
+    if fault == "accept":
+        assert run.outcome == "INVALID"
+
+    def change(record: dict[str, Any]) -> None:
+        ask = _event(record, "ask", 1)
+        put = _event(record, "submit", 1)
+        events = record["events"]
+        if fault == "stop":
+            put.update(response=_stop("end"), decision="stop")
+        elif fault == "accept":
+            put["response"] = json.dumps({"submit": True})
+        elif fault in ("ask_id", "new_id"):
+            put["event_id"] = ask["event_id"] if fault == "ask_id" else "foreign"
+        elif fault == "spent":
+            for event in events:
+                if event["kind"] == "spend" and event["event_id"] == put["event_id"]:
+                    event["purpose"] = "act"
+        elif fault == "shift":
+            ask["response"] = _move("B", 5, "S.1@B@117", apply=False)
+        elif fault == "kind":
+            put.update(outcome="EXPIRED", decision=None)
+        elif fault.startswith("duplicate_"):
+            event = _event(record, fault.removeprefix("duplicate_"), 1)
+            events.insert(events.index(event), copy.deepcopy(event))
+        else:
+            events.remove(put)
+            pos = {"early": ("check", 1), "late": ("ask", 2), "moved": ("accept", 1)}[fault]
+            events.insert(events.index(_event(record, *pos)) + int(fault != "early"), put)
+        for i, event in enumerate(events, 1):
+            event["seq"] = i
+
+    assert _finding(run, change), fault
+
+
+@pytest.mark.parametrize("timeout", (True, False))
+def test_unanswered_submit_replays_without_applying(tmp_path: Path, timeout: bool) -> None:
+    class SlowSubmit(_Scripted):
+        def start(self, request: Request, timeout: float | None) -> Callable[[], Answer]:
+            if request.phase == "submit":
+                def expired() -> Answer:
+                    raise TimeoutError("timed out")
+
+                return expired
+            return super().start(request, timeout)
+
+    actor = Recorded()
+    script = SlowSubmit(_move("B", 4, "S.1@B@117", apply=False), _stop("done"))
+    actor.session = Session(script, "frozen-model@v1")
+    quota = 3 if timeout else 1
+    budget = _budget(ledger=Ledger("task", {**_QUOTAS, "api": quota}))
+    run = run_repair(_binding("S.1"), actor, Bench(), budget, tmp_path / "no-answer")
+    submit = _event(_record_of(run), "submit", 1)
+    assert submit["outcome"] == ("TIMED_OUT" if timeout else "NOT_BOOKED")
+    assert submit["decision"] is None and run.trace.accepted == 0
+    assert run.cost.charged["api"] == quota and run.parent_digest == _ORIGINAL
+    assert replay(run.archive.parent).ok

@@ -1913,3 +1913,49 @@ def test_flash_cleanup_failure_after_valid_stop(fault: str, flash_stub: MagicMoc
     late = ask(other.session("run-1", "task-1"), shown, _flash_charge()[1])
     assert late.state == "not_started" and not other.started
     assert conn.request.call_count == 1 and "fixture-only" not in str((result.sealed(), late.sealed()))
+
+
+def test_preview_is_redacted_and_does_not_book_or_change_history() -> None:
+    service = Scripted(_FIRST)
+    session = Session(service, _ROUTE, secrets=("private-value",))
+    budget, ledger = _budget("act-1")
+    expected = session.request_for("show private-value", "act")
+    assert "private-value" not in str(expected)
+    assert not session.history and not session.recording and not ledger.events and not service.asked
+    first = ask(session, "show private-value", budget)
+    assert service.asked == [expected] and first.request == expected
+    submit = session.request_for(_SHOWN[1], "submit")
+    assert submit.phase == "submit" and submit.messages[-2] == _assistant(_FIRST)
+    assert submit.messages[-1] == _user(_SHOWN[1]) and len(service.asked) == 1
+
+
+def test_last_decision_tracks_this_session_even_when_no_turn_was_recorded() -> None:
+    session = Session(Scripted(_FIRST), _ROUTE)
+    other = Session(Scripted(), _ROUTE)
+    assert session.last_decision is None and other.last_decision is None
+    first = ask(session, _SHOWN[0], _budget("ask-1")[0])
+    assert session.last_decision is first
+    history, recording = session.history, session.recording
+    failed = ask(session, _SHOWN[1], _budget("ask-2")[0])
+    assert failed.outcome == "FAILED" and session.last_decision is failed
+    denied = ask(session, _SHOWN[1], _budget("ask-3", {"api": 0})[0])
+    assert denied.outcome == "NOT_BOOKED" and session.last_decision is denied
+    assert session.history == history and session.recording == recording
+    assert other.last_decision is None
+    timeout = Session(_Slow(), _ROUTE)
+    late = ask(timeout, "late", _budget("ask-4")[0])
+    assert late.outcome == "TIMED_OUT" and timeout.last_decision is late
+    assert not timeout.history and not timeout.recording
+
+
+def test_last_decision_keeps_only_redacted_failure_across_caller_errors() -> None:
+    session = Session(_Leaking(RuntimeError("private-value")), _ROUTE, secrets=("private-value",))
+    budget, ledger = _budget("fail")
+    failed = ask(session, "private-value", budget)
+    assert failed.outcome == "FAILED" and session.last_decision is failed
+    assert "private-value" not in str(failed.sealed())
+    before = ledger.events
+    foreign = replace(budget, charge=replace(budget.charge, task_id="other"))
+    with pytest.raises(ValueError):
+        ask(session, "next", foreign)
+    assert session.last_decision is failed and ledger.events == before
