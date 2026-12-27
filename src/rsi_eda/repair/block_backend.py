@@ -21,6 +21,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Protocol, TypeVar
 
+from rsi_eda import SYSTEM_NAME
 from rsi_eda.block.assets import AssetSet
 from rsi_eda.block.connectivity import (
     Extraction,
@@ -97,7 +98,7 @@ def install_checks(
     """D02's check of the measured installation before and after the run."""
     profile = InstallProfile(expected=expected, measured=measured)
     return tuple(
-        check_install(assets, profile, "H", phase) for phase in ("before", "after")
+        check_install(assets, profile, SYSTEM_NAME, phase) for phase in ("before", "after")
     )
 
 

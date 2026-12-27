@@ -1,4 +1,4 @@
-"""D02: verify H against the registered read-only benchmark."""
+"""D02: verify RSI-EDA against the registered read-only benchmark."""
 
 from dataclasses import replace
 from hashlib import sha256
@@ -37,7 +37,7 @@ def _bench(root: Path) -> Path:
 
 def _installation(root: Path) -> Installation:
     return Installation(
-        image_tag="h-dac26-test:latest",
+        image_tag="rsi-eda-dac26-test:latest",
         image_digest=_DIGEST,
         klayout_version="0.30.1",
         python_version="3.6.8",
@@ -51,7 +51,7 @@ def _installation(root: Path) -> Installation:
 
 def _profile(root: Path, before: Installation | None = None) -> InstallProfile:
     expected = _installation(root)
-    measured = {"H:before": before if before is not None else expected}
+    measured = {"RSI-EDA:before": before if before is not None else expected}
     return InstallProfile(expected=expected, measured=measured)
 
 
@@ -60,10 +60,10 @@ def test_dac_install_identity(tmp_path: Path) -> None:
     assets = inventory(root, _CASE)
     profile = _profile(root)
 
-    check = check_install(assets, profile, "H", "before")
+    check = check_install(assets, profile, "RSI-EDA", "before")
 
     assert isinstance(check, InstallCheck)
-    assert check.system == "H" and check.phase == "before"
+    assert check.system == "RSI-EDA" and check.phase == "before"
     assert check.valid
     assert check.issues == ()
     assert check.versions == {"klayout": "0.30.1", "python": "3.6.8"}
@@ -75,18 +75,20 @@ def test_dac_install_identity(tmp_path: Path) -> None:
 
     # Even matching registrations and measurements cannot substitute another root.
     wrong = _profile(tmp_path / "other")
-    assert not check_install(assets, wrong, "H", "before").valid
+    assert not check_install(assets, wrong, "RSI-EDA", "before").valid
     mismatched = replace(wrong, expected=profile.expected)
-    assert not check_install(assets, mismatched, "H", "before").valid
+    assert not check_install(assets, mismatched, "RSI-EDA", "before").valid
     wrong_registration = replace(profile, expected=wrong.expected)
-    bad = check_install(assets, wrong_registration, "H", "before")
+    bad = check_install(assets, wrong_registration, "RSI-EDA", "before")
     assert not bad.valid and "mismatch.install_root@before" in bad.issues
-    assert not check_install(assets, profile, "H", "after").valid
+    assert not check_install(assets, profile, "RSI-EDA", "after").valid
     foreign = replace(profile, measured={"other:before": _installation(root)})
     assert not check_install(assets, foreign, "other", "before").valid
+    missing = check_install(assets, foreign, "RSI-EDA", "before")
+    assert missing.issues == ("missing_measurement@before",)
 
 
-def test_single_root_accepts_prior_h_measurements(tmp_path: Path) -> None:
+def test_single_root_accepts_prior_rsi_eda_measurements(tmp_path: Path) -> None:
     root = _bench(tmp_path / "bench")
     assets = inventory(root, _CASE)
     current = _installation(root)
@@ -95,17 +97,17 @@ def test_single_root_accepts_prior_h_measurements(tmp_path: Path) -> None:
         current.python_version, current.dependencies, str(root), str(root),
         current.fixed_deck_sha256, True, True,
     )
-    assert check_install(assets, _profile(root, previous), "H", "before").valid
+    assert check_install(assets, _profile(root, previous), "RSI-EDA", "before").valid
     wrong_mount = replace(previous, mounted_root=str(tmp_path / "other"))
-    assert not check_install(assets, _profile(root, wrong_mount), "H", "before").valid
+    assert not check_install(assets, _profile(root, wrong_mount), "RSI-EDA", "before").valid
     for incomplete in (
         replace(current, fixed_deck_sha256=""),
         replace(current, read_only=False),
         replace(current, network_disabled=False),
     ):
         partial = replace(_profile(root), expected=incomplete)
-        assert not check_install(assets, partial, "H", "before").valid
-        assert not check_install(assets, _profile(root, incomplete), "H", "before").valid
+        assert not check_install(assets, partial, "RSI-EDA", "before").valid
+        assert not check_install(assets, _profile(root, incomplete), "RSI-EDA", "before").valid
 
 
 def test_dac_tag_drift(tmp_path: Path) -> None:
@@ -115,8 +117,8 @@ def test_dac_tag_drift(tmp_path: Path) -> None:
     base = _profile(root, before=before)
 
     repointed = replace(before, image_digest=_OTHER)
-    profile = replace(base, measured={**base.measured, "H:after": repointed})
-    drifted = check_install(assets, profile, "H", "after")
+    profile = replace(base, measured={**base.measured, "RSI-EDA:after": repointed})
+    drifted = check_install(assets, profile, "RSI-EDA", "after")
     assert drifted.phase == "after"
     assert not drifted.valid
     assert any(
@@ -128,8 +130,8 @@ def test_dac_tag_drift(tmp_path: Path) -> None:
     )
 
     other_deck = replace(before, fixed_deck_sha256="f" * 64)
-    profile = replace(base, measured={**base.measured, "H:after": other_deck})
-    deck = check_install(assets, profile, "H", "after")
+    profile = replace(base, measured={**base.measured, "RSI-EDA:after": other_deck})
+    deck = check_install(assets, profile, "RSI-EDA", "after")
     assert deck.phase == "after"
     assert not deck.valid
     assert any("deck_sha256" in issue and "@after" in issue for issue in deck.issues)
@@ -141,8 +143,8 @@ def test_dac_tag_drift(tmp_path: Path) -> None:
     new_digest = sha256(b"changed-deck").hexdigest()
     assert refreshed.entries["deck"].sha256 == new_digest
     changed = replace(before, fixed_deck_sha256=new_digest)
-    profile = replace(base, measured={**base.measured, "H:before": changed})
-    registered = check_install(refreshed, profile, "H", "before")
+    profile = replace(base, measured={**base.measured, "RSI-EDA:before": changed})
+    registered = check_install(refreshed, profile, "RSI-EDA", "before")
     assert registered.phase == "before"
     assert not registered.valid
     assert any(

@@ -1,10 +1,11 @@
-"""D02: verify H's installation against its frozen DAC26 registration."""
+"""D02: verify the RSI-EDA installation against its frozen DAC26 registration."""
 
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Sequence
 
+from rsi_eda import SYSTEM_NAME
 from rsi_eda.block.assets import AssetSet
 
 
@@ -30,6 +31,8 @@ class Installation:
 
 @dataclass(frozen=True)
 class InstallProfile:
+    """Registered installation and measurements keyed by system:phase."""
+
     expected: Installation
     measured: Mapping[str, Installation]
 
@@ -61,9 +64,9 @@ def check_install(
             MappingProxyType({}),
         )
 
-    if system != "H" or phase not in ("before", "after"):
+    if system != SYSTEM_NAME or phase not in ("before", "after"):
         return invalid("unexpected_installation")
-    measured = profile.measured.get(f"H:{phase}")
+    measured = profile.measured.get(f"{system}:{phase}")
     if measured is None:
         return invalid("missing_measurement")
     expected = profile.expected
@@ -101,7 +104,7 @@ def check_install(
         issues.append(f"mismatch.deck_sha256@{phase}")
 
     if phase == "after":
-        before = profile.measured.get("H:before")
+        before = profile.measured.get(f"{system}:before")
         if before is not None:
             if (
                 before.image_tag == measured.image_tag
@@ -128,7 +131,8 @@ def install_problem(checks: Sequence[InstallCheck]) -> str:
     if not checks:
         return "no installation was measured"
     if tuple((item.system, item.phase) for item in checks) not in (
-        (("H", "before"),), (("H", "before"), ("H", "after")),
+        ((SYSTEM_NAME, "before"),),
+        ((SYSTEM_NAME, "before"), (SYSTEM_NAME, "after")),
     ):
         return "expected a repair installation measurement before running"
     issues = [

@@ -11,7 +11,7 @@
 - 负例证据：A06（旧绑定复现、新绑定排除收窄范围、无重复发布/争议）；A11（远端/放置/VIA 保护过滤）；A13（移走 `current.json` 恢复原绑定、同编号异文视图/清单/内部不一致 → INVALID）；A14（评测/验收来源 propose 零调用、settle DENIED 且 commits/snapshots/views/experiences/audit 无新增）。
 - 最终检查复跑（终审小项修正后）：`python -m pytest -q -p no:cacheprovider` → 797 passed，0 失败/跳过（`final/suite.log`）；`python -m mypy --strict src/rsi_eda tests` → 147 files 无诊断（`final/strict.log`）。
 - 逐卡证据齐全（`l17`–`l25`、`l99` 的 ac1/ac2-red/green、card、strict、suite 日志；终审后已重跑 L20/L22/L23/L24/L99 受影响 ac/card 日志与 `final` 日志）。
-- 真实实验：未启动任何模型、DRC、H 或官方评分调用；本组为纯文字与受控夹具。
+- 真实实验：未启动任何模型、DRC、RSI-EDA 或官方评分调用；本组为纯文字与受控夹具。
 
 ## 终审发现与处理
 

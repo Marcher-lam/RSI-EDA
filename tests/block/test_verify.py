@@ -130,7 +130,7 @@ def _context(
     _charge(ledger, "sanity")
     context = BlockContext(
         assets=assets,
-        installs=(_installed("H", "before"), _installed("H", "after")),
+        installs=(_installed("RSI-EDA", "before"), _installed("RSI-EDA", "after")),
         drc=BlockDrcEvidence(
             verification_id=verification_id,
             status="VERIFIED",
@@ -252,10 +252,10 @@ def test_dac_verified_binding(tmp_path: Path) -> None:
     assert costs["drc"].charged == 1 and costs["drc"].completed == 1
     assert costs["sanity"].charged == 1 and costs["sanity"].completed == 1
 
-    # A valid flag cannot make another installation evidence for H.
+    # A valid flag cannot make another installation evidence for RSI-EDA.
     for installs in (
-        (_installed("other", "before"), _installed("H", "after")),
-        (_installed("H", "after"),),
+        (_installed("other", "before"), _installed("RSI-EDA", "after")),
+        (_installed("RSI-EDA", "after"),),
     ):
         invalid = verify_block(parent, candidate, replace(context, installs=installs))
         assert invalid.status == "INVALID"
