@@ -161,10 +161,28 @@ text ::= "\"" [^"\\\x00-\x20] [^"\\\x00-\x1f]* "\""
 '''.strip()
 WIDE_GBNF = _STOP_RULES + r'''
 texts ::= text ("," text)*
-delta ::= "-"? [1-9] [0-9]*
+delta ::= "-"? magnitude
 basis ::= ")\\nverify()\",\"edit\":{\"target\":" target ",\"checkpoint\":" text ",\"parameters\":{"
 end ::= ":" text "},\"expected\":" text ",\"recheck\":[" texts "]},\"references\":[" texts? "],\"submit\":" ("true" | "false") "}"
 '''.rstrip()
+
+
+def _magnitude_rule(limit: int) -> str:
+    """Exactly the decimal integers from 1 to limit, without enumerating DBU values."""
+    digits = str(limit)
+    # Shorter integers are always in range. For equal lengths choose the first
+    # digit below the corresponding limit digit, or match the limit itself.
+    terms = ["[1-9]" + " [0-9]" * n for n in range(len(digits) - 1)]
+    for i, char in enumerate(digits):
+        low = 1 if i == 0 else 0
+        high = int(char) - 1
+        if high < low:
+            continue
+        prefix = f'"{digits[:i]}" ' if i else ""
+        digit = f'"{low}"' if low == high else f"[{low}-{high}]"
+        terms.append(prefix + digit + " [0-9]" * (len(digits) - i - 1))
+    terms.append(f'"{digits}"')
+    return "magnitude ::= " + " | ".join(terms)
 
 
 def _wide_grammar(shown: str) -> str:
@@ -188,13 +206,50 @@ def _wide_grammar(shown: str) -> str:
             prefix = '{"program":' + literal(call)[:-1]
             key = literal(role + ".delta")
             branches.append(f"{literal(prefix)} delta basis {literal(key)} end")
+    # Admitted tasks carry a bound. Older unbounded synthetic views omit it.
+    magnitude = "magnitude ::= [1-9] [0-9]*"
+    if "max_delta" in visible:
+        limit = visible["max_delta"]
+        if type(limit) is not int or limit <= 0:
+            return "root ::= stop\n" + _STOP_RULES
+        magnitude = _magnitude_rule(limit)
     if not targets or not branches:
         return "root ::= stop\n" + _STOP_RULES
     choices = " | ".join(literal(literal(t)) for t in targets)
-    return "\n".join(("root ::= stop | " + " | ".join(branches), WIDE_GBNF, "target ::= " + choices))
+    return "\n".join(("root ::= " + " | ".join([*branches, "stop"]), WIDE_GBNF,
+                      magnitude, "target ::= " + choices))
 
 
-WIDE_PROMPT = """You are the Actor for one Wide development task.
+WIDE_PROMPT = r"""You have one response and no follow-up call. Decide before writing. Return one JSON object.
+If a permitted edit has a measurable basis, propose it for simulated verification.
+If none is justified, use only the stop field. Name the specific missing evidence or unresolved
+risk and why it prevents a proposal in one short sentence. A stop never requests an edit.
+
+Choose one listed target. Use target_edge_facts and edge_index to identify which target edge
+belongs to which role. Check the contours, including closing edges, in top-level DBU.
+Compare the measurement with the rule. Compute a signed nonzero integer change within
+max_delta and bounds. Check protected objects, permissions and every placement of a shared
+source, including rotations and reflections. Never guess an owner or a hidden fact.
+A miss means only that no stored suggestion is currently available. Pending observations are
+unknown. Assess the local evidence independently. Diagnose the target from the visible geometry.
+
+Read connectivity.net_semantics. For mechanism (electrical), net names the electrical
+connection. For transfer (placement), net identifies a placement and polygon. Source
+identifies a shared definition. Use only declared components for transfer connectivity.
+Nonconductive roles cannot bridge components. Treat missing or unknown intent as unknown.
+Never infer intended connections from placement names, shared sources or contact.
+
+Use the object's role as the edit id. translate_x shifts the rectangle in x. move_left
+and move_right shift just the named x edge (choose either for move_edge). Use one literal
+edit call and then verify() to lock the draft. No other calls. Replace all placeholders.
+{"program":"edit('<role>', '<action>', <delta>)\nverify()","edit":{"target":"<exact target>","checkpoint":"<edge and measurement vs rule>","parameters":{"<role>.delta":"<signed change basis>"},"expected":"<effect>","recheck":["<affected relation>"]},"references":[],"submit":true}
+Keep each explanation short. Cite only visible experience IDs. Use [] when none apply.
+Set submit true to request a simulated submission or false to withhold that request.
+Both submit values still require verification and use one preview. No parent is changed.
+"""
+
+
+FLASH_TASK_PROMPT = """You are the Actor for one Wide development task.
 You have one response and no follow-up call. Return one JSON object only.
 Diagnose the target from the visible geometry of the parent. Compare the relevant edges with the
 rule in DBU and check the listed permissions, bounds, protected objects and affected placements.

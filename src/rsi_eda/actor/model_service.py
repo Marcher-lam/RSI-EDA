@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Literal
 
 from rsi_eda.actor.session import (
-    DEEPSEEK_ROUTE, WIDE_GBNF, WIDE_PROMPT, WIDE_ROUTE, Answer, Frozen, LateAnswer, Message,
+    DEEPSEEK_ROUTE, FLASH_TASK_PROMPT, WIDE_GBNF, WIDE_PROMPT, WIDE_ROUTE, Answer, Frozen, LateAnswer, Message,
     RejectedAnswer, Request, Session, redact_reply, unique_fields,
 )
 
@@ -62,7 +62,7 @@ class DeepSeekApproval(Approval):
 
 _FLASH_HOST = "api.deepseek.com"
 _FLASH_PATH = "/chat/completions"
-_FLASH_PROMPT = WIDE_PROMPT + """
+_FLASH_PROMPT = FLASH_TASK_PROMPT + """
 For a proposal use this JSON shape. Replace placeholders with your own evidence.
 {"program":"Python source","edit":{"target":"exact listed target","checkpoint":"measurement",
 "parameters":{"<role>.delta":"justification"},"expected":"effect","recheck":["relation"]},

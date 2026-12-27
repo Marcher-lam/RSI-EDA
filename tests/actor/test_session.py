@@ -1913,3 +1913,62 @@ def test_flash_cleanup_failure_after_valid_stop(fault: str, flash_stub: MagicMoc
     late = ask(other.session("run-1", "task-1"), shown, _flash_charge()[1])
     assert late.state == "not_started" and not other.started
     assert conn.request.call_count == 1 and "fixture-only" not in str((result.sealed(), late.sealed()))
+
+
+def test_local_decision_contract_is_actionable_without_an_answer() -> None:
+    from hashlib import sha256
+    from rsi_eda.actor.model_service import DeepSeekRoute, LocalRoute
+
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    example, _ = _wide_example()
+    request = route.request(example)
+    prompt = request.messages[0].content
+    assert prompt == route.frozen.prompt
+    assert request.messages[1].content == example
+    assert "target_edge_facts" in prompt and "max_delta" in prompt
+    assert "Both submit values still require verification" in prompt
+    assert '"program"' in prompt and '"submit"' in prompt and '"references"' in prompt
+    assert "stop" in prompt and "why it prevents a proposal" in prompt
+    assert '{"stop":' not in prompt and "island" not in prompt
+    assert len(prompt) < 2693  # Previous local prompt, identical decoding budget.
+    assert sha256(DeepSeekRoute(512).frozen.prompt.encode()).hexdigest() == (
+        "fed4341056f3e795a61afb2abc8b88fac8a1313fda52ddbab787f9ef0e38b176"
+    )
+
+
+@pytest.mark.parametrize("limit", [1, 9, 10, 19, 100, 307, 1002, 2147483647])
+def test_wide_grammar_enforces_the_visible_delta_limit(limit: int) -> None:
+    from rsi_eda.actor.model_service import LocalRoute
+
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    example, edit = _wide_example()
+    view = dict(json.loads(example), max_delta=limit)
+    req = route.request(json.dumps(view))
+    assert req.grammar
+    language = _wide_language(req.grammar)
+    assert language.fullmatch('{"stop":"edge owner is ambiguous"}')
+    boundaries = {199, 200, 299, 300, 306, 307, 308, 309, 310, 400, 999, 1000}
+    for value in {*range(-110, 111), *boundaries, *(-n for n in boundaries),
+                  limit, -limit, limit - 1, limit + 1, -limit - 1}:
+        proposed = edit.replace("-2", str(value))
+        assert bool(language.fullmatch(proposed)) == (0 < abs(value) <= limit), value
+    for malformed in ("+1", "00", "01", "-0", "1.0"):
+        assert not language.fullmatch(edit.replace("-2", malformed))
+    assert req.grammar != route.request(json.dumps(dict(view, max_delta=limit + 1))).grammar
+
+
+@pytest.mark.parametrize("missing", [
+    {"max_delta": 0}, {"max_delta": -1}, {"max_delta": True}, {"max_delta": None},
+    {"max_delta": 1.0}, {"max_delta": "2"}, {"targets": []}, {"objects": []},
+])
+def test_wide_no_legal_delta_or_target_preserves_only_stop(missing: dict[str, object]) -> None:
+    from rsi_eda.actor.model_service import LocalRoute
+
+    route = LocalRoute("fixture", "a" * 64, "b" * 64, 18082, 512, 19)
+    shown, edit = _wide_example()
+    request = route.request(json.dumps({**json.loads(shown), **missing}))
+    assert request.grammar
+    language = _wide_language(request.grammar)
+    assert language.fullmatch('{"stop":"No justified edit"}')
+    assert not language.fullmatch(edit)
+    assert not language.fullmatch('{"stop":"unsafe","submit":true}')
