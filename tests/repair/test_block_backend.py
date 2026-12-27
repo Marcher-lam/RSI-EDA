@@ -248,7 +248,7 @@ def _installation(
     klayout: str = "0.30.1",
 ) -> Installation:
     return Installation(
-        image_tag="drc-benchmark-repair:latest",
+        image_tag="h-dac26-test:latest",
         image_digest=digest,
         klayout_version=klayout,
         python_version="3.6.8",
@@ -258,7 +258,6 @@ def _installation(
             ("shapely", "1.8.5.post1"),
         ),
         benchmark_arg=str(assets.root),
-        fixed_install=str(assets.root),
         fixed_deck_sha256=assets.entries["deck"].sha256 or "",
         read_only=True,
         network_disabled=True,
@@ -326,7 +325,6 @@ def _installed(phase: str) -> InstallCheck:
         phase,
         True,
         (),
-        MappingProxyType({}),
         MappingProxyType({}),
         MappingProxyType({}),
     )
@@ -779,7 +777,7 @@ def test_backend_requires_both_routes_and_sanity_before_drc(tmp_path: Path) -> N
 
 def test_missing_before_or_foreign_install_does_not_authorize_render() -> None:
     assert block_backend.install_problem((_installed("after"),))
-    assert block_backend.install_problem((replace(_installed("before"), system="B"),))
+    assert block_backend.install_problem((replace(_installed("before"), system="other"),))
 
 
 def test_read_back_keeps_d10_identity_and_checks_fresh_bytes(tmp_path: Path) -> None:

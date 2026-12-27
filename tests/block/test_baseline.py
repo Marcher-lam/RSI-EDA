@@ -146,8 +146,8 @@ def test_dac_fallback_split() -> None:
         _request(
             "original_bytes",
             pair=(
-                FallbackPolicy("original_bytes", pair_id="p1", arm="A"),
-                FallbackPolicy("script_reexport", pair_id="p1", arm="B"),
+                FallbackPolicy("original_bytes", pair_id="p1", arm="continue_wide"),
+                FallbackPolicy("script_reexport", pair_id="p1", arm="paired_drs"),
             ),
         ),
         LaunchBudget(ledger, _charge("e-split", 1), check),
@@ -172,8 +172,8 @@ def test_dac_fallback_split() -> None:
         _request(
             "original_bytes",
             pair=(
-                FallbackPolicy("script_reexport", pair_id="p3", arm="A"),
-                FallbackPolicy("script_reexport", pair_id="p3", arm="B"),
+                FallbackPolicy("script_reexport", pair_id="p3", arm="continue_wide"),
+                FallbackPolicy("script_reexport", pair_id="p3", arm="paired_drs"),
             ),
         ),
         LaunchBudget(mismatched_ledger, _charge("e-mm", 1), mismatched_check),
@@ -190,8 +190,8 @@ def test_dac_fallback_split() -> None:
         _request(
             "script_reexport",
             pair=(
-                FallbackPolicy("script_reexport", pair_id="p2", arm="A"),
-                FallbackPolicy("script_reexport", pair_id="p2", arm="B"),
+                FallbackPolicy("script_reexport", pair_id="p2", arm="continue_wide"),
+                FallbackPolicy("script_reexport", pair_id="p2", arm="paired_drs"),
             ),
         ),
         LaunchBudget(

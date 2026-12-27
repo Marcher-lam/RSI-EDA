@@ -40,13 +40,13 @@
 | 09 | [M18 离线复核一次修复轨迹](10-pair/M18.md) |
 | 10 | [M99 交付单题修复与独立回退回归](10-pair/M99.md) |
 
-### DAC26 与 E0
+### H 的 DAC26 接入
 
 | 批次 | 这一批可以分别领取的 Story |
 |---|---|
 | 11 | [D01 清点 DAC26 官方输入](20-dac26/D01.md) |
 | 12 | [D02](20-dac26/D02.md)、[D03](20-dac26/D03.md)、[D08](20-dac26/D08.md)、[D09](20-dac26/D09.md) |
-| 13 | [D04 建立源图形与顶层位置的双向映射](20-dac26/D04.md)、[D13 创建独占输出并记录官方计时](20-dac26/D13.md)、[D16 驱动只读 B 重放固定动作](20-dac26/D16.md) |
+| 13 | [D04 建立源图形与顶层位置的双向映射](20-dac26/D04.md)、[D13 创建独占输出并记录官方计时](20-dac26/D13.md) |
 | 14 | [D05 按官方限制核准 Block 动作](20-dac26/D05.md)、[D07 核对路由分区和指定连接](20-dac26/D07.md) |
 | 15 | [D06 从授权草稿生成脚本并核对 GDS](20-dac26/D06.md) |
 | 16 | [D10 把同一 Block 候选的正式证据交给 G2](20-dac26/D10.md) |
@@ -54,7 +54,7 @@
 | 18 | [D12 绑定当次起点和无改善回退策略](20-dac26/D12.md) |
 | 19 | [D14 按接受事件封存唯一交付](20-dac26/D14.md) |
 | 20 | [D15 隔离官方评分与独立复评分](20-dac26/D15.md) |
-| 21 | [D99 以真实 B 和 H 完成 E0 接口校准](20-dac26/D99.md) |
+| 21 | 复核 [H 的 DAC26 接入证据](20-dac26/README.md#环节验收)，再放行下游 |
 
 ### 修复、文字经验、Wide 及评测准备
 
@@ -66,7 +66,7 @@
 | 25 | [R06](30-repair/R06.md)、[L11](31-memory/L11.md)、[L13](31-memory/L13.md)、[L18](31-memory/L18.md)、[E03](50-evaluation/E03.md) |
 | 26 | [R09](30-repair/R09.md)、[L12](31-memory/L12.md)、[L19](31-memory/L19.md)、[E04](50-evaluation/E04.md) |
 | 27 | [R11](30-repair/R11.md)、[L14](31-memory/L14.md)、[L20](31-memory/L20.md)、[L23](31-memory/L23.md)、[W16](32-wide/W16.md)、[W17](32-wide/W17.md)、[E05](50-evaluation/E05.md)、[E09](50-evaluation/E09.md) |
-| 28 | [R99](30-repair/R99.md)、[L15](31-memory/L15.md)、[L21](31-memory/L21.md)、[L24](31-memory/L24.md)、[E06](50-evaluation/E06.md)、[E08](50-evaluation/E08.md)、[E10](50-evaluation/E10.md) |
+| 28 | [R99](30-repair/R99.md)、[L15](31-memory/L15.md)、[L21](31-memory/L21.md)、[L24](31-memory/L24.md)、[E08](50-evaluation/E08.md)、[E10](50-evaluation/E10.md) |
 | 29 | [L16 按生效链恢复中断请求](31-memory/L16.md)、[L25 按预算返回稳定的目标检索结果](31-memory/L25.md)、[W07 接收并审核 Explore 选题提案](32-wide/W07.md) |
 | 30 | [L99 结算单题文字经验并离线复核](31-memory/L99.md)、[W08 按覆盖缺口分配批次名额](32-wide/W08.md) |
 | 31 | [W00 在修复循环接入只读文字检索](32-wide/W00.md)、[W09 按初检结果决定重出或技术重试](32-wide/W09.md) |
@@ -90,9 +90,9 @@
 | 44 | [P08 将封存实验交给 G3 并等待结算](40-drs/P08.md) |
 | 45 | [P09 用独立题核验修订的命中与排除](40-drs/P09.md) |
 | 46 | [P99 用真实配对证明修法边界与修订效果](40-drs/P99.md) |
-| 47 | [E11 从共同前缀分出两条等额学习路线](50-evaluation/E11.md)、[E14 准备两套原生学习输入及成本凭据](50-evaluation/E14.md) |
-| 48 | [E12 执行 E1 原生系统配对比较](50-evaluation/E12.md)、[E13 执行 E2 纯文字路线配对比较](50-evaluation/E13.md) |
-| 49 | [E99 独立复核 E1 与 E2 并发布分项报告](50-evaluation/E99.md) |
+| 47 | [E11 从共同前缀分出两条等额学习路线](50-evaluation/E11.md) |
+| 48 | [E13 执行 E2 纯文字路线配对比较](50-evaluation/E13.md) |
+| 49 | [E99 独立复核 H 的 E2 结果并发布分项报告](50-evaluation/E99.md) |
 
 ### 可选扩展
 

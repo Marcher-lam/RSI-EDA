@@ -7,7 +7,7 @@ from typing import Literal
 
 from rsi_eda.block.assets import AssetSet
 from rsi_eda.block.connectivity import Extraction, RouteCheck
-from rsi_eda.block.environment import InstallCheck
+from rsi_eda.block.environment import InstallCheck, install_problem
 from rsi_eda.block.materialize import BlockCandidate
 from rsi_eda.block.normalize import OfficialReport
 from rsi_eda.block.sanity import SanityCheck
@@ -209,7 +209,7 @@ def verify_block(
         return finish("INVALID", "official report changed")
     if deck_entry is None or _digest(str(deck_entry.path)) != deck_sha:
         return finish("INVALID", "deck changed")
-    if not context.installs or any(not item.valid for item in context.installs):
+    if install_problem(context.installs):
         return finish("INVALID", "install check invalid")
     if drc.status != "VERIFIED":
         return finish("UNVERIFIED", f"drc unverified: {drc.reason}")

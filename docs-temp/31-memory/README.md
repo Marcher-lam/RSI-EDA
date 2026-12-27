@@ -12,13 +12,13 @@
 
 | Story | 单卡交付 | 先完成 | 建议模块 |
 |---|---|---|---|
-| [L01](L01.md) | 校验文字经验修订 | [D99](../20-dac26/D99.md) | `src/rsi_eda/memory/revision.py` |
-| [L02](L02.md) | 筛选可用于学习的封存来源 | [D99](../20-dac26/D99.md) | `src/rsi_eda/memory/eligibility.py` |
+| [L01](L01.md) | 校验文字经验修订 | [D15](../20-dac26/D15.md) | `src/rsi_eda/memory/revision.py` |
+| [L02](L02.md) | 筛选可用于学习的封存来源 | [D15](../20-dac26/D15.md) | `src/rsi_eda/memory/eligibility.py` |
 | [L03](L03.md) | 从单题记录生成 Learn 提案 | [L01](../31-memory/L01.md)、[L02](../31-memory/L02.md) | `src/rsi_eda/memory/learn.py` |
 | [L04](L04.md) | 核实提案逐项引用的证据 | [L02](../31-memory/L02.md) | `src/rsi_eda/memory/evidence.py` |
 | [L05](L05.md) | 裁定 G3 允许的结论范围 | [L03](../31-memory/L03.md)、[L04](../31-memory/L04.md) | `src/rsi_eda/memory/g3.py` |
 | [L06](L06.md) | 固定初始请求的幂等身份 | [L03](../31-memory/L03.md)、[L04](../31-memory/L04.md) | `src/rsi_eda/memory/request.py` |
-| [L07](L07.md) | 保护不可变对象的落盘路径 | [D99](../20-dac26/D99.md) | `src/rsi_eda/memory/objects.py` |
+| [L07](L07.md) | 保护不可变对象的落盘路径 | [D15](../20-dac26/D15.md) | `src/rsi_eda/memory/objects.py` |
 | [L08](L08.md) | 核验完整快照清单 | [L01](../31-memory/L01.md)、[L07](../31-memory/L07.md) | `src/rsi_eda/memory/snapshot.py` |
 | [L09](L09.md) | 核验当前指针和提交历史 | [L08](../31-memory/L08.md) | `src/rsi_eda/memory/history.py` |
 | [L10](L10.md) | 限制首版库的唯一写入者 | [L07](../31-memory/L07.md) | `src/rsi_eda/memory/writer.py` |
