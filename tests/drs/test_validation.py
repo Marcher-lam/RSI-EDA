@@ -239,3 +239,30 @@ def test_rejected_development_attempts_still_count_as_contacts(tmp_path: Path) -
     assert not materials
     assert {s.input_digest for s in attempts} <= touched
     assert {p.seed.purpose for p in plan.selected} <= touched
+
+
+def test_validation_obeys_full_edit_window_and_grid(tmp_path: Path) -> None:
+    from rsi_eda.core.geometry import Rect
+
+    old, exp, store, policy, rev = world(tmp_path)
+    new = next_binding(settle_experiment(old, exp, store, policy, rev), store, policy, exp)
+    assert new
+    hold, excluded = cases()
+    original = hold.material.scene
+    # The translated right rectangle is (17, 0)-(37, 10). Touching a bound is legal.
+    for scene, allowed in (
+        (replace(original, bounds=Rect(0, 1, 64, 10)), False),
+        (replace(original, bounds=Rect(18, 0, 64, 10)), False),
+        (replace(original, bounds=Rect(0, 0, 64, 9)), False),
+        (replace(original, edit_step=3), False),
+        (replace(original, bounds=Rect(17, 0, 37, 10)), True),
+    ):
+        parent = canonical_digest(scene)
+        report = canonical_digest(("accepted", parent))
+        source = replace(hold.material.source, material_digest=parent)
+        case = replace(hold, material=replace(hold.material, source=source, scene=scene, input_digest=parent),
+                       facts=replace(hold.facts, parent_digest=parent, report_digest=report),
+                       target=replace(hold.target, parent_digest=parent, report_digest=report))
+        result = check_scope(old, new, (case, excluded), exp, BASE)
+        assert result.passed is allowed
+        assert bool(result.rows[0].reason) is not allowed

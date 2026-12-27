@@ -16,7 +16,7 @@ from rsi_eda.memory.retrieval import Retrieval, retrieve
 from rsi_eda.memory.eligibility import SealedSource
 from rsi_eda.memory.request import canonical_digest
 from rsi_eda.memory.revision import Match, Observation
-from rsi_eda.synthetic.pair import Incidental
+from rsi_eda.synthetic.pair import Grid, Incidental
 from rsi_eda.synthetic.signature import GridPolicy
 from rsi_eda.wide.catalog import Provenance
 from rsi_eda.wide.coverage import read_proof
@@ -164,11 +164,21 @@ def _observed(case: Independent, plan: PairPlan, baseline: Baseline) -> bool:
     goal = scene.goals[0]
     margin = case.facts.values.get("margin")
     delta = plan.design.delta
+    area = scene.bounds
+    bounds = box(metal)
+    translated = Rect(bounds.x0 + delta, bounds.y0, bounds.x1 + delta, bounds.y1)
+    grid = Grid(dbu_pm=scene.dbu_pm, step=scene.edit_step, origin_x=0, origin_y=0, rounding="exact")
+    try:
+        grid.validate()
+        grid.check_rect(metal.role, translated)
+    except ValueError:
+        return False
     return (not metal.protected and "translate_x" in metal.actions
             and scene.edit_step > 0 and delta % scene.edit_step == 0
             and scene.max_delta is not None and scene.max_delta >= delta
             and scene.max_actions is not None and scene.max_actions >= 1
-            and scene.bounds is not None and box(metal).x1 + delta <= scene.bounds.x1
+            and area is not None and area.x0 <= translated.x0 < translated.x1 <= area.x1
+            and area.y0 <= translated.y0 < translated.y1 <= area.y1
             and not any(f.path or f is not metal and f.source == metal.source for f in scene.features)
             and goal.relation == "spacing" and (goal.layer, goal.datatype) == (1, 0)
             and case.material.input_digest == parent == target.parent_digest
