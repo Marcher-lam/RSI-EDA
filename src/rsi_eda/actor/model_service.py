@@ -1,4 +1,4 @@
-"""Single-use Wide chat with distinct loopback and external approval scopes."""
+"""Single-use Wide model requests with distinct loopback and external approval scopes."""
 import http.client
 import json
 import re
@@ -8,12 +8,164 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
-from typing import Literal
+from typing import Literal, NoReturn
 
 from rsi_eda.actor.session import (
-    DEEPSEEK_ROUTE, FLASH_TASK_PROMPT, WIDE_GBNF, WIDE_PROMPT, WIDE_ROUTE, Answer, Frozen, LateAnswer, Message,
-    RejectedAnswer, Request, Session, redact_reply, unique_fields,
+    DEEPSEEK_ROUTE, FLASH_TASK_PROMPT, LMSTUDIO_PROMPT, LMSTUDIO_ROUTE, WIDE_GBNF, WIDE_PROMPT, WIDE_ROUTE,
+    Answer, Frozen, LateAnswer, Message, RejectedAnswer, Request, Session, lmstudio_format,
+    redact_reply, unique_fields,
 )
+
+
+LMSTUDIO_MODEL = "qwen3.5-9b-mlx"
+LMSTUDIO_PORT = 1234
+LMSTUDIO_PATH = "/v1/completions"
+LMSTUDIO_ENDPOINT = f"http://127.0.0.1:{LMSTUDIO_PORT}{LMSTUDIO_PATH}"
+LMSTUDIO_CONTEXT = 8192
+LMSTUDIO_STOP = "<|im_end|>"
+_TEMPLATE_CONTROL = re.compile(r"<\||\|>|</?(?:think|tool_call|tool_response)>")
+
+
+def read_lmstudio(response: http.client.HTTPResponse, capture: Callable[[bytes], None]) -> bytes:
+    """Bound and validate the complete local HTTP frame before accepting any message."""
+    def require(ok: bool, message: str) -> None:
+        if not ok:
+            raise ValueError(message)
+
+    lengths = response.headers.get_all("Content-Length", [])
+    encodings = response.headers.get_all("Transfer-Encoding", [])
+    if encodings:
+        require(not lengths and len(encodings) == 1 and encodings[0].lower() == "chunked"
+                and response.chunked, "ambiguous HTTP framing")
+        # CPython tolerates EOF after a zero chunk and ignores the delimiter after
+        # data chunks. The frozen local server needs neither extensions nor trailers.
+        stream = response.fp
+        if stream is None:
+            raise ValueError("missing chunk stream")
+        received = bytearray()
+        try:
+            while True:
+                line = stream.readline(19)
+                require(re.fullmatch(rb"[0-9a-fA-F]{1,16}\r\n", line) is not None,
+                        "bad chunk header")
+                count = int(line[:-2], 16)
+                require(count <= 262144 - len(received), "overlong chunks")
+                if not count:
+                    require(stream.read(2) == b"\r\n", "missing chunk terminator")
+                    return bytes(received)
+                block = stream.read(count)
+                received.extend(block)
+                require(len(block) == count and stream.read(2) == b"\r\n",
+                        "short or malformed chunk")
+        finally:
+            capture(bytes(received))
+    require(len(lengths) == 1 and lengths[0].isascii() and lengths[0].isdigit(),
+            "missing or conflicting length")
+    size = int(lengths[0])
+    require(0 <= size == response.length, "invalid response size")
+    raw = response.read(min(size, 262145))
+    capture(raw)
+    if len(raw) != size or response.length != 0:
+        raise ValueError("incomplete or oversized response")
+    require(0 < size <= 262144, "invalid response size")
+    return raw
+
+
+
+def _check_lmstudio_limit(max_output_tokens: int) -> None:
+    if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 4096:
+        raise ValueError("invalid LM Studio token limit")
+
+
+def _lmstudio_options(max_output_tokens: int) -> dict[str, object]:
+    _check_lmstudio_limit(max_output_tokens)
+    return {"model": LMSTUDIO_MODEL, "temperature": 0, "max_tokens": max_output_tokens, "stream": False}
+
+
+def lmstudio_prompt(system_prompt: str, input_text: str) -> str:
+    """Render the local Qwen template with the assistant's thinking block closed."""
+    for text in (system_prompt, input_text):
+        if type(text) is not str or not text.strip() or _TEMPLATE_CONTROL.search(text):
+            raise ValueError("invalid LM Studio prompt text")
+    return (f"<|im_start|>system\n{system_prompt}{LMSTUDIO_STOP}\n"
+            f"<|im_start|>user\n{input_text}{LMSTUDIO_STOP}\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+def lmstudio_payload(system_prompt: str, input_text: str, max_output_tokens: int) -> dict[str, object]:
+    """The complete stateless request shared by Wide, Explore and preflight."""
+    payload = {**_lmstudio_options(max_output_tokens), "prompt": lmstudio_prompt(system_prompt, input_text),
+               "stop": [LMSTUDIO_STOP]}
+    response_format = lmstudio_format(system_prompt, input_text)
+    if response_format:
+        payload["response_format"] = response_format
+    return payload
+
+
+def lmstudio_body(system_prompt: str, input_text: str, max_output_tokens: int) -> bytes:
+    payload = lmstudio_payload(system_prompt, input_text, max_output_tokens)
+    return json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+
+
+class _LMStudioUsageError(RejectedAnswer):
+    """Distinguish a usage rejection from a malformed message in the receipt."""
+
+
+def _invalid_constant(value: str) -> NoReturn:
+    raise ValueError("invalid JSON number")
+
+
+def _lmstudio_envelope(raw: bytes) -> tuple[dict[str, object], dict[str, int]]:
+    try:
+        data = json.loads(raw.decode(), object_pairs_hook=unique_fields, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError):
+        raise RejectedAnswer("invalid LM Studio envelope", {}) from None
+    if not isinstance(data, dict):
+        raise RejectedAnswer("invalid LM Studio envelope", {})
+    counts = data.get("usage")
+    fields = ("prompt_tokens", "completion_tokens", "total_tokens")
+    if (not isinstance(counts, dict)
+            or not all(type(counts.get(k)) is int and counts[k] >= 0 for k in fields)
+            or counts["total_tokens"] != counts["prompt_tokens"] + counts["completion_tokens"]):
+        raise _LMStudioUsageError("missing or inconsistent LM Studio usage", {})
+    return data, {k: counts[k] for k in fields}
+
+
+def lmstudio_usage(raw: bytes) -> dict[str, int]:
+    """Recover only measured counts from a failed transmission or rejected message."""
+    try:
+        _, usage = _lmstudio_envelope(raw)
+    except RejectedAnswer as failure:
+        return dict(failure.usage)
+    return usage
+
+
+def parse_lmstudio(raw: bytes, max_output_tokens: int, *, actor: bool = False) -> Answer:
+    """Require one complete JSON text. Only validated provider usage survives rejection."""
+    _check_lmstudio_limit(max_output_tokens)
+    data, usage = _lmstudio_envelope(raw)
+    choices = data.get("choices")
+    if (len(raw) > 262144 or set(data) - {"model", "object", "choices", "usage", "id", "created", "stats"}
+            or data.get("model") != LMSTUDIO_MODEL or data.get("object") != "text_completion"
+            or not isinstance(choices, list) or len(choices) != 1):
+        raise RejectedAnswer("unexpected LM Studio response", usage)
+    choice = choices[0]
+    if (not isinstance(choice, dict) or set(choice) != {"index", "text", "logprobs", "finish_reason"}
+            or type(choice["index"]) is not int or choice["index"] != 0 or choice["logprobs"] is not None
+            or choice["finish_reason"] != "stop" or type(choice["text"]) is not str):
+        raise RejectedAnswer("invalid or truncated LM Studio completion", usage)
+    if (not 0 < usage["completion_tokens"] <= max_output_tokens
+            or not 0 < usage["prompt_tokens"] <= LMSTUDIO_CONTEXT - max_output_tokens):
+        raise _LMStudioUsageError("LM Studio count outside budget", usage)
+    content = choice["text"]
+    try:
+        content.encode()
+        decoded = json.loads(content, object_pairs_hook=unique_fields, parse_constant=_invalid_constant)
+        if not isinstance(decoded, (dict, list)) or (actor and not isinstance(decoded, dict)):
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise RejectedAnswer("invalid LM Studio JSON message", usage) from None
+    return Answer(raw=content, usage=usage)
 
 
 @dataclass(frozen=True)
@@ -23,26 +175,41 @@ class LocalRoute:
     server_sha256: str
     port: int
     max_tokens: int
-    seed: int
+    seed: int | None = None
+    protocol: Literal["gbnf", "lmstudio"] = "gbnf"
 
     def __post_init__(self) -> None:
         if (not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", self.model)
                 or not all(re.fullmatch("[0-9a-f]{64}", d) for d in (self.weights_sha256, self.server_sha256))
                 or type(self.port) is not int or not 1024 <= self.port <= 65535
-                or type(self.max_tokens) is not int or not 1 <= self.max_tokens <= 4096
-                or type(self.seed) is not int or not 0 <= self.seed < 2**31):
+                or type(self.max_tokens) is not int or not 1 <= self.max_tokens <= 4096):
+            raise ValueError("invalid local model route")
+        if self.protocol == "lmstudio":
+            if self.model != LMSTUDIO_MODEL or self.port != LMSTUDIO_PORT or self.seed is not None:
+                raise ValueError("invalid LM Studio route")
+        elif self.protocol != "gbnf" or type(self.seed) is not int or not 0 <= self.seed < 2**31:
             raise ValueError("invalid local model route")
 
     @property
     def frozen(self) -> Frozen:
+        if self.protocol == "lmstudio":
+            return Frozen(route=LMSTUDIO_ROUTE, prompt=LMSTUDIO_PROMPT, parameters={
+                **_lmstudio_options(self.max_tokens), "weights_sha256": self.weights_sha256,
+                "server_sha256": self.server_sha256, "endpoint": LMSTUDIO_ENDPOINT,
+                "context": LMSTUDIO_CONTEXT, "retention": "local-only", "stop": (LMSTUDIO_STOP,),
+                "template": "qwen3.5-no-thinking", "response_policy": "wide-edit-or-stop-v1",
+            })
+        # Keep existing GBNF approval and replay identities byte-for-byte stable.
+        settings = asdict(self)
+        del settings["protocol"]
         return Frozen(route=WIDE_ROUTE, prompt=WIDE_PROMPT, parameters={
             "grammar_rules": WIDE_GBNF,
-            **asdict(self), "temperature": 0, "stream": False, "retention": "local-only",
+            **settings, "temperature": 0, "stream": False, "retention": "local-only",
         })
 
     def request(self, visible: str) -> Request:
         return self.frozen.request((
-            Message(role="system", content=WIDE_PROMPT), Message(role="user", content=visible),
+            Message(role="system", content=self.frozen.prompt), Message(role="user", content=visible),
         ), "act")
 
 
@@ -227,31 +394,37 @@ class _ChatService:
     def _launch(self, request: Request, started_at: float, deadline: float) -> Callable[[], Answer]:
         route, approval = self.route, self.approval
         provider = "DeepSeek" if isinstance(route, DeepSeekRoute) else "local"
+        lmstudio = isinstance(route, LocalRoute) and route.protocol == "lmstudio"
         shown = request.messages[-1].content
-        if ((isinstance(route, LocalRoute) and not request.grammar)
+        if ((isinstance(route, LocalRoute) and not lmstudio and not request.grammar)
                 or request.digest != approval.request_digest or request != route.request(shown)
                 or approval.manifest != approval.user or approval.manifest != approval.s0
                 or not re.fullmatch("[0-9a-f]{64}", approval.manifest)):
             raise ValueError(f"unapproved {provider} request")
         external = isinstance(route, DeepSeekRoute)
         request.check_wide_secrets((self._secret,) if self._secret else (), external=external)
-        visible = json.loads(shown)
-        if (not self._task or visible.get("mode") != "wide" or visible.get("task_id") != self._task):
+        visible = json.loads(shown, object_pairs_hook=unique_fields) if lmstudio else json.loads(shown)
+        if (not self._task or not isinstance(visible, dict)
+                or visible.get("mode") != "wide" or visible.get("task_id") != self._task):
             raise ValueError(f"wrong {provider} task")
         with self._guard:
             if self._used:
                 raise ValueError("already consumed")
             self._used = True
-        if isinstance(route, DeepSeekRoute):
-            options = route.options
-            for name in ("thinking", "response_format"):
-                options[name] = {"type": options[name]}
-            path = _FLASH_PATH
+        if lmstudio:
+            path = LMSTUDIO_PATH
+            body = lmstudio_body(request.messages[0].content, shown, route.max_tokens)
         else:
-            options = {"grammar": request.grammar, "model": route.model, "temperature": 0,
-                       "seed": route.seed, "max_tokens": route.max_tokens, "stream": False}
-            path = "/v1/chat/completions"
-        body = json.dumps({**options, "messages": [asdict(m) for m in request.messages]}).encode()
+            if isinstance(route, DeepSeekRoute):
+                options = route.options
+                for name in ("thinking", "response_format"):
+                    options[name] = {"type": options[name]}
+                path = _FLASH_PATH
+            else:
+                options = {"grammar": request.grammar, "model": route.model, "temperature": 0,
+                           "seed": route.seed, "max_tokens": route.max_tokens, "stream": False}
+                path = "/v1/chat/completions"
+            body = json.dumps({**options, "messages": [asdict(m) for m in request.messages]}).encode()
 
         cleanup_failed = False
 
@@ -289,6 +462,8 @@ class _ChatService:
                 _connect_until(conn, deadline, self._gate.fail)
             else:
                 conn = http.client.HTTPConnection("127.0.0.1", route.port, timeout=remaining)
+                if lmstudio:
+                    conn.auto_open = 0  # Never reconnect implicitly while writing an approved POST.
                 conn.connect()
             if not conn.sock or time.monotonic() >= deadline:
                 raise TimeoutError("connection deadline")
@@ -358,14 +533,21 @@ class _ChatService:
                     if status != 200:
                         self._gate.fail()
                         stage = "http"
+                        if lmstudio:
+                            read_lmstudio(response, self._capture_lmstudio)
                         raise ValueError(f"{provider} service rejected request")
                     expected = response.length
-                    raw = response.read(262145)
+                    raw = (read_lmstudio(response, self._capture_lmstudio)
+                           if lmstudio else response.read(262145))
                     # Bounded HTTPResponse.read may silently return a short prefix at EOF.
                     if isinstance(expected, int) and len(raw) < min(expected, 262145):
+                        if lmstudio:
+                            self.usage = lmstudio_usage(raw)
                         raise ConnectionError(f"incomplete {provider} response")
                     stage = "protocol"
                     if len(raw) > 262144:
+                        if lmstudio:
+                            self.usage = lmstudio_usage(raw)
                         raise ValueError("oversized response")
                     result = self._parse(raw)
                     if result is None:
@@ -394,7 +576,21 @@ class _ChatService:
                     close(conn.close)
         return wait
 
+    def _capture_lmstudio(self, raw: bytes) -> None:
+        self.usage = lmstudio_usage(raw)
+
     def _parse(self, raw: bytes) -> Answer | None:
+        if isinstance(self.route, LocalRoute) and self.route.protocol == "lmstudio":
+            try:
+                answer = parse_lmstudio(raw, self.route.max_tokens, actor=True)
+            except RejectedAnswer as failure:
+                self.usage = dict(failure.usage)
+                if isinstance(failure, _LMStudioUsageError):
+                    return None
+                raise
+            self.usage = dict(answer.usage)
+            self.received = answer.raw
+            return answer
         data = json.loads(raw, object_pairs_hook=unique_fields)
         counts = data.get("usage")
         fields = ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -433,6 +629,8 @@ class LocalService(_ChatService):
     def __init__(self, route: LocalRoute, approval: Approval, *, secret: str = "") -> None:
         if type(route) is not LocalRoute or type(approval) is not Approval:
             raise ValueError("local route and approvals required")
+        if route.protocol == "lmstudio" and secret != "":
+            raise ValueError("LM Studio does not accept credentials")
         super().__init__(route, approval, secret=secret)
 
 

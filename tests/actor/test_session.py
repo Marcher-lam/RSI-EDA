@@ -1972,3 +1972,88 @@ def test_wide_no_legal_delta_or_target_preserves_only_stop(missing: dict[str, ob
     assert language.fullmatch('{"stop":"No justified edit"}')
     assert not language.fullmatch(edit)
     assert not language.fullmatch('{"stop":"unsafe","submit":true}')
+
+
+def test_native_endpoint_decision_preserves_stop_and_failed_usage() -> None:
+    from rsi_eda.actor import session as api
+
+    shown = json.dumps({
+        "targets": ["space@pair"], "max_delta": 7,
+        "objects": [{"role": "tail", "protected": False, "actions": ["translate_x"]}],
+        "endpoint_constraints": {"status": "known", "by_role": {"tail": [[20, 4]]},
+                                 "delta_bounds": {"tail": {"translate_x": [-2, 3]}}},
+    })
+    edit = {"program": "edit('tail', 'translate_x', 3)\nverify()",
+            "edit": {"target": "space@pair", "checkpoint": "gap 3 below 6",
+                     "parameters": {"tail.delta": "6 minus 3"}, "expected": "gap 6",
+                     "recheck": ["spacing"]}, "references": [], "submit": True}
+    raw = json.dumps(edit)
+    for i, reply in enumerate([raw.replace(", 3)", ", 4)"), raw.replace(", 3)", ", -3)"),
+                               raw.replace(", 3)", ", 0)"), raw.replace("tail.delta", "wrong"),
+                               raw.replace("space@pair", "another"), raw.replace("translate_x", "move_left"),
+                               raw.replace("verify()", "reset()"), raw.replace("true", "true, \"submit\":false"),
+                               json.dumps({"stop": "x" * 3000}),
+                               json.dumps(dict(edit, references=["unseen"])), raw, '{"stop":"blocked"}']):
+        agent = Session(Scripted(reply), "loopback-lmstudio-v1", api.LMSTUDIO_PROMPT)
+        result = ask(agent, shown, _budget("native")[0])
+        assert dict(result.usage) == {"tokens": len(reply)}
+        if i < 10:
+            assert result.outcome == "FAILED" and result.state == "failed"
+            assert not result.decision and not agent.recording
+        else:
+            assert result.decision and result.decision.kind == ("edit" if i == 10 else "stop")
+    assert api.LMSTUDIO_ROUTE == "loopback-lmstudio-v1"
+    assert "delta_bounds" in api.LMSTUDIO_PROMPT and "endpoint_constraints" in api.LMSTUDIO_PROMPT
+
+
+def test_studio_schema_uses_only_public_bounds_and_keeps_stop() -> None:
+    from rsi_eda.actor import session as api
+    from rsi_eda.actor.model_service import lmstudio_payload
+
+    view = {"mode": "wide", "targets": ["R@P"], "max_delta": 3,
+            "objects": [{"role": "rail", "actions": ["translate_x"], "protected": False}],
+            "endpoint_constraints": {"status": "known", "delta_bounds": {
+                "rail": {"translate_x": [-2, 1]}}}}
+    payload = lmstudio_payload(api.LMSTUDIO_PROMPT, json.dumps(view), 512)
+    schema = cast(dict[str, Any], payload["response_format"])["json_schema"]["schema"]
+    edit, stop = schema["anyOf"]
+    assert stop["required"] == ["stop"] and stop["additionalProperties"] is False
+    assert set(edit["properties"]["program"]["enum"]) == {
+        f"edit('rail', 'translate_x', {n})\nverify()" for n in (-2, -1, 1)}
+    assert edit["properties"]["edit"]["properties"]["target"]["enum"] == ["R@P"]
+    view["endpoint_constraints"] = {"status": "unknown", "delta_bounds": {}}
+    payload = lmstudio_payload(api.LMSTUDIO_PROMPT, json.dumps(view), 512)
+    assert cast(dict[str, Any], payload["response_format"])["json_schema"]["schema"] == stop
+
+
+def test_studio_opening_direction_keeps_magnitude_choice_and_stop() -> None:
+    from rsi_eda.actor import session as api
+    from rsi_eda.actor.model_service import lmstudio_payload
+
+    objects = [{"role": name, "protected": False, "source": name,
+                "points": [[x, 1], [x+10, 1], [x+10, 6], [x, 6]],
+                "actions": ["translate_x", "move_edge"]} for name, x in (("lo", 0), ("hi", 13))]
+    bound = {"translate_x": [-5, 5], "move_left": [-5, 5], "move_right": [-5, 5]}
+    shown = json.dumps({
+        "mode": "wide", "targets": ["R@pair"], "objects": objects, "max_delta": 5,
+        "endpoint_constraints": {"status": "known", "delta_bounds": {"lo": bound, "hi": bound}},
+        "target_edge_facts": [{"target": "R@pair", "x_spacing_dbu": {
+            "left_x": 10, "right_x": 13, "left_role": "lo", "right_role": "hi", "measured": 3,
+            "minimum": 6}}]})
+    payload = lmstudio_payload(api.LMSTUDIO_PROMPT, shown, 512)
+    schema = cast(dict[str, Any], payload["response_format"])["json_schema"]["schema"]
+    left, right, stop = schema["anyOf"]
+    assert stop["required"] == ["stop"]
+    for branch, role, side, sign in ((left, "lo", "move_right", -1), (right, "hi", "move_left", 1)):
+        # Keep insufficient, exact and excessive steps. Never choose a solution.
+        assert set(branch["properties"]["program"]["enum"]) == {
+            f"edit({role!r}, {action!r}, {sign * d})\nverify()"
+            for action in (side, "translate_x") for d in range(1, 6)}
+        assert branch["properties"]["submit"] == {"type": "boolean"}
+    closing = json.dumps({"program": "edit('lo', 'translate_x', 1)\nverify()",
+                          "edit": {"target": "R@pair", "checkpoint": "gap 3",
+                                   "parameters": {"lo.delta": "step"}, "expected": "change",
+                                   "recheck": ["gap"]}, "references": [], "submit": False})
+    decision = ask(Session(Scripted(closing), api.LMSTUDIO_ROUTE, api.LMSTUDIO_PROMPT),
+                   shown, _budget("closing")[0])
+    assert decision.outcome == "FAILED" and decision.usage["tokens"] == len(closing)

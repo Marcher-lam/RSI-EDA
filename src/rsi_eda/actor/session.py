@@ -150,6 +150,7 @@ is gone, when nothing new can be learned, or when the task is out of budget.
 Never state a fact you did not read.
 """
 
+LMSTUDIO_ROUTE = "loopback-lmstudio-v1"
 WIDE_ROUTE = "loopback-chat-gbnf-v1"
 DEEPSEEK_ROUTE = "deepseek-openai-json-v1"
 
@@ -247,6 +248,113 @@ Keep each explanation short. Cite only visible experience IDs. Use [] when none 
 Set submit true to request a simulated submission or false to withhold that request.
 Both submit values still require verification and use one preview. No parent is changed.
 """
+
+
+LMSTUDIO_PROMPT = r"""You repair one layout spacing violation. Return only one compact JSON object.
+Measure the target gap in DBU. Use x_spacing_dbu in target_edge_facts, check edge_index and the
+actual contours. When the measured gap is less than the minimum, the two shapes are too close.
+To increase spacing, the right_role must go RIGHT (positive delta), or the left_role must go LEFT
+(negative delta). The smallest sufficient magnitude is minimum minus measured. A change toward the
+other shape makes spacing worse. Recalculate the resulting gap before deciding.
+Use only allowed actions. translate_x shifts the rectangle, move_left changes its left x edge,
+move_right its right x edge. Check max_delta, bounds, protected objects and all rotated or mirrored
+placements of a shared source. In endpoint_constraints each role must retain its by_role anchors.
+delta_bounds gives inclusive signed limits for each role and action. Zero is invalid.
+For electrical nets the label indicates connectivity. For placement nets use only declared
+components. Nonconductive roles cannot bridge components. Do not guess hidden checks or use
+missing experience as evidence.
+
+If the maximum allowed change cannot cover the shortage, stop. Do not submit partial repairs.
+A miss means only that no stored suggestion is currently available. Pending observations are unknown.
+Assess the local evidence independently. Diagnose the target from the visible geometry and permissions.
+If a legal edit is justified, provide one edit and verify(). Copy the exact target. Explain the
+measurement and signed change briefly in strings. Cite only visible experience IDs.
+{"program":"edit('<role>', '<action>', <integer>)\nverify()","edit":{"target":"<target>","checkpoint":"<gap vs minimum>","parameters":{"<role>.delta":"<arithmetic>"},"expected":"<new gap>","recheck":["spacing","endpoints"]},"references":[],"submit":true}
+Choose submit true for simulated judgment or false to withhold it. Both submit values still require verification.
+If endpoints are unknown or no edit is justified, use only the stop field. State the specific risk
+and why it prevents a proposal. A stop never requests an edit.
+"""
+
+
+def _opening_direction(view: dict[str, object], role: str, action: str) -> int | None:
+    """Slope of one visible rectangular gap. No inference about other sites or passing."""
+    facts = view.get("target_edge_facts")
+    objects = view.get("objects")
+    if (not isinstance(facts, list) or len(facts) != 1 or not isinstance(objects, list)
+            or view.get("targets") != [facts[0]["target"]]):
+        return None
+    gap = facts[0].get("x_spacing_dbu")
+    if not gap:
+        return None
+    by_role = {item["role"]: item for item in objects}
+    left, right = by_role[gap["left_role"]], by_role[gap["right_role"]]
+    if left["source"] == right["source"] or role not in (left["role"], right["role"]):
+        return None
+    for item, facing, edge in ((left, max, "left_x"), (right, min, "right_x")):
+        points = item["points"]
+        xs = {p[0] for p in points}
+        ys = {p[1] for p in points}
+        if (len(points) != 4 or len(xs) != 2 or len(ys) != 2 or facing(xs) != gap[edge]
+                or {tuple(p) for p in points} != {(x, y) for x in xs for y in ys}):
+            return None
+    if role == left["role"]:
+        return -1 if action in ("translate_x", "move_right") else 0
+    return 1 if action in ("translate_x", "move_left") else 0
+
+
+def _visible_references(view: dict[str, object]) -> list[str]:
+    guidance = view.get("guidance", {})
+    if not isinstance(guidance, dict):
+        raise ValueError("invalid guidance")
+    return [ref for item in guidance.get("suggestions", []) + guidance.get("reminders", [])
+            for key in ("short_id", "experience_id") if (ref := item.get(key))]
+
+
+def lmstudio_format(system_prompt: str, input_text: str) -> dict[str, object]:
+    """Bind permissions, anchors and the sign of a single unambiguous gap change."""
+    if system_prompt != LMSTUDIO_PROMPT:
+        return {}
+    view = json.loads(input_text, object_pairs_hook=unique_fields)
+    if not isinstance(view, dict) or "endpoint_constraints" not in view:
+        return {}
+
+    def obj(**fields: object) -> dict[str, object]:
+        return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
+
+    text = dict(type="string", minLength=1, maxLength=130)
+    stop = obj(stop=text)
+    choices = []
+    limits = view["endpoint_constraints"]
+    targets = view["targets"]
+    references = _visible_references(view)
+    if limits["status"] == "known" and targets:
+        for feature in view["objects"]:
+            if feature["protected"]:
+                continue
+            role = feature["role"]
+            actions = set(feature["actions"])
+            if "move_edge" in actions:
+                actions.update(("move_left", "move_right"))
+            commands: list[str] = []
+            for action in sorted(actions & {"translate_x", "move_left", "move_right"}):
+                low, high = limits["delta_bounds"][role][action]
+                if not -view["max_delta"] <= low <= 0 <= high <= view["max_delta"] or high - low > 256:
+                    raise ValueError("unsupported action interval")
+                slope = _opening_direction(view, role, action)
+                commands.extend(f"edit({role!r}, {action!r}, {delta})\nverify()"
+                                for delta in range(low, high + 1)
+                                if delta and (slope is None or slope * delta > 0))
+            if not commands:
+                continue
+            basis = obj(target=dict(type="string", enum=targets), checkpoint=text,
+                        parameters=obj(**{role + ".delta": text}), expected=text,
+                        recheck=dict(type="array", items=text, minItems=1, maxItems=4))
+            choices.append(obj(program=dict(type="string", enum=commands), edit=basis,
+                               references=dict(type="array", items=dict(type="string", enum=references)
+                                               if references else text, maxItems=len(references)),
+                               submit=dict(type="boolean")))
+    schema = dict(anyOf=[*choices, stop]) if choices else stop
+    return dict(type="json_schema", json_schema=dict(name="wide", strict=True, schema=schema))
 
 
 FLASH_TASK_PROMPT = """You are the Actor for one Wide development task.
@@ -759,6 +867,53 @@ def _launching(
         raise _Unstarted(_hide(_said(wrong), session._secrets)) from wrong
 
 
+def _native_decision(raw: str, shown: str) -> ProgramRequest:
+    """Enforce the one-edit language locally on a stateless native chat reply."""
+    if len(raw.encode()) > 2048:
+        raise ValueError("overlong Wide decision")
+    fields = json.loads(raw, object_pairs_hook=unique_fields)
+    request = decode(fields, phase="act")
+    if request.kind == "stop" and set(fields) == {"stop"} and len(fields["stop"]) <= 130:
+        return request
+    program = request.program
+    if (request.kind != "edit" or program is None or program.basis is None
+            or set(fields) != {"program", "edit", "references", "submit"}):
+        raise ValueError("expected a single Wide edit or stop")
+    view = json.loads(shown, object_pairs_hook=unique_fields)
+    references = _visible_references(view)
+    if len(request.references) > len(references) or not set(request.references).issubset(references):
+        raise ValueError("unavailable reference")
+    source = program.source
+    match = re.fullmatch(
+        r"""edit\(\s*(['"])([^'"\\\r\n]+)\1,\s*(['"])(translate_x|move_left|move_right)\3,\s*(-?[1-9][0-9]*)\s*\)\nverify\(\)""",
+        source,
+    )
+    if not match:
+        raise ValueError("expected a literal edit and verify")
+    role, action, delta = match[2], match[4], int(match[5])
+    obj, = (item for item in view["objects"] if item["role"] == role)
+    actions = set(obj["actions"])
+    if "move_edge" in actions:
+        actions.update(("move_left", "move_right"))
+    constraints = view["endpoint_constraints"]
+    if (constraints["status"] != "known" or obj["protected"] is not False
+            or action not in actions or abs(delta) > view["max_delta"]
+            or program.basis.target not in view["targets"]
+            or set(program.basis.parameters) != {role + ".delta"}):
+        raise ValueError("unavailable Wide action")
+    low, high = constraints["delta_bounds"][role][action]
+    slope = _opening_direction(view, role, action)
+    if slope is not None and slope * delta <= 0:
+        raise ValueError("non-opening edge")
+    basis = program.basis
+    if (not 1 <= len(basis.recheck) <= 4 or any(len(text) > 130 for text in
+            (basis.checkpoint, basis.expected, *basis.parameters.values(), *basis.recheck))):
+        raise ValueError("overlong basis")
+    if not low <= delta <= high:
+        raise ValueError("endpoint violation")
+    return request
+
+
 def ask(
     session: Session,
     visible_input: str,
@@ -849,9 +1004,15 @@ def ask(
     if not isinstance(found, Answer):
         permit.fail(_UNANSWERED)
         return done("FAILED", _UNANSWERED)
+    failed_usage = found.usage
     try:
         answer = Answer(raw=redact_reply(found.raw, secrets), usage=found.usage)
-        decision = _decided(answer.raw, phase)
+        if session.frozen.route == LMSTUDIO_ROUTE:
+            if phase != "act":
+                raise ValueError("native Wide only supports act")
+            decision = _native_decision(answer.raw, request.messages[-1].content)
+        else:
+            decision = _decided(answer.raw, phase)
     except Exception as wrong:
         said = _hide(_said(wrong), secrets)
         permit.fail(said)
