@@ -251,7 +251,7 @@ For a proposal use exactly this JSON shape and no other fields anywhere:
 The response object has only these keys: stop, or program, edit, references and submit.
 The edit object has only these five keys: target, checkpoint, parameters, expected, recheck.
 references is an array of visible IDs. submit may be true or false.
-A stop response is only {"stop":"<reason>"} and nothing else.
+A stop response carries only the stop reason string and no other field.
 """
 
 

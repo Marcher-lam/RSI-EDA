@@ -1978,7 +1978,7 @@ def test_local_decision_contract_is_actionable_without_an_answer() -> None:
     assert '{"stop":' not in prompt and "island" not in prompt
     assert len(prompt) < 2693  # Previous local prompt, identical decoding budget.
     assert sha256(DeepSeekRoute(512).frozen.prompt.encode()).hexdigest() == (
-        "e9af77d4d26b3c0c5faecc0d0c5e6f7521ea8e5f0c59173405e925c28e6815d5"
+        "99fd061fef2d0ed895070ddcd3706523964b74e03fbfd2389d4dd4275a24e743"
     )
 
 
