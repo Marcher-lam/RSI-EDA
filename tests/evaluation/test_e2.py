@@ -748,3 +748,28 @@ def test_formal_group_payload_flags_and_report_registration(tmp_path: Path) -> N
                 controlled=False, formal=True).verify(views)
     with pytest.raises(ValueError, match="wrong experiment registration"):
         replace(report, controlled=False, formal=True).verify(views)
+
+
+def test_formal_run_e2_accepts_live_decisions(tmp_path: Path) -> None:
+    plans, views, driver, proof = setup_groups(tmp_path)
+
+    def live(scope: RunScope) -> RsiEdaDriver:
+        profile = driver(scope)
+        guide = profile.guidance
+        return replace(profile, guidance=replace(
+            guide, repair=replace(guide.repair, decisions="live")))
+
+    report = run_e2(plans, views, Drivers(observe, live, proof), formal=True)
+    assert not report.controlled and report.formal
+    assert [g.formal for g in report.groups] == [True, True]
+    assert all(not g.error for g in report.groups), [g.error for g in report.groups]
+    assert all(g.paired and g.paired.effective == 2 for g in report.groups)
+    report.verify(views)
+
+
+def test_formal_run_e2_rejects_recorded_decisions(tmp_path: Path) -> None:
+    plans, views, driver, proof = setup_groups(tmp_path)
+    report = run_e2(plans, views, Drivers(observe, driver, proof), formal=True)
+    for group in report.groups:
+        assert group.rows and all(row.validity == "invalid" for row in group.rows)
+        assert all("repair guidance" in (row.stop_reason or "") for row in group.rows)

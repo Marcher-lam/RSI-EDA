@@ -207,7 +207,8 @@ def _release(views: BranchViews) -> None:
         raise ValueError("branch release mismatch")
 
 
-def _check(scope: RunScope, views: BranchViews, driver: RsiEdaDriver | None, actual: Observation) -> None:
+def _check(scope: RunScope, views: BranchViews, driver: RsiEdaDriver | None, actual: Observation,
+           *, formal: bool = False) -> None:
     scope.verify()
     _release(views)
     side = (views.wide, views.drs)[scope.index]
@@ -227,12 +228,12 @@ def _check(scope: RunScope, views: BranchViews, driver: RsiEdaDriver | None, act
         raise ValueError("unregistered route, policy or learning material")
     if driver is not None and (driver.guidance.store.root != side.store
                                or driver.guidance.request != side.request
-                               or driver.guidance.repair.decisions != "recorded"):
+                               or driver.guidance.repair.decisions != ("live" if formal else "recorded")):
         raise ValueError("unregistered repair guidance")
     side.verify()
 
 
-def _run(plan: FrozenPlan, views: BranchViews, drivers: Drivers) -> GroupReport:
+def _run(plan: FrozenPlan, views: BranchViews, drivers: Drivers, *, formal: bool = False) -> GroupReport:
     rows: list[ResultRow] = []
     observations: list[tuple[str, str, str]] = []
     release = sha256(views.record()).hexdigest()
@@ -240,7 +241,7 @@ def _run(plan: FrozenPlan, views: BranchViews, drivers: Drivers) -> GroupReport:
     def inspect(scope: RunScope, stage: str, driver: RsiEdaDriver | None) -> None:
         live = drivers.observe(scope)
         observations.append((scope.session, stage, _digest(live)))
-        _check(scope, views, driver, live)
+        _check(scope, views, driver, live, formal=formal)
 
     def execute(scope: RunScope) -> ArmRun:
         try:
@@ -288,7 +289,7 @@ def _run(plan: FrozenPlan, views: BranchViews, drivers: Drivers) -> GroupReport:
                 rows.append(build_row(plan, attempt, evidence))
         paired = summarize_pairs(plan, tuple(rows))
         group = GroupReport(plan, release, tuple(rows), paired, _accounts(plan, views, paired),
-                            observations=tuple(observations))
+                            observations=tuple(observations), formal=formal)
         data = group.payload()
         plan.audit()
         views.verify()
@@ -299,7 +300,7 @@ def _run(plan: FrozenPlan, views: BranchViews, drivers: Drivers) -> GroupReport:
     except Exception as exc:
         # A damaged registry is not authority to write a failure into its archive.
         return GroupReport(plan, release, tuple(rows), None, (), str(exc) or type(exc).__name__,
-                           tuple(observations))
+                           tuple(observations), formal=formal)
 
 
 @dataclass(frozen=True)
@@ -509,13 +510,14 @@ def _layout(plans: tuple[FrozenPlan, FrozenPlan], views: BranchViews, *,
 
 
 def run_e2(manifests: tuple[FrozenPlan, FrozenPlan], branch_views: BranchViews,
-           drivers: Drivers) -> ExperimentReport:
+           drivers: Drivers, *, formal: bool = False) -> ExperimentReport:
     rejected = _layout(manifests, branch_views, allow_partial=True)
 
     def admitted(plan: FrozenPlan) -> GroupReport:
         if error := rejected.get(plan.ref.key):
-            return GroupReport(plan, sha256(branch_views.record()).hexdigest(), (), None, (), error)
-        return _run(plan, branch_views, drivers)
+            return GroupReport(plan, sha256(branch_views.record()).hexdigest(), (), None, (), error,
+                               formal=formal)
+        return _run(plan, branch_views, drivers, formal=formal)
 
     repair, total = manifests
     first = admitted(repair)
@@ -526,7 +528,8 @@ def run_e2(manifests: tuple[FrozenPlan, FrozenPlan], branch_views: BranchViews,
             first.verify(branch_views)
         except (ValueError, OSError, TypeError, LookupError, AttributeError) as exc:
             first = replace(first, paired=None, accounts=(), error=str(exc) or type(exc).__name__)
-    return ExperimentReport(branch_views.wide.bill.prefix, (first, second))
+    return ExperimentReport(branch_views.wide.bill.prefix, (first, second),
+                            controlled=not formal, formal=formal)
 
 
 def _read_attempt(scope: RunScope) -> Attempt:
