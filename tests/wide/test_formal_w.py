@@ -1,11 +1,17 @@
 """Formal W joint launch: DeepSeek Explore joined to the registered W99 launch."""
+import json
+from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
+from rsi_eda.wide.coverage import CoverageReport
 from rsi_eda.wide.formal_w import launch_joint_formal
+from rsi_eda.wide.run import _encode, _formal_inputs, inventory_of
+from rsi_eda.wide.workers import TaskArchive
 
 from .test_coverage import seal
 from .test_explore import fixture
@@ -44,3 +50,63 @@ def test_formal_joint_launch_checks_the_registered_explore_request(tmp_path: Pat
         launch_joint_formal(raw, manifest, batch.plan, registry, audit, None,  # type: ignore[arg-type]
                             called.append)
     assert not called
+
+
+def _formal_receipts(tmp_path: Path, route_kind: str) -> tuple[str, ...]:
+    """A completed joint root whose two task archives record the given route kind."""
+    batch, _, _ = recording(tmp_path / "rec")
+    raw = tmp_path / "isolated"
+    raw.mkdir()
+    name = "formal-w"
+    budget = "1" * 64
+    charge: dict[str, object] = {"run_id": raw.name, "input_digest": "d" * 64}
+    explore: dict[str, object] = {
+        "frozen": "f", "request": "r", "charge": charge,
+        "events": [{"state": state, "request": charge}
+                   for state in ("reserved", "charged", "started", "completed")],
+    }
+    explore_sha = seal(raw / "explore.json", explore)
+    plan = replace(batch.plan, archive=explore_sha)
+    template = json.loads(_encode({k: v for k, v in asdict(plan).items() if k != "archive"}))
+    manifest = seal(raw / "request.json", dict(
+        run_id=raw.name, scope=name, attempts=1, retry=False, exclusive_output=str(raw),
+        budget_sha256=budget, approved=False, operator="fixture", batch_id=plan.policy.batch_id,
+        explore={"frozen": "f", "request": "r", "digest": "d" * 64}, plan_template=template))
+    refs: dict[str, dict[str, Any]] = {}
+    for role in ("user", "s0"):
+        quote = f"offline fixture {role} has no authority"
+        text = quote.encode()
+        (raw / f"{role}.md").write_bytes(text)
+        ref: dict[str, Any] = dict(
+            approved=True, request_sha256=manifest, scope=name, budget_sha256=budget,
+            decision="approve_execution", attempts=1, retries=0, role=role,
+            original_checked=True, operator="fixture", grant=quote, source=role,
+            statement_sha256=sha256(text).hexdigest())
+        seal(raw / f"{role}.json", ref)
+        refs[role] = ref
+    seal(raw / "approvals.json", refs)
+    archives = []
+    for i, (task_id, status) in enumerate((("w-000001", "SIMULATED_PASS"), ("w-000002", "REJECTED"))):
+        path = raw / f"archive-{i}.json"
+        digest = seal(path, dict(task_id=task_id, status=status, mode="wide", accepted=False,
+                                 verdict={"reason": "new_location"}, manifest=manifest,
+                                 route_kind=route_kind, online_calls=1))
+        archives.append(TaskArchive(task_id, status, path, digest))
+    seal(raw / "completion.json", {
+        "finished": [t.task_id for t in archives],
+        "seals": [{"task": t.task_id, "digest": t.digest} for t in archives]})
+    seal(raw / "audit.json", {"manifest": manifest, "ok": True, "audit_complete": True,
+                              "accepted": False})
+    report = SimpleNamespace(tasks=tuple(SimpleNamespace(task_id=t.task_id, archive=t)
+                                         for t in archives))
+    return _formal_inputs(raw, manifest, plan, inventory_of(raw), cast(CoverageReport, report))
+
+
+@pytest.mark.parametrize("route_kind", ["local-model", "deepseek-flash"])
+def test_formal_inputs_accept_the_registered_route_kinds(tmp_path: Path, route_kind: str) -> None:
+    assert _formal_receipts(tmp_path, route_kind) == ("w-000001", "w-000002")
+
+
+def test_formal_inputs_reject_an_unknown_route_kind(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="missing joint physical receipts"):
+        _formal_receipts(tmp_path, "other-model")

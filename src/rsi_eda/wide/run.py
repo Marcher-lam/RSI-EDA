@@ -512,6 +512,11 @@ def _check_plan(plan: BatchPlan, proposal: dict[str, Any], root: Path) -> None:
         raise ValueError("joint plan mismatch")
 
 
+# W10 workers record the route kind: the local LM Studio route or the DeepSeek
+# model name (``DeepSeekActor`` writes ``route.model`` into the archive).
+_WIDE_ROUTE_KINDS = ("local-model", "deepseek-flash")
+
+
 def _formal_inputs(root: Path, manifest: str, plan: BatchPlan, inventory: dict[str, str],
                    report: CoverageReport) -> tuple[str, ...]:
     proposal = authorized_batch(root, manifest)
@@ -537,7 +542,7 @@ def _formal_inputs(root: Path, manifest: str, plan: BatchPlan, inventory: dict[s
             or Counter(order) != Counter(t.task_id for t in report.tasks)
             or [t.archive.status for t in report.tasks] != ["SIMULATED_PASS", "REJECTED"]
             or rows[1]["verdict"]["reason"] != "new_location"
-            or any(r["manifest"] != manifest or r["route_kind"] != "local-model"
+            or any(r["manifest"] != manifest or r["route_kind"] not in _WIDE_ROUTE_KINDS
                    or r["online_calls"] != 1 for r in rows)):
         raise ValueError("missing joint physical receipts")
     return order
