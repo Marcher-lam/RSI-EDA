@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from rsi_eda.actor.model_service import DeepSeekApproval
@@ -14,7 +15,8 @@ from rsi_eda.wide.explore import Audit, Registry
 from rsi_eda.wide.formal_explore import propose_cells_formal
 from rsi_eda.wide.run import launch_joint
 from rsi_eda.wide.workers import (
-    DeepSeekActor, _lock, _query, connections_by_task, visible_task,
+    DeepSeekActor, TaskArchive, _lock, _query, connections_by_task, run_deepseek,
+    visible_task,
 )
 
 
@@ -71,3 +73,15 @@ def formal_wide_approvals(plan: BatchPlan, traces: tuple[AdmissionTrace, ...],
         request.check_wide_secrets((actor.secret,), external=True)
         approvals.append((task, DeepSeekApproval(manifest, manifest, manifest, request.digest)))
     return tuple(approvals)
+
+
+def dispatch_formal_wide(plan: BatchPlan, traces: tuple[AdmissionTrace, ...],
+                         actor: DeepSeekActor,
+                         approvals: tuple[tuple[str, DeepSeekApproval], ...],
+                         workers: int = 2) -> tuple[TaskArchive, ...]:
+    """Run the DeepSeek Wide workers under the pre-computed approvals.
+
+    ``run_deepseek`` still checks that the approvals cover exactly the ready
+    tasks and that each request matches its approval before anything is sent.
+    """
+    return run_deepseek(plan, traces, replace(actor, approvals=approvals), workers)

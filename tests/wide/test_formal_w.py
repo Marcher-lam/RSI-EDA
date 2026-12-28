@@ -144,3 +144,54 @@ def test_formal_wide_approvals_match_the_visible_requests(tmp_path: Path,
         assert approval.request_digest == old[task].request_digest
     with pytest.raises(ValueError, match="manifest"):
         formal_wide_approvals(plan, traces, actor, "not-a-digest")
+
+
+def test_dispatch_formal_wide_requires_exact_approvals(tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    from rsi_eda.wide.formal_w import dispatch_formal_wide, formal_wide_approvals
+
+    from .test_workers import flash_pair
+
+    plan, traces, actor = flash_pair(tmp_path / "pair", monkeypatch)
+    approvals = formal_wide_approvals(plan, traces, actor, "f" * 64)
+    with pytest.raises(ValueError, match="approval"):
+        dispatch_formal_wide(plan, traces, replace(actor, approvals=()), approvals[:1], 2)
+
+
+def test_dispatch_formal_wide_runs_deepseek_with_the_approvals(tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+
+    from rsi_eda.wide.formal_w import dispatch_formal_wide, formal_wide_approvals
+
+    from .test_workers import flash_pair
+
+    plan, traces, actor = flash_pair(tmp_path / "pair", monkeypatch)
+    approvals = formal_wide_approvals(plan, traces, actor, "f" * 64)
+    wire = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPSConnection", wire)
+
+    def connect(host: str, *, timeout: float) -> MagicMock:
+        assert host == "api.deepseek.com"
+        conn = MagicMock()
+
+        def respond() -> MagicMock:
+            body = json.loads(conn.request.call_args.args[2])
+            response = MagicMock(status=200)
+            response.read.return_value = json.dumps({
+                "model": body["model"],
+                "usage": dict(prompt_tokens=40, completion_tokens=8, total_tokens=48),
+                "choices": [{"message": {"role": "assistant",
+                                         "content": '{"stop":"missing edge evidence"}'},
+                             "finish_reason": "stop"}],
+            }).encode()
+            return response
+
+        conn.getresponse.side_effect = respond
+        return conn
+
+    wire.side_effect = connect
+    results = dispatch_formal_wide(plan, traces, replace(actor, approvals=()), approvals, 2)
+    assert [r.status for r in results] == ["STOPPED", "STOPPED"]
+    assert wire.call_count == 2
