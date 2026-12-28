@@ -484,8 +484,13 @@ def authorized_batch(root: Path, manifest: str) -> dict[str, Any]:
 
 
 def launch_joint(root: Path, manifest: str, base: BatchPlan, registry: Registry,
-                 audit: Audit, service: Service, dispatch: Callable[[BatchPlan], None]) -> None:
-    """Only the exclusive, already claimed, jointly authorized local driver may dispatch."""
+                 audit: Audit, service: Service, dispatch: Callable[[BatchPlan], None],
+                 *, propose: Callable[..., CellProposals] = propose_cells) -> None:
+    """Only the exclusive, already claimed, jointly authorized local driver may dispatch.
+
+    ``propose`` decodes the Explore reply; the default is W07's cell list and a
+    formal external route passes :func:`rsi_eda.wide.formal_explore.propose_cells_formal`.
+    """
     proposal = authorized_batch(root, manifest)
     request = _request(registry.frozen, registry, audit.frozen)
     charge = audit.budget.charge
@@ -496,7 +501,7 @@ def launch_joint(root: Path, manifest: str, base: BatchPlan, registry: Registry,
             or _encode(proposal["explore"]) != _encode(dict(frozen=audit.frozen.sealed(),
                                                           request=asdict(request), digest=request.digest))):
         raise ValueError("unregistered Explore request")
-    plan = joint_plan(base, propose_cells(registry.frozen, service, registry, audit))
+    plan = joint_plan(base, propose(registry.frozen, service, registry, audit))
     _check_plan(plan, proposal, root)
     dispatch(plan)
 
