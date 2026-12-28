@@ -127,3 +127,20 @@ def test_admit_formal_slots_admits_mechanism_then_transfer(tmp_path: Path) -> No
     assert ledger.balance("drc").charged == 5
     with pytest.raises(ValueError, match="wrong task order or frozen plan"):
         admit_slot(second, (), plan, Ledger("batch", {"drc": 5}, seconds=30))
+
+
+def test_formal_wide_approvals_match_the_visible_requests(tmp_path: Path,
+                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    from rsi_eda.wide.formal_w import formal_wide_approvals
+
+    from .test_workers import flash_pair
+
+    plan, traces, actor = flash_pair(tmp_path / "pair", monkeypatch)
+    approvals = formal_wide_approvals(plan, traces, actor, "f" * 64)
+    assert [task for task, _ in approvals] == [t.slot.pick.seed.task_id for t in traces]
+    old = dict(actor.approvals)
+    for task, approval in approvals:
+        assert approval.manifest == approval.user == approval.s0 == "f" * 64
+        assert approval.request_digest == old[task].request_digest
+    with pytest.raises(ValueError, match="manifest"):
+        formal_wide_approvals(plan, traces, actor, "not-a-digest")

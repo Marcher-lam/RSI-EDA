@@ -1,9 +1,11 @@
 """Formal W-arm joint launch: DeepSeek Explore answers one JSON object."""
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 
+from rsi_eda.actor.model_service import DeepSeekApproval
 from rsi_eda.actor.session import Service
 from rsi_eda.runtime.budget import Ledger
 from rsi_eda.wide.admission import AdmissionTrace, Slot, admit_slot, verify_trace
@@ -11,6 +13,9 @@ from rsi_eda.wide.allocation import BatchPlan
 from rsi_eda.wide.explore import Audit, Registry
 from rsi_eda.wide.formal_explore import propose_cells_formal
 from rsi_eda.wide.run import launch_joint
+from rsi_eda.wide.workers import (
+    DeepSeekActor, _lock, _query, connections_by_task, visible_task,
+)
 
 
 def launch_joint_formal(root: Path, manifest: str, base: BatchPlan, registry: Registry,
@@ -38,3 +43,31 @@ def admit_formal_slots(plan: BatchPlan, first: Slot, second: Slot,
     revised = admit_slot(second, (start,), plan, ledger)
     verify_trace(revised)
     return start, revised
+
+
+def formal_wide_approvals(plan: BatchPlan, traces: tuple[AdmissionTrace, ...],
+                          actor: DeepSeekActor, manifest: str) -> tuple[tuple[str, DeepSeekApproval], ...]:
+    """Pre-compute each ready task's exact DeepSeek request before dispatch.
+
+    Mirrors ``workers._prepare_external``: the locked snapshot and the task's
+    admission focus give the exact visible request, and both signers share the
+    one registered ``manifest`` digest.  Tasks that are not ready get none.
+    """
+    if type(manifest) is not str or not re.fullmatch("[0-9a-f]{64}", manifest):
+        raise ValueError("invalid approval manifest")
+    locked = _lock(plan, actor)
+    connections = connections_by_task(plan, actor.connections)
+    approvals: list[tuple[str, DeepSeekApproval]] = []
+    for trace in traces:
+        ready = trace.ready
+        if not ready:
+            continue
+        task = trace.slot.pick.seed.task_id
+        focus = _query(ready, locked)
+        connection = connections.get(task)
+        shown = visible_task(trace.slot, ready.parent, focus.result, locked,
+                             connection=connection)
+        request = actor.route.request(shown)
+        request.check_wide_secrets((actor.secret,), external=True)
+        approvals.append((task, DeepSeekApproval(manifest, manifest, manifest, request.digest)))
+    return tuple(approvals)
