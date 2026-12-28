@@ -212,7 +212,7 @@ def _audit(row: ResultRow, ref: Reference) -> dict[str, Any]:
     return dict(session=scope.session, receipt=asdict(ref), **audit)
 
 
-def _isolation(row: ResultRow, ref: Reference) -> dict[str, Any]:
+def _isolation(row: ResultRow, ref: Reference, *, formal: bool = False) -> dict[str, Any]:
     scope = row.attempt.scope
     digest = sha256(row.payload()).hexdigest()
     src = scope.source(digest)
@@ -226,7 +226,8 @@ def _isolation(row: ResultRow, ref: Reference) -> dict[str, Any]:
     if (not isinstance(problems, dict) or set(problems) != expected
             or not all(isinstance(value, str) for value in problems.values())):
         raise ValueError("incomplete isolation checks")
-    if (record["system"] != SYSTEM_NAME or record["controlled"] is not True or record["formal"] is not False
+    if (record["system"] != SYSTEM_NAME
+            or (record["controlled"], record["formal"]) != ((False, True) if formal else (True, False))
             or record["session"] != scope.session or record["row"] != digest or record["source"] != src.seal_id
             or record["before"] != record["after"] or not re.fullmatch("[0-9a-f]{64}", record["before"])
             or problems["wide"] != "invalid or non-development Explore context"
@@ -296,8 +297,11 @@ def _verify(e2: ExperimentReport, views: BranchViews) -> None:
         raise ValueError(f"invalid E2 registration ({exc})") from exc
 
 
-def compile_evaluation(e2: ExperimentReport, learning: BranchViews, audits: Audits) -> EvaluationBundle:
+def compile_evaluation(e2: ExperimentReport, learning: BranchViews, audits: Audits,
+                       *, formal: bool = False) -> EvaluationBundle:
     _verify(e2, learning)
+    if e2.formal is not formal or e2.controlled is formal:
+        raise ValueError("experiment registration differs from the report mode")
     split = e2.groups[0].plan.plan.split
     if audits.exposures != split.exposures:
         raise ValueError("missing exposure disclosure")
@@ -308,7 +312,7 @@ def compile_evaluation(e2: ExperimentReport, learning: BranchViews, audits: Audi
     inputs = tuple(p for g in e2.groups for p in g.plan.registry.protected)
     check_locations(tuple(r.path.parent for r in (*audits.rescores, *audits.isolation)),
                     (*protected, *inputs, learning.release.parent, prefix.parent, Path(_read(prefix)["memory"])))
-    isolation = [_isolation(r, ref) for r, ref in zip(rows, audits.isolation, strict=True)]
+    isolation = [_isolation(r, ref, formal=formal) for r, ref in zip(rows, audits.isolation, strict=True)]
     checks = [_audit(r, ref) for r, ref in zip(valid, audits.rescores, strict=True)]
     first, second = e2.groups
     learning_paid = first.plan.plan.allocation.execution_actual
@@ -316,9 +320,11 @@ def compile_evaluation(e2: ExperimentReport, learning: BranchViews, audits: Audi
         raise ValueError("missing development charges")
     repair = first.paid + second.paid
     unknown = sum(a.unknown for g in e2.groups for a in g.accounts)
-    data = dict(system=SYSTEM_NAME, experiment="E2", controlled=True, formal=False, prefix=e2.prefix,
-                signoff=dict(official_acceptance=False, provider="recorded", skills=False,
-                             calibration="controlled", scoring="controlled", a14="controlled",
+    mode = "official" if formal else "controlled"
+    data = dict(system=SYSTEM_NAME, experiment="E2", controlled=not formal, formal=formal, prefix=e2.prefix,
+                signoff=dict(official_acceptance=False,
+                             provider="deepseek" if formal else "recorded", skills=False,
+                             calibration=mode, scoring=mode, a14=mode,
                              manifests=[asdict(g.plan.ref) for g in e2.groups],
                              learning_registration=learning.wide.policy_digest),
                 difference="D - W", groups=[_group(g) for g in e2.groups], learning=_learning(learning),

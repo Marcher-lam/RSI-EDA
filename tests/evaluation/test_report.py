@@ -54,7 +54,7 @@ def _a14_inventory(*roots: Path) -> dict[Path, tuple[int, int, int, str]]:
     return files
 
 
-def exercise_isolation(scope: RunScope, digest: str, scratch: Path) -> Reference:
+def exercise_isolation(scope: RunScope, digest: str, scratch: Path, *, formal: bool = False) -> Reference:
     """Use an isolated library for submission attempts against a sealed E13 row."""
     assert re.fullmatch("[0-9a-f]{64}", digest) and not scope.feedback_allowed
     src = scope.source(digest)
@@ -163,7 +163,7 @@ def exercise_isolation(scope: RunScope, digest: str, scratch: Path) -> Reference
                    dispute=denied_case.reason, skill_evidence=skill_gate.reason, skill_call=skill.reason)
     proof = root / "a14.json"
     proof.write_text(json.dumps(dict(system=SYSTEM_NAME, session=scope.session, row=digest,
-        source=src.seal_id, controlled=True, formal=False, denials=denials,
+        source=src.seal_id, controlled=not formal, formal=formal, denials=denials,
         before=sha256(repr(before).encode()).hexdigest(),
         after=sha256(repr(_a14_inventory(root, *protected)).encode()).hexdigest()), sort_keys=True))
     return _ref(proof)
@@ -393,3 +393,34 @@ def test_name_replaced_score_metadata(tmp_path: Path) -> None:
         compile_evaluation(e2, views, audits)
     assert all(value in str(changed.value) for value in
                (group.mode, victim.pair_id, victim.arm, victim.attempt.scope.session, path.name))
+
+
+def _formal_material(tmp_path: Path) -> tuple[ExperimentReport, BranchViews, Audits]:
+    plans, views, driver, proof = setup_groups(tmp_path)
+
+    def live(scope: RunScope) -> RsiEdaDriver:
+        profile = driver(scope)
+        guide = profile.guidance
+        return replace(profile, guidance=replace(
+            guide, repair=replace(guide.repair, decisions="live")))
+
+    run_e2(plans, views, Drivers(observe, live, proof), formal=True)
+    e2 = read_e2(plans, views, proof, formal=True)
+    rows = [r for group in e2.groups for r in group.rows]
+    checks = tuple(_rescore(r, live, tmp_path / "independent") for r in rows if r.score_ref)
+    probes = tuple(exercise_isolation(row.attempt.scope, sha256(row.payload()).hexdigest(),
+                                      tmp_path / "probes", formal=True)
+                   for group in e2.groups for row in group.rows)
+    return e2, views, Audits(plans[0].plan.split.exposures, checks, probes)
+
+
+def test_formal_bundle_marks_the_formal_report(tmp_path: Path) -> None:
+    e2, views, audits = _formal_material(tmp_path)
+    data = json.loads(compile_evaluation(e2, views, audits, formal=True).payload())
+    assert data["controlled"] is False and data["formal"] is True
+    signoff = data["signoff"]
+    assert signoff["provider"] == "deepseek"
+    assert (signoff["calibration"], signoff["scoring"], signoff["a14"]) == (
+        "official", "official", "official")
+    with pytest.raises(ValueError, match="report mode"):
+        compile_evaluation(e2, views, audits)
