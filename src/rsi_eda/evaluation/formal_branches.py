@@ -15,6 +15,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from rsi_eda import SYSTEM_NAME
+from rsi_eda.actor.session import Service
 from rsi_eda.drs.formal_booking import FormalLedger
 from rsi_eda.drs.formal_model import (
     ClaimRegistration, FormalDesign, FormalFreeze, FormalManifest, FormalPolicy, FormalRunResult,
@@ -38,8 +39,17 @@ from rsi_eda.memory.request import canonical_bytes
 from rsi_eda.memory.settlement import SettlementPolicy
 from rsi_eda.memory.snapshot import SnapshotRef, verify_snapshot
 from rsi_eda.memory.view import ViewPolicy, export_view
+from rsi_eda.runtime.budget import Ledger
+from rsi_eda.wide.admission import Slot
+from rsi_eda.wide.allocation import BatchPlan
+from rsi_eda.wide.explore import Audit, Registry as ExploreRegistry
+from rsi_eda.wide.formal_w import (
+    admit_formal_slots, close_formal_wide, dispatch_formal_wide, formal_wide_approvals,
+    launch_joint_formal,
+)
 from rsi_eda.wide.prefix import Prefix, restore_prefix
 from rsi_eda.wide.run import restore_joint
+from rsi_eda.wide.workers import DeepSeekActor
 
 
 @dataclass(frozen=True)
@@ -379,3 +389,34 @@ def formal_drs_increment(
     if result.stalled or result.invalid or result.planned == 0:
         stalled = tuple(result.reasons) or ("no valid paired result",)
     return DrsIncrement(index=result.index, stalled=stalled)
+
+
+def formal_wide_increment(
+    root: Path, manifest: str, base: BatchPlan, registry: ExploreRegistry, audit: Audit,
+    service: Service, slots: Callable[[BatchPlan], tuple[Slot, Slot]], actor: DeepSeekActor,
+    ledger: Ledger, output: Path, workers: int = 2,
+) -> WideIncrement:
+    """Run the formal W99 joint batch and close it into a pinned W increment.
+
+    ``launch_joint_formal`` still validates the approved Explore request and
+    derives the joint plan; the slot callback supplies the two registered
+    admission slots for that plan, ``admit_formal_slots``/``formal_wide_approvals``
+    authorise the DeepSeek workers under the same ``manifest`` before
+    ``dispatch_formal_wide`` sends anything, and ``close_formal_wide`` seals
+    the next prefix with its joint index pin.
+    """
+    sealed: list[Prefix] = []
+
+    def dispatch(plan: BatchPlan) -> None:
+        first, second = slots(plan)
+        traces = admit_formal_slots(plan, first, second, ledger)
+        approvals = formal_wide_approvals(plan, traces, actor, manifest)
+        dispatch_formal_wide(plan, traces, actor, approvals, workers)
+        sealed.append(close_formal_wide(plan, root, manifest, output))
+
+    launch_joint_formal(root, manifest, base, registry, audit, service, dispatch)
+    if len(sealed) != 1:
+        raise ValueError("joint launch did not dispatch")
+    prefix = sealed[0]
+    index = prefix.ref.parent / "index.json"
+    return WideIncrement(index=prefix.ref, evidence_sha=sha256(index.read_bytes()).hexdigest())

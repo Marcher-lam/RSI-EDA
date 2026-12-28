@@ -231,3 +231,76 @@ def test_formal_drs_increment_maps_the_formal_run_result(tmp_path: Path,
     monkeypatch.setattr(fb, "run_formal_drs", lambda *a, **k: silent)
     increment = fb.formal_drs_increment(cast(Any, None), **args)
     assert increment.stalled == ("no valid paired result",)
+
+
+def test_formal_wide_increment_composes_launch_admit_dispatch_and_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any, cast
+
+    import rsi_eda.evaluation.formal_branches as fb
+    from rsi_eda.wide.prefix import Prefix
+
+    root = tmp_path / "root"
+    root.mkdir()
+    out = tmp_path / "W"
+    plan = object()
+    calls: list[Any] = []
+
+    def launch(jroot: Path, manifest: str, base: Any, registry: Any, audit: Any,
+               service: Any, dispatch: Any) -> None:
+        calls.append(("launch", jroot, manifest, base, registry, audit, service))
+        dispatch(plan)
+
+    def slots(p: Any) -> tuple[Any, Any]:
+        calls.append(("slots", p))
+        return "first", "second"
+
+    def admit(p: Any, first: Any, second: Any, ledger: Any) -> tuple[str, ...]:
+        calls.append(("admit", p, first, second, ledger))
+        return ("trace-1", "trace-2")
+
+    def approvals(p: Any, traces: Any, actor: Any, manifest: str) -> tuple[Any, ...]:
+        calls.append(("approvals", p, traces, actor, manifest))
+        return ("approval",)
+
+    def dispatch_fn(p: Any, traces: Any, actor: Any, appr: Any, workers: int) -> tuple[()]:
+        calls.append(("dispatch", p, traces, actor, appr, workers))
+        return ()
+
+    def close(p: Any, jroot: Path, manifest: str, output: Path) -> Prefix:
+        calls.append(("close", p, jroot, manifest, output))
+        output.mkdir()
+        raw = b'{"prefix": true}'
+        (output / "prefix.json").write_bytes(raw)
+        (output / "index.json").write_bytes(b"index-bytes")
+        return Prefix(output / "prefix.json", sha256(raw).hexdigest(), raw)
+
+    monkeypatch.setattr(fb, "launch_joint_formal", launch)
+    monkeypatch.setattr(fb, "admit_formal_slots", admit)
+    monkeypatch.setattr(fb, "formal_wide_approvals", approvals)
+    monkeypatch.setattr(fb, "dispatch_formal_wide", dispatch_fn)
+    monkeypatch.setattr(fb, "close_formal_wide", close)
+    increment = fb.formal_wide_increment(
+        root, "9" * 64, cast(Any, "base"), cast(Any, "registry"), cast(Any, "audit"),
+        cast(Any, "service"), slots, cast(Any, "actor"), cast(Any, "ledger"), out, 3)
+    assert calls == [
+        ("launch", root, "9" * 64, "base", "registry", "audit", "service"),
+        ("slots", plan),
+        ("admit", plan, "first", "second", "ledger"),
+        ("approvals", plan, ("trace-1", "trace-2"), "actor", "9" * 64),
+        ("dispatch", plan, ("trace-1", "trace-2"), "actor", ("approval",), 3),
+        ("close", plan, root, "9" * 64, out),
+    ]
+    assert increment == WideIncrement(index=out / "prefix.json",
+                                      evidence_sha=sha256(b"index-bytes").hexdigest())
+
+    silent: list[Any] = []
+    monkeypatch.setattr(fb, "launch_joint_formal",
+                        lambda jroot, manifest, base, registry, audit, service, dispatch: silent.append(1))
+    with pytest.raises(ValueError, match="did not dispatch"):
+        fb.formal_wide_increment(
+            root, "9" * 64, cast(Any, "base"), cast(Any, "registry"), cast(Any, "audit"),
+            cast(Any, "service"), slots, cast(Any, "actor"), cast(Any, "ledger"),
+            tmp_path / "never")
+    assert silent == [1] and not (tmp_path / "never").exists()
