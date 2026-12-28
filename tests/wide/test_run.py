@@ -520,3 +520,27 @@ def test_wide_joint_inventory(tmp_path: Path) -> None:
     (raw / "alias").symlink_to(raw / "g1")
     with pytest.raises(ValueError, match="linked"):
         inventory_of(raw)
+
+
+def test_plan_from_original_rebuilds_the_pinned_plan(tmp_path: Path) -> None:
+    from rsi_eda.wide.run import _encode, plan_from_original
+
+    batch, _, _ = recording(tmp_path / "rec")
+    plan = batch.plan
+    root = tmp_path / "joint"
+    root.mkdir()
+    raw = _encode(asdict(plan))
+    (root / "plan.json").write_bytes(raw)
+    assert plan_from_original(root, {"plan.json": sha256(raw).hexdigest()}) == plan
+    with pytest.raises(ValueError, match="digest mismatch"):
+        plan_from_original(root, {"plan.json": "0" * 64})
+    missing = json.loads(raw)
+    del missing["remaining"]
+    (root / "plan.json").write_bytes(_encode(missing))
+    with pytest.raises(ValueError, match="invalid plan original"):
+        plan_from_original(root, {"plan.json": sha256((root / "plan.json").read_bytes()).hexdigest()})
+    extra = json.loads(raw)
+    extra["unexpected"] = True
+    (root / "plan.json").write_bytes(_encode(extra))
+    with pytest.raises(ValueError, match="differs from its fields"):
+        plan_from_original(root, {"plan.json": sha256((root / "plan.json").read_bytes()).hexdigest()})

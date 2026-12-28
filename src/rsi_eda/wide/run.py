@@ -33,14 +33,16 @@ from rsi_eda.memory.snapshot import SnapshotRef, verify_snapshot
 from rsi_eda.runtime.binding import ActionRecord, MarkerFact, Verification
 from rsi_eda.synthetic.pair import Target
 from rsi_eda.synthetic.signature import GridPolicy
-from rsi_eda.wide.allocation import BatchPlan, Funds, plan_batch
+from rsi_eda.wide.allocation import (
+    BatchPlan, Demand, Funds, Pick, Policy as BatchPolicy, Previous, Skip, plan_batch,
+)
 from rsi_eda.wide.coverage import CoverageReport, read_archive, read_proof, summarize_batch
-from rsi_eda.wide.explore import Audit, CellProposals, Registry, _request, propose_cells
+from rsi_eda.wide.explore import Audit, Cell, CellProposals, Registry, _request, propose_cells
 from rsi_eda.wide.feedback import Policy as FeedbackPolicy, route_feedback
 from rsi_eda.wide.mechanism import DevelopmentRule
 from rsi_eda.wide.mechanism_backend import _marker
 from rsi_eda.wide.prefix import Prefix, restore_prefix, seal_prefix
-from rsi_eda.wide.seeding import Sample, Slot, assign
+from rsi_eda.wide.seeding import Sample, SeedTable, Slot, assign
 from rsi_eda.wide.settlement import BatchLedger, Publisher, settle_batch
 from rsi_eda.wide.signature import Feature, Goal, Instance, Scene, scene_signature
 from rsi_eda.wide.stopping import StopPolicy, WideDecision, next_batch
@@ -569,6 +571,74 @@ def _original(root: Path, inventory: dict[str, str], name: str) -> dict[str, Any
     if not isinstance(doc, dict):
         raise ValueError("expected original record")
     return doc
+
+
+def _funds(data: dict[str, Any]) -> Funds:
+    if set(data) == {"generation", "baseline", "initial", "candidate", "settlement", "api"}:
+        return Funds(**data)
+    if set(data) == {"generation", "baseline", "initial", "candidate", "settlement", "api",
+                     "preview", "program", "measure"}:
+        return WorkerFunds(**data)
+    raise ValueError("invalid joint funds")
+
+
+def _cell(data: dict[str, Any]) -> Cell:
+    return Cell(rule=str(data["rule"]), relation=str(data["relation"]),
+                restriction=str(data["restriction"]))
+
+
+def _sample(data: dict[str, Any]) -> Sample:
+    return Sample(task_id=str(data["task_id"]), revision=data["revision"],
+                  purpose=str(data["purpose"]), seed=data["seed"])
+
+
+def plan_from_original(root: Path, inventory: dict[str, str]) -> BatchPlan:
+    """Rebuild the frozen joint ``BatchPlan`` from its pinned ``plan.json`` original."""
+    raw = _original(root, inventory, "plan.json")
+    try:
+        previous = raw["previous"]
+        policy = raw["policy"]
+        seeds = raw["seeds"]
+        plan = BatchPlan(
+            previous=Previous(
+                facts=tuple(str(item) for item in previous["facts"]),
+                independent=tuple((str(name), int(count))
+                                  for name, count in previous["independent"]),
+                propositions=tuple(str(item) for item in previous["propositions"]),
+                commit=str(previous["commit"]),
+                snapshot_digest=str(previous["snapshot_digest"])),
+            policy=BatchPolicy(
+                batch_id=str(policy["batch_id"]), root=policy["root"],
+                sampler_version=str(policy["sampler_version"]),
+                batch_size=policy["batch_size"], max_revisions=policy["max_revisions"],
+                workers=policy["workers"],
+                categories=tuple((str(name), int(count)) for name, count in policy["categories"]),
+                demands=tuple(Demand(
+                    cell=_cell(item["cell"]), kind=str(item["kind"]),
+                    category=str(item["category"]), base=item["base"], goal=item["goal"],
+                    cost=_funds(item["cost"]), baseline_sha256=item["baseline_sha256"])
+                    for item in policy["demands"])),
+            archive=str(raw["archive"]),
+            remaining=_funds(raw["remaining"]),
+            selected=tuple(Pick(cell=_cell(item["cell"]), reason=str(item["reason"]),
+                                seed=_sample(item["seed"]),
+                                reserved=_funds(item["reserved"]))
+                           for item in raw["selected"]),
+            skipped=tuple(Skip(cell=_cell(item["cell"]), reason=str(item["reason"]))
+                          for item in raw["skipped"]),
+            seeds=SeedTable(root=seeds["root"],
+                            sampler_version=str(seeds["sampler_version"]),
+                            batch_id=str(seeds["batch_id"]),
+                            rows=tuple(_sample(item) for item in seeds["rows"]),
+                            algorithm=str(seeds["algorithm"])),
+            reserved=_funds(raw["reserved"]),
+            spent=_funds(raw["spent"]),
+        )
+    except (KeyError, TypeError) as exc:
+        raise ValueError("invalid plan original") from exc
+    if _encode(asdict(plan)) != _encode(raw):
+        raise ValueError("plan original differs from its fields")
+    return plan
 
 
 def _physical_candidate(row: dict[str, Any], task: TaskArchive) -> None:
