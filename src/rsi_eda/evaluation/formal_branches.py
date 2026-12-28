@@ -15,6 +15,18 @@ from pathlib import Path
 from uuid import uuid4
 
 from rsi_eda import SYSTEM_NAME
+from rsi_eda.drs.formal_booking import FormalLedger
+from rsi_eda.drs.formal_model import (
+    ClaimRegistration, FormalDesign, FormalFreeze, FormalManifest, FormalPolicy, FormalRunResult,
+    PairBooking,
+)
+from rsi_eda.drs.formal_run import run_formal_drs
+from rsi_eda.drs.formal_runtime import FormalRuntime
+from rsi_eda.drs.formal_settlement import FormalLearn
+from rsi_eda.drs.formal_source import FormalPrefix
+from rsi_eda.drs.formal_validation import (
+    FormalP09Plan, IndependentCase, IndependentRow, RescoreResult,
+)
 from rsi_eda.evaluation.branches import _cost, _feedback, _history, _registry
 from rsi_eda.evaluation.budgets import Exploration, Resources
 from rsi_eda.evaluation.manifest import Memory, checked_path, check_locations
@@ -319,3 +331,28 @@ def fork_formal_e2(prefix_ref: Path, expected_digest: str, index_sha: str,
     (out / "release.json").write_bytes(views.record())
     views.verify()
     return views
+
+
+def formal_drs_increment(
+    prefix: FormalPrefix, *, registration: ClaimRegistration | None, design: FormalDesign,
+    booking: PairBooking, manifest: FormalManifest | None, policy: FormalPolicy,
+    runtime: FormalRuntime | None, ledger: FormalLedger, output: Path, freeze: FormalFreeze,
+    learn: FormalLearn | None = None, validation: tuple[IndependentCase, ...] = (),
+    rescore: Callable[[tuple[IndependentRow, ...]], str | RescoreResult] | None = None,
+    p09: FormalP09Plan | None = None, published: tuple[str, ...] = (),
+    touched: tuple[str, ...] = (),
+) -> DrsIncrement:
+    """Run the E11 paired-DRS learning increment from the formal prefix.
+
+    The registered claim, design, booking, freeze and runtime are the caller's;
+    this only runs the one formal pair and maps a stalled, invalid or empty
+    plan to the branch's stall reasons.
+    """
+    result: FormalRunResult = run_formal_drs(
+        prefix, registration, design, booking, manifest, policy, runtime, ledger, output,
+        freeze=freeze, learn=learn, validation=validation, published=published,
+        touched=touched, rescore=rescore, p09=p09)
+    stalled: tuple[str, ...] = ()
+    if result.stalled or result.invalid or result.planned == 0:
+        stalled = tuple(result.reasons) or ("no valid paired result",)
+    return DrsIncrement(index=result.index, stalled=stalled)

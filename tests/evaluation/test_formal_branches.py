@@ -136,3 +136,29 @@ def test_formal_fork_rejects_a_drs_index_for_another_prefix(tmp_path: Path) -> N
     policy = FormalForkPolicy(tmp_path / "fork", INCREMENT, config.settlement)
     with pytest.raises(ValueError, match="paired"):
         fork_formal_e2(ref, digest, index_sha, policy, FormalForkDrivers(wide=wide, drs=drs))
+
+
+def test_formal_drs_increment_maps_the_formal_run_result(tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    import rsi_eda.evaluation.formal_branches as fb
+
+    args: dict[str, Any] = dict(registration=None, design=cast(Any, None), booking=cast(Any, None),
+                                manifest=None, policy=cast(Any, None), runtime=None,
+                                ledger=cast(Any, None), output=tmp_path, freeze=cast(Any, None))
+    index = tmp_path / "D" / "index.json"
+    done = SimpleNamespace(index=index, planned=1, valid=1, stalled=0, invalid=0, reasons=())
+    monkeypatch.setattr(fb, "run_formal_drs", lambda *a, **k: done)
+    increment = fb.formal_drs_increment(cast(Any, None), **args)
+    assert increment.index == index and not increment.stalled
+    stalled = SimpleNamespace(index=index, planned=0, valid=0, stalled=1, invalid=0,
+                              reasons=("no eligible claim",))
+    monkeypatch.setattr(fb, "run_formal_drs", lambda *a, **k: stalled)
+    increment = fb.formal_drs_increment(cast(Any, None), **args)
+    assert increment.stalled == ("no eligible claim",)
+    silent = SimpleNamespace(index=index, planned=0, valid=0, stalled=1, invalid=0, reasons=())
+    monkeypatch.setattr(fb, "run_formal_drs", lambda *a, **k: silent)
+    increment = fb.formal_drs_increment(cast(Any, None), **args)
+    assert increment.stalled == ("no valid paired result",)
