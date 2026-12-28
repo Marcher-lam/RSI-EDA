@@ -553,8 +553,12 @@ def test_adapter_rejects_malformed_reports_drift_and_timeouts(tmp_path: Path) ->
     adapter2 = _adapter(built, gateway2, root)
     adapter2.normalize(spec)
     initial = adapter2.initial_drc(spec)
-    with pytest.raises(FormalAdapterError, match="did not change"):
-        adapter2.final_drc(spec, initial, "translate_x")
+    same_report_final = adapter2.final_drc(spec, initial, "translate_x")
+    assert same_report_final.report_digest == initial.report_digest
+    assert same_report_final.gds_sha256 != initial.gds_sha256
+    assert same_report_final.outcome == "violation"
+    assert same_report_final.new_locations == ()
+    assert same_report_final.new_via is False
     with pytest.raises(FormalAdapterError, match="action mismatch"):
         adapter2.final_drc(spec, initial, "move_left")
     same_gds = dict(reports)

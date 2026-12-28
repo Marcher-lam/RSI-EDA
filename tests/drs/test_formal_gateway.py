@@ -955,15 +955,24 @@ def test_gateway_final_candidate_and_sanity_failures(tmp_path: Path) -> None:
     root.mkdir()
     built = _fixture(root)
     executor = FakeExecutor(built)
-    gateway = _gateway(built, executor)
+    config = _config()
+    gateway = _gateway(built, executor, config=config)
     adapter = _adapter(built, gateway)
     spec = _spec("C", _design())
     _prepare(adapter, spec)
-    assert gateway.drc_report(spec, "initial", "").hard_status == "PASSED"
-    executor.drc_report_override[("C", "final")] = (
-        built.materials.reports["C"].path.read_bytes())
-    with pytest.raises(GatewayError, match="final report digest did not change"):
-        gateway.drc_report(spec, "final", "translate_x")
+    initial_report = gateway.drc_report(spec, "initial", "")
+    assert initial_report.hard_status == "PASSED"
+    same_raw = built.materials.reports["C"].path.read_bytes()
+    executor.drc_report_override[("C", "final")] = same_raw
+    final_report = gateway.drc_report(spec, "final", "translate_x")
+    assert _sha(same_raw) == final_report.report_sha256
+    assert final_report.report_sha256 == initial_report.report_sha256
+    assert final_report.gds_sha256 != initial_report.gds_sha256
+    assert final_report.hard_status == "PASSED"
+    assert final_report.markers == initial_report.markers
+    assert [name for name, _ in executor.calls].count("start_drc") == 2
+    assert config.ledger.balance("drc").charged == 2
+    assert config.ledger.balance("drc").completed == 2
     root = tmp_path.resolve() / "final-malformed"
     root.mkdir()
     built = _fixture(root)

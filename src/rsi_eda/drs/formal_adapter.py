@@ -649,8 +649,6 @@ class FormalAdapter:
                 or initial.gds_sha256 != stored_initial.gds_sha256):
             raise FormalAdapterError("initial report binding missing")
         report = self._report(request, "final", action)
-        if report.report_sha256 == initial.report_digest:
-            raise FormalAdapterError("final report digest did not change")
         if report.gds_sha256 == initial.gds_sha256:
             raise FormalAdapterError("final GDS digest did not change")
         markers = self._markers[request.side, "final"]

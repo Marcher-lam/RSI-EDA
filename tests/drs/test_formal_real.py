@@ -34,6 +34,7 @@ from rsi_eda.drs.formal_model import (
 )
 from rsi_eda.drs.formal_run import (
     close_formal,
+    judge_formal_pair,
     replay_formal,
     restore_formal,
     run_formal_drs,
@@ -443,7 +444,7 @@ def _v8_prefix() -> Any:
                               formal_real.V8_INDEX_SHA)
 
 
-def _add_world(root: Path) -> dict[str, Any]:
+def _add_world(root: Path, *, invariant_control: bool = False) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
     prefix = _v8_prefix()
     design = formal_real.design()
@@ -493,15 +494,14 @@ def _add_world(root: Path) -> dict[str, Any]:
         writer=WriterPolicy(registered=("publisher",), lock_timeout_ms=100),
         coordinator=CoordinatorPolicy(), registry=formal_real.memory_registry(design),
         archive=archive, permits=permits)
-    scalar = {
-        (side, "initial", "gds"): _ADD_BYTES[(side, "initial_gds")]
-        for side in ("C", "T")}
     for index, side in enumerate(("C", "T")):
-        g2 = "ADVANCE" if side == "C" else "REJECTED"
+        g2 = ("ADVANCE" if side == "C" and not invariant_control else "REJECTED")
         outcome = "succeeded" if g2 == "ADVANCE" else "failed"
         initial_gds = _ADD_BYTES[(side, "initial_gds")]
         final_gds = _ADD_BYTES[(side, "final_gds")]
-        report = _ADD_BYTES[(side, "final_report")]
+        report = (_ADD_BYTES[(side, "initial_report")]
+                  if invariant_control and side == "C"
+                  else _ADD_BYTES[(side, "final_report")])
         record = EvidenceRecord(
             evidence_id=ADD_REFS[index], run_id=reserved.identity,
             task_id=formal_real.PAIR_ID, revision=0, attempt_id=0,
@@ -516,7 +516,8 @@ def _add_world(root: Path) -> dict[str, Any]:
     scope = formal_scope(claim, design)
     revision = formal_add_revision(claim, design, scope, ADD_REFS)
     learn = FormalLearn(archive, settlement_policy, ADD_REFS, revision)
-    runtime = _AddRuntime()
+    runtime: Any = (_InvariantAddRuntime() if invariant_control
+                    else _AddRuntime())
     state = prefix.prefix.state
     source_memory = Path(str(state["memory"]))
     old_pointer = read_pointer(ObjectStore(source_memory))
@@ -595,6 +596,47 @@ class _AddRuntime:
     def g2(self, request: FormalSideSpec, initial: FormalStageResult,
            final: FormalStageResult) -> str:
         return "ADVANCE" if request.side == "C" else "REJECTED"
+
+
+OUTSIDE_MARKER = "V2.M3.EN.2:" + _marker_key(2720, 3204) + ":1"
+INSIDE_MARKER = "V2.M3.EN.2:" + _marker_key(3076, 3204) + ":1"
+
+
+class _InvariantAddRuntime(_AddRuntime):
+    """C final report/markers equal initial (VIA-cell M3 union masks edit)."""
+
+    def initial_drc(self, request: FormalSideSpec) -> FormalStageResult:
+        return FormalStageResult(
+            request.side, "initial", "ADMITTED",
+            _sha(_ADD_BYTES[(request.side, "initial_report")]),
+            _sha(_ADD_BYTES[(request.side, "initial_gds")]),
+            outcome="clean", rule_bundle=formal_real.RULE_BUNDLE, unit="DBU",
+            measure=(0, 4), markers=(OUTSIDE_MARKER,),
+            target_rule=formal_real.TARGET_RULE, initial_target_count=0,
+            target_new_count=0, target_remaining_count=0)
+
+    def final_drc(self, request: FormalSideSpec, initial: FormalStageResult,
+                  action: str) -> FormalStageResult:
+        violation = request.side == "T"
+        report = (_ADD_BYTES[(request.side, "final_report")] if violation
+                  else _ADD_BYTES[(request.side, "initial_report")])
+        markers = ((OUTSIDE_MARKER, INSIDE_MARKER) if violation
+                   else (OUTSIDE_MARKER,))
+        return FormalStageResult(
+            request.side, "final", "REPORTED", _sha(report),
+            _sha(_ADD_BYTES[(request.side, "final_gds")]),
+            action_digest=_sha(action.encode()), hard_status="PASSED",
+            outcome="violation" if violation else "clean",
+            rule_bundle=formal_real.RULE_BUNDLE, unit="DBU", measure=(0, 4),
+            markers=markers, new_via=False,
+            target_rule=formal_real.TARGET_RULE, initial_target_count=0,
+            target_new_count=1 if violation else 0,
+            target_remaining_count=0,
+            new_locations=(INSIDE_MARKER,) if violation else ())
+
+    def g2(self, request: FormalSideSpec, initial: FormalStageResult,
+           final: FormalStageResult) -> str:
+        return "REJECTED"
 
 
 def test_formal_add_path_publish_and_p09_miss_hit_exclude(tmp_path: Path) -> None:
@@ -916,3 +958,131 @@ def test_package_material_binding_tamper_and_precheck(
     with pytest.raises(ValueError, match="booking inputs missing gds C digest"):
         Driver(root).freeze()
     config_path.write_bytes(original_config)
+
+
+def test_real_c_arm_invariant_report_adapter_g2_and_refuted(
+        tmp_path: Path) -> None:
+    from .test_formal_adapter import FakeParser, _materials
+
+    root = (tmp_path / "real-c").resolve()
+    root.mkdir(parents=True)
+    claim_world = _add_world(tmp_path / "claim")
+    design = claim_world["design"]
+    outside_key = _marker_key(2720, 3204)
+    inside_key = _marker_key(3076, 3204)
+    raw = (
+        "<?xml version=\"1.0\"?><report-database><top-cell>Block2</top-cell>"
+        "<categories><category><name>'V2.M3.EN.2'</name></category></categories>"
+        f"<items><item><category>'V2.M3.EN.2'</category><values>"
+        f"<value>{outside_key}</value></values></item></items>"
+        "</report-database>").encode()
+
+    class InvariantParser(FakeParser):
+        def build_drc_json(self, parsed: dict[str, Any], case_name: str,
+                           design_type: str) -> dict[str, Any]:
+            _ = parsed, case_name, design_type
+            return {"rules": {"V2.M3.EN.2": {
+                "violations": [{"key": outside_key}],
+                "violation_count": 1}}, "total_violations": 1}
+
+        def _violation_dedupe_key(self, violation: dict[str, Any]) -> str:
+            return str(violation["key"])
+
+    built = _materials(root, raw={"C": raw, "T": raw}, targets=())
+    am = built.materials
+    outside = ("V2.M3.EN.2", outside_key, 1)
+    inside = ("V2.M3.EN.2", inside_key, 1)
+    common: dict[str, Any] = dict(
+        hard_items=_hard_items(), rule_bundle=formal_real.RULE_BUNDLE,
+        unit="DBU", measure=(0, 4),
+        deck_sha256=str(am.assets.entries["deck"].sha256),
+        target_rule=formal_real.TARGET_RULE, window=formal_real.TARGET_WINDOW)
+    reports = {
+        ("C", "initial"): DrcReport(
+            am.gds["C"].sha256 or "", am.reports["C"].sha256 or "",
+            markers=(outside,), **common),
+        ("T", "initial"): DrcReport(
+            am.gds["T"].sha256 or "", am.reports["T"].sha256 or "",
+            markers=(outside,), **common),
+        ("C", "final"): DrcReport(
+            _sha(b"c-final-gds"), am.reports["C"].sha256 or "",
+            markers=(outside,), **common),
+        ("T", "final"): DrcReport(
+            _sha(b"t-final-gds"), _sha(b"t-final-report"),
+            markers=(outside, inside), **common),
+    }
+    gateway = FakeGateway(expected=built.expected, reports=reports,
+                          parser=InvariantParser())
+    adapter = FormalAdapter(
+        gateway,
+        AdapterGrant(_adapter_manifest(), "rt-offline-approval", (root,)),
+        am)
+
+    def spec(side: Literal["C", "T"]) -> FormalSideSpec:
+        return FormalSideSpec(
+            side, formal_real.PAIR_ID, "0" * 64, "1" * 64, "clean", "clean",
+            formal_real.ACTION, formal_real.RULE_BUNDLE, "DBU", (0, 4),
+            design.derived, "Block5", (formal_real.G03_INPUT_DIGEST,), 7,
+            formal_real.CLAIM_ID, design)
+
+    spec_c, spec_t = spec("C"), spec("T")
+    for item in (spec_c, spec_t):
+        assert adapter.install_before(item)
+        assert adapter.route(item)
+        assert adapter.normalize(item)
+        assert adapter.sanity(item) == "clean"
+        assert adapter.install_after(item)
+    initial_c = adapter.initial_drc(spec_c)
+    initial_t = adapter.initial_drc(spec_t)
+    assert initial_c.outcome == "clean" and initial_t.outcome == "clean"
+    assert initial_c.initial_target_count == 0
+    final_c = adapter.final_drc(spec_c, initial_c, formal_real.ACTION)
+    final_t = adapter.final_drc(spec_t, initial_t, formal_real.ACTION)
+    assert final_c.report_digest == initial_c.report_digest
+    assert final_c.gds_sha256 != initial_c.gds_sha256
+    assert final_c.outcome == "clean" and final_c.new_locations == ()
+    assert final_c.new_via is False and final_c.target_new_count == 0
+    assert final_t.outcome == "violation" and final_t.new_locations
+    assert final_t.target_new_count == 1
+    g2_c = adapter.g2(spec_c, initial_c, final_c)
+    g2_t = adapter.g2(spec_t, initial_t, final_t)
+    assert g2_c == "REJECTED" and g2_t == "REJECTED"
+    verdict = judge_formal_pair(
+        claim_world["claim"], design,
+        {"C": initial_c, "T": initial_t}, {"C": final_c, "T": final_t},
+        {"C": g2_c, "T": g2_t}, {"C": True, "T": True}, (), True)
+    assert verdict.status == "REFUTED"
+    assert verdict.g2 == ("REJECTED", "REJECTED")
+    assert any("observed clean/violation" in reason
+               for reason in verdict.reasons)
+
+
+def test_real_c_arm_invariant_report_add_publish_and_p09(
+        tmp_path: Path) -> None:
+    world = _add_world(tmp_path / "invariant", invariant_control=True)
+    result = run_formal_drs(
+        world["prefix"], world["registration"], world["design"],
+        world["booking"], world["manifest"], world["policy"],
+        world["runtime"], FormalLedger(10), world["output"],
+        freeze=world["freeze"], learn=world["learn"], p09=world["plan"],
+        published=("evt-1",))
+    assert result.refuted == 1 and result.published is True
+    assert result.receipt is not None and result.pending == ""
+    assert result.check is not None and result.check.passed
+    assert result.check.rescore == "0.25"
+    assert result.hits == ("g07-ind-positive-reserve4",)
+    assert result.excluded == ("g07-ind-negative-reserve0",)
+    row = json.loads(result.index.read_bytes())
+    assert (row["stages"]["C"]["final"]["report_digest"]
+            == row["stages"]["C"]["initial"]["report_digest"])
+    assert row["stages"]["C"]["final"]["new_locations"] == []
+    assert row["stages"]["T"]["final"]["new_locations"]
+    assert row["verdict"]["status"] == "REFUTED"
+    assert row["verdict"]["g2"] == ["REJECTED", "REJECTED"]
+    assert row["learn"]["published"] is True
+    assert row["learn"]["replay"]["ok"] is True
+    assert row["p09"]["post_publish"] is True
+    close_formal(world["output"], world["prefix"])
+    restored = restore_formal(world["output"] / "anchor.json", world["prefix"])
+    assert restored.p09_plan_digest == result.p09_plan_digest
+    assert replay_formal(world["output"] / "anchor.json", world["prefix"]).ok

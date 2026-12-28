@@ -1003,8 +1003,6 @@ class FormalToolGateway:
         if not isinstance(report_bytes, (bytes, bytearray)):
             raise GatewayError("invalid DRC report bytes")
         report_sha = _digest_bytes(bytes(report_bytes))
-        if report_sha == initial.report_sha256:
-            raise GatewayError("final report digest did not change")
         official = normalize_block(report_path, script_path,
                                    self._materials.case, parser)
         if official.status != "OK":
