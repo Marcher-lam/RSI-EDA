@@ -39,6 +39,7 @@ from rsi_eda.memory.settlement import SettlementPolicy
 from rsi_eda.memory.snapshot import SnapshotRef, verify_snapshot
 from rsi_eda.memory.view import ViewPolicy, export_view
 from rsi_eda.wide.prefix import Prefix, restore_prefix
+from rsi_eda.wide.run import restore_joint
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,7 @@ class WideIncrement:
 
     index: Path
     stalled: tuple[str, ...] = ()
+    evidence_sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,7 @@ class FormalBranchView:
     stalled: tuple[str, ...]
     registration: Path
     policy_digest: str
+    evidence_sha: str = ""
 
     @property
     def release(self) -> Path:
@@ -140,7 +143,8 @@ class FormalBranchView:
 
     def record(self) -> bytes:
         return canonical_bytes((self.session, str(self.store), self.memory, self.bill, self.stalled,
-                                self.policy_digest, str(self.index), self.digest))
+                                self.policy_digest, str(self.index), self.digest,
+                                self.evidence_sha))
 
     def verify(self) -> None:
         directory = checked_path(self.registration).parent
@@ -179,10 +183,16 @@ class FormalBranchView:
             commit = wide.state["commit"]
             if _cost(wide)[1] != self.bill.spent or Path(wide.state["memory"]) != self.store:
                 raise ValueError("Wide cost or output mismatch")
+            if self.evidence_sha:
+                joint = checked_path(self.index.parent / "index.json")
+                if sha256(joint.read_bytes()).hexdigest() != self.evidence_sha:
+                    raise ValueError("Wide evidence pin differs")
         elif index == 0:
-            if self.bill.spent != Resources():
+            if self.bill.spent != Resources() or self.evidence_sha:
                 raise ValueError("unexpected stalled Wide charges")
         else:
+            if self.evidence_sha:
+                raise ValueError("unexpected paired evidence pin")
             cost, published = _formal_paired_cost(self.index, plan)
             if cost != self.bill.spent:
                 raise ValueError("wrong paired evidence")
@@ -253,7 +263,8 @@ class FormalBranchViews:
 
 
 def _publish(index: Path, session: str, bill: Exploration, rules: SettlementPolicy,
-             registration: Path, policy_digest: str, stalled: tuple[str, ...] = ()) -> FormalBranchView:
+             registration: Path, policy_digest: str, stalled: tuple[str, ...] = (),
+             evidence_sha: str = "") -> FormalBranchView:
     store = ObjectStore(index.parent / "memory")
     tip = read_pointer(store)
     ref = SnapshotRef(tip.snapshot_id, tip.sha256)
@@ -272,7 +283,7 @@ def _publish(index: Path, session: str, bill: Exploration, rules: SettlementPoli
                              view.view_id, digest)
     side = FormalBranchView(session, store.root, request, memory, bill, index,
                             sha256(index.read_bytes()).hexdigest(), stalled,
-                            registration, policy_digest)
+                            registration, policy_digest, evidence_sha)
     with (index.parent / "branch.json").open("xb") as out:
         out.write(side.record())
     if sha256(registration.read_bytes()).hexdigest() != policy_digest:
@@ -306,7 +317,10 @@ def fork_formal_e2(prefix_ref: Path, expected_digest: str, index_sha: str,
 
     wide = drivers.wide(p, increment, out / "W")
     w_index = checked_path(wide.index)
+    w_evidence = ""
     if wide.stalled:
+        if wide.evidence_sha:
+            raise ValueError("unexpected pre-stall Wide evidence pin")
         w_cost = Resources()
     else:
         w_prefix = restore_prefix(w_index, sha256(w_index.read_bytes()).hexdigest())
@@ -314,10 +328,19 @@ def fork_formal_e2(prefix_ref: Path, expected_digest: str, index_sha: str,
         if Path(w_prefix.state["memory"]) != w_index.parent / "memory":
             raise ValueError("Wide output store differs from its prefix")
         w_cost = _cost(w_prefix)[1]
+        w_evidence = wide.evidence_sha
+        if w_evidence:
+            joint = w_index.parent / "index.json"
+            if (not joint.is_file() or joint.is_symlink()
+                    or sha256(joint.read_bytes()).hexdigest() != w_evidence):
+                raise ValueError("Wide evidence pin differs")
+            joint = checked_path(joint)
+            if restore_joint(joint, w_evidence) != w_prefix:
+                raise ValueError("Wide joint evidence differs from its prefix")
     w_bill = Exploration("continue_wide", loaded.digest, loaded.reserved, loaded.spent,
                          increment, w_cost, stalled=bool(wide.stalled), verified=True)
     w_view = _publish(w_index, sessions[0], w_bill, policy.rules, registration, policy_digest,
-                      tuple(wide.stalled))
+                      tuple(wide.stalled), w_evidence)
 
     drs = drivers.drs(p, increment, out / "D")
     d_index = checked_path(drs.index)

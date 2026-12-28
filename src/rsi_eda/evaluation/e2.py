@@ -151,7 +151,7 @@ class ExperimentReport:
                 or any(g.formal != self.formal for g in self.groups)
                 or tuple(g.mode for g in self.groups) != ("equal_repair", "equal_total")):
             raise ValueError("wrong experiment registration")
-        _layout((self.groups[0].plan, self.groups[1].plan), views)
+        _layout((self.groups[0].plan, self.groups[1].plan), views, formal=self.formal)
         for group in self.groups:
             group.verify(views)
 
@@ -467,6 +467,33 @@ def check_formal_contacts(plan: FrozenPlan, contacts: tuple[_Contacts, ...]) -> 
     _disclosure(plan, list(contacts))
 
 
+def _check_formal_contacts(plan: FrozenPlan, views: BranchViews) -> None:
+    """Disclose the pinned formal W prefix, continue_wide and paired_drs originals."""
+    from rsi_eda.evaluation.formal_contacts import formal_paired_contacts, formal_wide_contacts
+
+    registration = json.loads(read_proof(views.wide.registration, views.wide.policy_digest))
+    if (registration.get("formal") is not True or registration.get("controlled") is not False
+            or registration.get("system") != SYSTEM_NAME):
+        raise ValueError("not a formal branch registration")
+    prefix = checked_path(Path(str(registration["path"])))
+    if prefix.name != "prefix.json":
+        raise ValueError("not a formal branch registration")
+    index_sha = str(registration["index_sha"])
+    contacts = [formal_wide_contacts("prefix", checked_path(prefix.parent / "index.json"),
+                                     index_sha)]
+    if not views.wide.stalled:
+        evidence = getattr(views.wide, "evidence_sha", "")
+        if (not isinstance(evidence, str) or len(evidence) != 64
+                or any(c not in "0123456789abcdef" for c in evidence)):
+            raise ValueError("unpinned formal Wide evidence")
+        joint = checked_path(views.wide.index.parent / "index.json")
+        contacts.append(formal_wide_contacts("continue_wide", joint, evidence))
+    contacts.extend(formal_paired_contacts(
+        views.drs.index, views.drs.digest, prefix=str(registration["prefix"]),
+        index_sha=index_sha))
+    _disclosure(plan, contacts)
+
+
 def _check_contacts(plan: FrozenPlan, views: BranchViews, prefix: Prefix) -> None:
     """Combine frozen E01 provenance with actual E11 evidence across rule grids."""
     key = next(s["key"] for b in prefix.state["batches"] for s in b["samples"])
@@ -479,7 +506,7 @@ def _check_contacts(plan: FrozenPlan, views: BranchViews, prefix: Prefix) -> Non
 
 
 def _layout(plans: tuple[FrozenPlan, FrozenPlan], views: BranchViews, *,
-            allow_partial: bool = False) -> dict[str, str]:
+            allow_partial: bool = False, formal: bool = False) -> dict[str, str]:
     if (type(plans) is not tuple or len(plans) != 2 or tuple(p.plan.allocation.mode for p in plans)
             != ("equal_repair", "equal_total") or plans[0].ref.key == plans[1].ref.key):
         raise ValueError("independent budget modes required")
@@ -520,13 +547,18 @@ def _layout(plans: tuple[FrozenPlan, FrozenPlan], views: BranchViews, *,
                 != tuple(s.source for s in b.plan.allocation.shares)):
             raise ValueError("budget groups differ outside their allocations")
     if good:
-        _check_contacts(good[0], views, opened)
+        from rsi_eda.evaluation.formal_branches import FormalBranchViews
+
+        if formal and isinstance(views, FormalBranchViews):
+            _check_formal_contacts(good[0], views)
+        else:
+            _check_contacts(good[0], views, opened)
     return rejected
 
 
 def run_e2(manifests: tuple[FrozenPlan, FrozenPlan], branch_views: BranchViews,
            drivers: Drivers, *, formal: bool = False) -> ExperimentReport:
-    rejected = _layout(manifests, branch_views, allow_partial=True)
+    rejected = _layout(manifests, branch_views, allow_partial=True, formal=formal)
 
     def admitted(plan: FrozenPlan) -> GroupReport:
         if error := rejected.get(plan.ref.key):
@@ -600,7 +632,7 @@ def read_e2(manifests: tuple[FrozenPlan, FrozenPlan], views: BranchViews,
             evidence: Callable[[RunScope], Evidence], *, formal: bool = False) -> ExperimentReport:
     """Read the two sealed groups without an actor or a repair/score runner."""
     views.verify()
-    _layout(manifests, views)
+    _layout(manifests, views, formal=formal)
     repair, total = manifests
     first = _read_group(repair, views, evidence, formal=formal)
     second = _read_group(total, views, evidence, formal=formal)

@@ -138,6 +138,75 @@ def test_formal_fork_rejects_a_drs_index_for_another_prefix(tmp_path: Path) -> N
         fork_formal_e2(ref, digest, index_sha, policy, FormalForkDrivers(wide=wide, drs=drs))
 
 
+def test_formal_fork_pins_the_wide_joint_index(tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    from typing import Any
+
+    import rsi_eda.evaluation.formal_branches as fb
+
+    ref, digest, index_sha, parent, config = formal_prefix(tmp_path)
+    seen: list[tuple[Path, str]] = []
+
+    def drs(prefix: Prefix, increment: Resources, out: Path) -> DrsIncrement:
+        out.mkdir()
+        fork_controlled(parent, out / "memory", config.settlement.registry)
+        index = out / "index.json"
+        index.write_bytes(json.dumps(dict(
+            formal=True, controlled=False, pending="",
+            prefix=prefix.digest, index_sha=index_sha,
+            spent=4, remaining=increment.drc - 4,
+            ledger=dict(spent=4, remaining=increment.drc - 4),
+            learn=dict(published=False), receipt=None)).encode())
+        return DrsIncrement(index=index)
+
+    def run(prefix: Prefix, increment: Resources, out: Path,
+            restored: dict[str, Any]) -> tuple[WideIncrement, str]:
+        result = run_wide(config.wide, ObjectStore(Path(prefix.state["memory"])),
+                          policy=config.settlement, output=out,
+                          expected_digest=config.recording_digest, workers=1)
+        index = out / "index.json"
+        index.write_bytes(b'{"fake": "joint"}')
+        pin = sha256(index.read_bytes()).hexdigest()
+        restored["prefix"] = result.prefix
+        return WideIncrement(index=result.prefix.ref, evidence_sha=pin), pin
+
+    def mismatch(prefix: Prefix, increment: Resources, out: Path) -> WideIncrement:
+        increment_result, _ = run(prefix, increment, out, {})
+        return WideIncrement(index=increment_result.index, evidence_sha="0" * 64)
+
+    base = FormalForkPolicy(tmp_path / "mismatch", INCREMENT, config.settlement)
+    with pytest.raises(ValueError, match="evidence pin differs"):
+        fork_formal_e2(ref, digest, index_sha, base,
+                       FormalForkDrivers(wide=mismatch, drs=drs))
+
+    restored: dict[str, Any] = {}
+
+    def restore(joint: Path, sha: str) -> Prefix:
+        seen.append((joint, sha))
+        prefix: Prefix = restored["prefix"]
+        assert sha == sha256(joint.read_bytes()).hexdigest()
+        return prefix
+
+    def pinned(prefix: Prefix, increment: Resources, out: Path) -> WideIncrement:
+        increment_result, _ = run(prefix, increment, out, restored)
+        return increment_result
+
+    monkeypatch.setattr(fb, "restore_joint", restore)
+    policy = FormalForkPolicy(tmp_path / "pinned", INCREMENT, config.settlement)
+    views = fork_formal_e2(ref, digest, index_sha, policy,
+                           FormalForkDrivers(wide=pinned, drs=drs))
+    assert views.wide.evidence_sha
+    assert seen == [((tmp_path / "pinned" / "W" / "index.json").resolve(),
+                     views.wide.evidence_sha)]
+    views.verify()
+    index = tmp_path / "pinned" / "W" / "index.json"
+    original = index.read_bytes()
+    index.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="evidence pin"):
+        views.wide.verify()
+    index.write_bytes(original)
+
+
 def test_formal_drs_increment_maps_the_formal_run_result(tmp_path: Path,
                                                          monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
