@@ -389,11 +389,11 @@ For a proposal, choose one target exactly as listed. The "program" string must b
 lines of Python and nothing else:
 edit('ROLE', 'KIND', DELTA)
 verify()
-Use positional literal arguments only: ROLE is the quoted role string, KIND is one of the kinds
-listed in that object's actions (translate_x, move_left or move_right), DELTA is a signed
-nonzero integer within max_delta. No comments, no keyword arguments, no imports and no other
-statements or calls. translate_x shifts the whole rectangle in x. move_left and move_right
-change just the named x edge by delta. For move_edge choose move_left or move_right. A shared
+Use positional literal arguments only: ROLE is the quoted role string and DELTA is a signed
+nonzero integer within max_delta. KIND must be translate_x when the object's actions list
+translate_x; when its actions list move_edge use move_left or move_right. No comments, no
+keyword arguments, no imports and no other statements or calls. translate_x shifts the whole
+rectangle in x. move_left and move_right change just the named x edge by delta. A shared
 source edge changes in every rotated or mirrored placement. Respect protected objects and bounds.
 verify() locks this draft and consumes one preview.
 submit is a top-level request for a simulated judgment only.
