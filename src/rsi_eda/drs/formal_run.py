@@ -54,6 +54,7 @@ from rsi_eda.drs.formal_validation import (
     IndependentCase,
     IndependentCheck,
     IndependentRow,
+    MemoryFormalRetrieval,
     RescoreResult,
     check_formal_independent,
     check_independent,
@@ -220,6 +221,9 @@ def _failed_p09_check(plan: FormalP09Plan, reason: str,
 
 
 def _resolved_publication_plan(plan: FormalP09Plan, output: Path) -> FormalP09Plan:
+    if type(plan.retrieval) is not MemoryFormalRetrieval:
+        raise ValueError(
+            "post-publish validation requires exact MemoryFormalRetrieval")
     root = output / "memory"
     memory_root = root.resolve()
     if plan.query.new.store_root.resolve() != memory_root:
@@ -409,6 +413,11 @@ def run_formal_drs(
         problem = formal_p09_problem(p09, p09_anchor, claim=claim, design=design)
         if problem:
             raise ValueError(f"formal P09 plan mismatch: {problem}")
+        if p09.post_publish and (
+                p09.query.new.store_root.resolve()
+                != (output / "memory").resolve()):
+            raise ValueError(
+                "formal P09 plan mismatch: new store must be output memory")
     if manifest is None:
         reason = "missing formal manifest"
         return finish("STALLED", planned=1, stalled=1, reasons=(reason,),
@@ -565,11 +574,9 @@ def run_formal_drs(
                 (), False, reg_digest, freeze.registration_sha256,
                 len(published), "interrupted")
 
-    if p09 is not None and p09.post_publish and (
-            (p09.query.new.store_root.resolve() != (output / "memory").resolve())):
-        raise ValueError("formal P09 plan mismatch: new store must be output memory")
-    if p09 is None:
-        check = run_check(None)
+    p09_post_record: dict[str, object] | None = None
+    if p09 is None or (p09 is not None and not p09.post_publish):
+        check = run_check(p09)
         if interrupted is None and verdict.status == "REFUTED":
             if not policy.learn_refuted:
                 pending = "formal Learn disabled by policy"
@@ -662,38 +669,39 @@ def run_formal_drs(
                 check = run_check(resolved)
                 if interrupted is None and not check.passed and not pending:
                     pending = "independent validation failed or missing"
-        elif p09.post_publish:
+                if check.plan_digest:
+                    p09_post_record = formal_plan_record(
+                        resolved, rescore_audit=check.rescore_audit,
+                        post_publish=True)
+                    check = replace(
+                        check, plan_digest=str(p09_post_record["plan_digest"]))
+        else:
             check = _failed_p09_check(
                 p09, "post-publish independent validation requires publication",
                 reg_digest, freeze.registration_sha256, published)
             checked_plan = None
-        else:
-            check = run_check(p09)
     elif verdict.status == "REFUTED":
         if not policy.learn_refuted:
             pending = "formal Learn disabled by policy"
         elif learn is None:
             pending = "no approved Learn input"
-        if p09.post_publish:
-            check = _failed_p09_check(
-                p09, "post-publish independent validation requires publication",
-                reg_digest, freeze.registration_sha256, published)
-            checked_plan = None
-        else:
-            check = run_check(p09)
+        check = _failed_p09_check(
+            p09, "post-publish independent validation requires publication",
+            reg_digest, freeze.registration_sha256, published)
+        checked_plan = None
     else:
-        if p09.post_publish:
-            check = _failed_p09_check(
-                p09, "post-publish independent validation requires publication",
-                reg_digest, freeze.registration_sha256, published)
-            checked_plan = None
-        else:
-            check = run_check(p09)
-    if (p09 is not None and p09_anchor is not None and interrupted is None
+        check = _failed_p09_check(
+            p09, "post-publish independent validation requires publication",
+            reg_digest, freeze.registration_sha256, published)
+        checked_plan = None
+    if p09_post_record is not None:
+        p09_info = p09_post_record
+    elif (p09 is not None and p09_anchor is not None and interrupted is None
             and checked_plan is not None and check.plan_digest):
         try:
             p09_info = formal_plan_record(
-                checked_plan, rescore_audit=check.rescore_audit)
+                checked_plan, rescore_audit=check.rescore_audit,
+                post_publish=False)
         except Exception:
             p09_info = None
     hits = tuple(row.name for row in check.rows if row.keep and row.hit)
@@ -904,9 +912,12 @@ def _verify_p09_record(data: dict[str, object], prefix: FormalPrefix) -> tuple[s
             or old_pin["snapshot_id"] != str(snapshot_state.get("snapshot_id", ""))
             or old_pin["snapshot_sha256"] != str(snapshot_state.get("sha256", ""))):
         raise ValueError("P09 old snapshot mismatch")
-    receipt = data.get("receipt")
-    booking = data.get("booking")
-    if data.get("published") is True:
+    post_publish = p09_data.get("post_publish")
+    if type(post_publish) is not bool:
+        raise ValueError("invalid P09 post_publish flag")
+    if post_publish and data.get("published") is True:
+        receipt = data.get("receipt")
+        booking = data.get("booking")
         if not isinstance(receipt, dict) or not isinstance(booking, dict):
             raise ValueError("invalid P09 publication record")
         output_text = booking.get("output")
@@ -951,7 +962,8 @@ def _verify_p09_record(data: dict[str, object], prefix: FormalPrefix) -> tuple[s
         raise ValueError("invalid P09 touched identities")
     plan_digest = formal_plan_digest_parts(
         scope_digest, query_digest, str(cases_digest), evidence,
-        tuple(touched), str(permits_digest), rescorer)
+        tuple(touched), str(permits_digest), rescorer,
+        post_publish=post_publish)
     if (p09_data.get("plan_digest") != plan_digest
             or check_data.get("plan_digest") != plan_digest):
         raise ValueError("P09 plan digest mismatch")

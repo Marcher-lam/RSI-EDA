@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
@@ -75,7 +75,8 @@ def _approvals(root: Path, scope: str, operator: str, key: str
                ) -> tuple[Path, Path]:
     paths: dict[str, Path] = {}
     for role, thread in (("user", "thread-user-rt"), ("s0", "thread-s0-rt")):
-        grant = "批准 r7 单次尝试" if role == "user" else "S0 独立签核通过 r7 单次尝试"
+        grant = ("批准 r7 单次尝试" if role == "user"
+                 else "S0 独立签核通过 r7 单次尝试")
         body_text = f"scope {scope} request {key} operator {operator}\n\n{grant}\n"
         md = (f"[{role}](codex://threads/{thread}) · MSG · MSG\n\n"
               f"{body_text}").encode()
@@ -148,11 +149,14 @@ def _synthetic_root(root: Path) -> tuple[Driver, dict[str, Any], Any]:
     base_root.mkdir()
     base, _, _, _ = seeded(base_root)
     prefix = _formal_prefix(root / "prefix-root", base)
-    claim = _claim(prefix, _evidence(root))
-    (root / "driver").mkdir(parents=True, exist_ok=True)
-    _write_registration(root / "driver" / "claims.json", (claim,))
     built = _materials(root)
     am = built.materials
+    base_claim = _claim(prefix, _evidence(root))
+    t_gds_sha = _sha(am.gds["T"].path.read_bytes())
+    claim = replace(base_claim, source=replace(
+        base_claim.source, input_digest=t_gds_sha))
+    (root / "driver").mkdir(parents=True, exist_ok=True)
+    _write_registration(root / "driver" / "claims.json", (claim,))
     entries = {name: {"path": str(asset.path), "sha256": str(asset.sha256)}
                for name, asset in am.assets.entries.items()}
 
@@ -178,6 +182,11 @@ def _synthetic_root(root: Path) -> tuple[Driver, dict[str, Any], Any]:
         permits=[{"seal_id": "dev", "purposes": ["selection", "learn"],
                   "async_transfer": True}],
         output="formal-synthetic-rt", adapter=adapter)
+    config["booking"]["inputs"] = [
+        t_gds_sha, _sha(am.gds["C"].path.read_bytes()),
+        _sha(am.scripts["T"].path.read_bytes()),
+        _sha(am.scripts["C"].path.read_bytes()),
+    ]
     _write_config(root, config)
     return Driver(root), config, built
 

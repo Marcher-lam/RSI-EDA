@@ -10,16 +10,11 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from rsi_eda.block.assets import inventory
 from rsi_eda.block.environment import Installation
-from rsi_eda.block.materialize import RenderOutcome
-from rsi_eda.block.normalize import ReportParser
-from rsi_eda.block.sanity import ProcessResult
 from rsi_eda.core.geometry import Interval
 from rsi_eda.drs import formal_real
 from rsi_eda.drs.formal_adapter import (
     AdapterGrant,
-    AdapterMaterials,
     DrcReport,
     FormalAdapter,
     FormalAdapterError,
@@ -59,21 +54,19 @@ from rsi_eda.drs.formal_validation import (
     RescoreResult,
     formal_scope,
 )
-from rsi_eda.memory.binding import Binding
 from rsi_eda.memory.coordinator import CoordinatorPolicy
 from rsi_eda.memory.eligibility import LearningPermit
 from rsi_eda.memory.evidence import (
     ArtifactRef,
     EvidenceArchive,
     EvidenceRecord,
-    resolve_evidence,
 )
 from rsi_eda.memory.history import read_pointer
 from rsi_eda.memory.objects import ObjectStore
 from rsi_eda.memory.settlement import SettlementPolicy
 from rsi_eda.memory.snapshot import SnapshotRef, verify_snapshot as verify_snapshot_ref
 from rsi_eda.memory.writer import WriterPolicy
-from .test_formal_adapter import FakeGateway, _drc, _materials, _reports, _spec
+from .test_formal_adapter import FakeGateway, _drc, _materials, _spec
 from .test_formal_p99 import _design
 
 GENESIS_EVIDENCE = "e" * 64
@@ -158,8 +151,6 @@ def _target_adapter(tmp_path: Path) -> tuple[FormalAdapter, Path]:
 
 
 def _adapter_manifest() -> Any:
-    from rsi_eda.drs.formal_model import FormalManifest
-
     return freeze_manifest("rt-offline-approval", BOUNDARIES, "a" * 64,
                            "b" * 64, "c" * 64)
 
@@ -256,10 +247,12 @@ def request_side_report_path(gateway: _DynamicGateway, side: str) -> Path:
 def test_dynamic_initial_report_sealing_and_tamper(tmp_path: Path) -> None:
     root = tmp_path.resolve()
     built = _materials(root)
+    from .test_formal_adapter import _RAW
+
     dynamic_dir = root / "dynamic"
     dynamic_dir.mkdir()
     dynamic_paths = {side: dynamic_dir / f"{side}.lyrpt" for side in ("C", "T")}
-    bytes_by_side = {side: f"dynamic-report-{side}".encode() for side in ("C", "T")}
+    bytes_by_side = {side: _RAW for side in ("C", "T")}
     design = _design()
     materials = replace(
         built.materials,
@@ -318,7 +311,11 @@ def test_dynamic_initial_report_sealing_and_tamper(tmp_path: Path) -> None:
     assert dynamic_paths["C"].read_bytes() == bytes_by_side["C"]
     assert initial_c.report_digest == _sha(bytes_by_side["C"])
     assert initial_t.report_digest == _sha(bytes_by_side["T"])
-    # Tampering with the sealed dynamic report is refused before the next step.
+    # Tampering with any sealed side is refused by every later authorization.
+    dynamic_paths["T"].write_bytes(b"tampered-other-side")
+    with pytest.raises(FormalAdapterError, match="dynamic initial report changed"):
+        adapter.final_drc(spec_c, initial_c, "translate_x")
+    dynamic_paths["T"].write_bytes(bytes_by_side["T"])
     dynamic_paths["C"].write_bytes(b"tampered")
     with pytest.raises(FormalAdapterError, match="dynamic initial report changed"):
         adapter.final_drc(spec_c, initial_c, "translate_x")
@@ -328,6 +325,43 @@ def test_dynamic_initial_report_sealing_and_tamper(tmp_path: Path) -> None:
     assert final_c.outcome == "violation" and final_t.outcome == "clean"
     assert adapter.g2(spec_c, initial_c, final_c) == "REJECTED"
     assert adapter.g2(spec_t, initial_t, final_t) == "ADVANCE"
+
+
+def test_dynamic_initial_report_forged_markers_rejected(tmp_path: Path) -> None:
+    from .test_formal_adapter import _RAW
+
+    root = tmp_path.resolve()
+    built = _materials(root)
+    dynamic_dir = root / "dynamic"
+    dynamic_dir.mkdir()
+    paths = {side: dynamic_dir / f"{side}.lyrpt" for side in ("C", "T")}
+    design = _design()
+    materials = replace(
+        built.materials,
+        reports={side: MaterialFile(paths[side], "") for side in ("C", "T")},
+        dynamic_reports=True)
+    reports = {
+        (side, "initial"): DrcReport(
+            materials.gds[side].sha256 or "", _sha(_RAW), markers=(),
+            hard_items=_hard_items(), rule_bundle=design.rule_bundle,
+            unit=design.unit, measure=design.measure,
+            deck_sha256=str(materials.assets.entries["deck"].sha256))
+        for side in ("C", "T")}
+    gateway = _DynamicGateway(expected=built.expected, reports=reports,
+                              dynamic_bytes={"C": _RAW, "T": _RAW})
+    gateway.dynamic_paths = paths
+    adapter = FormalAdapter(
+        gateway, AdapterGrant(_adapter_manifest(), "rt-offline-approval", (root,)),
+        materials)
+    spec = _spec("C", "violation", design)
+    assert adapter.install_before(spec)
+    assert adapter.route(spec)
+    assert adapter.normalize(spec)
+    assert adapter.sanity(spec) == "clean"
+    assert adapter.install_after(spec)
+    with pytest.raises(FormalAdapterError,
+                       match="markers differ from normalized positions"):
+        adapter.initial_drc(spec)
 
 
 def test_block5_c_arm_static_materials_and_action_plan(tmp_path: Path) -> None:
@@ -505,6 +539,7 @@ def _add_world(root: Path) -> dict[str, Any]:
         "output": output, "learn": learn, "runtime": runtime, "scope": scope,
         "revision": revision, "plan": plan, "reg_digest": reg_digest,
         "source_memory": source_memory, "old_pointer": old_pointer,
+        "identity": reserved.identity,
     }
 
 
@@ -781,3 +816,103 @@ def test_formal_real_package_driver_freeze_check_preview(tmp_path: Path) -> None
     with pytest.raises(PermissionError):
         driver.execute(driver.request_path, user, s0)
     assert not (root / ("formal-" + formal_real.SCOPE)).exists()
+
+
+def test_formal_settlement_new_locations_fallback_from_markers(
+        tmp_path: Path) -> None:
+    world = _add_world(tmp_path / "fallback")
+    runtime = _AddRuntime()
+    spec_c = _side_spec(world, "C")
+    spec_t = _side_spec(world, "T")
+    c_init = runtime.initial_drc(spec_c)
+    t_init = runtime.initial_drc(spec_t)
+    c_final = runtime.final_drc(spec_c, c_init, world["design"].action)
+    t_final = replace(
+        runtime.final_drc(spec_t, t_init, world["design"].action),
+        new_locations=())
+    stages = ((c_init, c_final), (t_init, t_final))
+    verdict = FormalVerdict(
+        "REFUTED", g2=("ADVANCE", "REJECTED"),
+        reports=(c_init.report_digest, t_init.report_digest,
+                 c_final.report_digest, t_final.report_digest))
+    out = tmp_path / "fallback-out"
+    out.mkdir()
+    settled = settle_formal(
+        world["prefix"], world["claim"], world["design"], world["booking"],
+        world["identity"], verdict, stages, world["learn"],
+        out, world["freeze"], world["manifest"], policy=world["policy"])
+    assert settled.published and settled.receipt is not None
+    assert settled.replay is not None and settled.replay.ok
+
+
+def test_package_material_binding_tamper_and_precheck(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    import sys
+
+    if not (formal_real.BENCH / "testcase/asap7/block/gds/Block5.gds").is_file():
+        pytest.skip("official BENCH not present")
+    with pytest.raises(ValueError, match="frozen G03 input digest"):
+        formal_real.c_initial_gds(b"tampered-gds")
+    monkeypatch.setattr(formal_real, "G03_INPUT_DIGEST", "0" * 64)
+    with pytest.raises(ValueError, match="official Block5 GDS differs"):
+        formal_real.build_experiment_package(tmp_path.resolve() / "bad-digest")
+    monkeypatch.undo()
+    root = (tmp_path / "pkg").resolve()
+    info = formal_real.build_experiment_package(root)
+    precheck = Path(str(info["root"])) / "driver" / "real_stage_precheck.py"
+    assert precheck.read_text() == formal_real.real_stage_precheck_script()
+    missing = subprocess.run(
+        [sys.executable, "-B", str(precheck), "--root", str(root)],
+        capture_output=True, text=True, check=False)
+    assert missing.returncode == 2
+    reports = tmp_path / "reports"
+    reports.mkdir()
+
+    def report(path: Path, total: int, target_keys: tuple[str, ...]) -> None:
+        rules: dict[str, object] = {}
+        if target_keys:
+            rules[formal_real.TARGET_RULE] = {
+                "violation_count": len(target_keys),
+                "violations": [{"key": key} for key in target_keys]}
+        path.write_text(json.dumps({
+            "total_violations": total, "rules": rules}, sort_keys=True))
+
+    target_key = json.dumps({"bbox": [3076, 3204, 3076, 3276]},
+                            sort_keys=True)
+    report(reports / "T-initial.json", 68, ())
+    report(reports / "T-final.json", 69, (target_key,))
+    report(reports / "C-initial.json", 0, ())
+    report(reports / "C-final.json", 0, ())
+    passed = subprocess.run(
+        [sys.executable, "-B", str(precheck), "--root", str(root),
+         "--reports-dir", str(reports)],
+        capture_output=True, text=True, check=False)
+    assert passed.returncode == 0, passed.stderr
+    report(reports / "T-initial.json", 67, ())
+    failed = subprocess.run(
+        [sys.executable, "-B", str(precheck), "--root", str(root),
+         "--reports-dir", str(reports)],
+        capture_output=True, text=True, check=False)
+    assert failed.returncode == 1
+    # Claim source input digest and booking material inputs are cross-checked.
+    from rsi_eda.drs.formal_driver import Driver
+
+    claims = Path(str(info["claim_registration"]))
+    original_claims = claims.read_bytes()
+    node = json.loads(original_claims)
+    node["claims"][0]["source"]["input_digest"] = "a" * 64
+    claims.write_text(json.dumps(node, sort_keys=True))
+    with pytest.raises(ValueError, match="claim source input digest differs"):
+        Driver(root).freeze()
+    claims.write_bytes(original_claims)
+    config_path = Path(str(info["config"]))
+    original_config = config_path.read_bytes()
+    config = json.loads(original_config)
+    config["booking"]["inputs"] = [
+        item for item in config["booking"]["inputs"]
+        if item != _sha(Path(str(info["c_gds"])).read_bytes())]
+    config_path.write_text(json.dumps(config, sort_keys=True, indent=2))
+    with pytest.raises(ValueError, match="booking inputs missing gds C digest"):
+        Driver(root).freeze()
+    config_path.write_bytes(original_config)

@@ -409,6 +409,7 @@ class FormalAdapter:
         self._hard: dict[tuple[str, str],
                          tuple[tuple[str, CheckStatus, tuple[str, ...]], ...]] = {}
         self._dynamic_report_sha: dict[str, str] = {}
+        self._parsers: dict[str, ReportParser] = {}
 
     # ------------------------------------------------------------ authorization
 
@@ -418,9 +419,8 @@ class FormalAdapter:
             raise FormalAdapterError("invalid side")
         _safe_pair_id(request.pair_id)
         if self._materials.dynamic_reports:
-            sealed = self._dynamic_report_sha.get(request.side)
-            if sealed is not None:
-                path = self._materials.reports[request.side].path
+            for side, sealed in self._dynamic_report_sha.items():
+                path = self._materials.reports[side].path
                 if (path.is_symlink() or not path.is_file()
                         or _file_digest(path) != sealed):
                     raise FormalAdapterError("dynamic initial report changed")
@@ -491,6 +491,7 @@ class FormalAdapter:
     def normalize(self, request: FormalSideSpec) -> str:
         self._authorize("normalize", request)
         parser = self._gateway.report_parser(request)
+        self._parsers[request.side] = parser
         raw = self._materials.reports[request.side]
         script = self._materials.scripts[request.side]
         if self._materials.dynamic_reports and not raw.path.exists():
@@ -585,7 +586,25 @@ class FormalAdapter:
                 raise FormalAdapterError("dynamic initial report missing")
             if _file_digest(report_path) != report.report_sha256:
                 raise FormalAdapterError("dynamic initial report digest mismatch")
+            parser = self._parsers.get(request.side)
+            if parser is None:
+                raise FormalAdapterError("missing dynamic report parser evidence")
+            script = materials.scripts[request.side]
+            checked = normalize_block(report_path, script.path, materials.case,
+                                      parser)
+            if checked.status != "OK":
+                raise FormalAdapterError(
+                    f"dynamic normalize {checked.status}: {checked.reason}")
+            if (checked.raw_sha256 != report.report_sha256
+                    or checked.case != materials.case):
+                raise FormalAdapterError(
+                    "dynamic normalized report binding mismatch")
+            if checked.positions != self._markers[request.side, "initial"]:
+                raise FormalAdapterError(
+                    "dynamic initial markers differ from normalized positions")
+            self._official[request.side] = checked
             self._dynamic_report_sha[request.side] = report.report_sha256
+            official = checked
         else:
             assert official is not None
             if report.report_sha256 != materials.reports[request.side].sha256:

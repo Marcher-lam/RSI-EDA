@@ -645,11 +645,18 @@ def test_formal_p09_retrieval_exceptions_fail_rows(
     assert check.rows[1].reason == ""
 
 
-def test_formal_p09_retrieval_failure_seals_and_replays(tmp_path: Path) -> None:
+def test_formal_p09_retrieval_failure_seals_and_replays(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     world = _seeded_formal(tmp_path / "world",
                            outcomes=("violation", "violation"),
                            g2s=("ADVANCE", "REJECTED"))
-    plan = replace(_run_plan(world), retrieval=_RaisingRetrieval())
+    plan = _run_plan(world)
+
+    def bind_down(self: MemoryFormalRetrieval,
+                  query: FormalRetrievalQuery) -> tuple[Binding, Binding]:
+        raise RuntimeError("bind down")
+
+    monkeypatch.setattr(MemoryFormalRetrieval, "bind", bind_down)
     result = run_formal_drs(
         world.prefix, world.registration, world.design, world.booking,
         world.manifest, world.policy, world.runtime, FormalLedger(10),
@@ -861,6 +868,107 @@ def test_formal_p09_run_integration_refuted_supported_and_failures(
             p09=_run_plan(world_conflict))
     assert world_conflict.runtime.calls == []
 
+
+
+def _legacy_run_plan(world: _SeededFormal) -> FormalP09Plan:
+    query, retrieval = _synthetic_query_bindings(world)
+    reg_digest = registration_digest(world.registration)
+    cases = (
+        _case("hold", 7, True, registration=reg_digest),
+        _case("excluded", 4, False, registration=reg_digest),
+    )
+    return FormalP09Plan(
+        scope=formal_scope(world.claim, world.design), query=query,
+        retrieval=retrieval, cases=cases, frozen_evidence=EVIDENCE)
+
+
+def test_formal_p09_pre_publish_default_plan_keeps_validation_gate(
+        tmp_path: Path) -> None:
+    root = tmp_path / "legacy-pass"
+    world = _seeded_formal(root, outcomes=("violation", "violation"),
+                           g2s=("ADVANCE", "REJECTED"))
+    plan = _legacy_run_plan(world)
+    assert plan.post_publish is False
+    result = run_formal_drs(
+        world.prefix, world.registration, world.design, world.booking,
+        world.manifest, world.policy, world.runtime, FormalLedger(10),
+        world.output, freeze=replace(world.freeze, p09_evidence=EVIDENCE),
+        learn=world.learn, p09=plan, published=("evt-1",))
+    assert result.refuted == 1 and result.published is True
+    assert result.receipt is not None and result.pending == ""
+    assert result.check is not None and result.check.passed
+    row = json.loads(result.index.read_bytes())
+    assert row["p09"]["post_publish"] is False
+    close_formal(world.output, world.prefix)
+    assert replay_formal(world.output / "anchor.json", world.prefix).ok
+    fail_root = tmp_path / "legacy-fail"
+    world_fail = _seeded_formal(fail_root, outcomes=("violation", "violation"),
+                                g2s=("ADVANCE", "REJECTED"))
+    plan_fail = replace(
+        _legacy_run_plan(world_fail),
+        cases=(_case("hold", 7, True,
+                     registration=registration_digest(
+                         world_fail.registration)),))
+    failed = run_formal_drs(
+        world_fail.prefix, world_fail.registration, world_fail.design,
+        world_fail.booking, world_fail.manifest, world_fail.policy,
+        world_fail.runtime, FormalLedger(10), world_fail.output,
+        freeze=replace(world_fail.freeze, p09_evidence=EVIDENCE),
+        learn=world_fail.learn, p09=plan_fail, published=("evt-1",))
+    assert failed.refuted == 1 and failed.published is False
+    assert failed.receipt is None
+    assert failed.pending == "independent validation failed or missing"
+    assert failed.check is not None and not failed.check.passed
+    assert not (world_fail.output / "memory").exists()
+
+
+def test_formal_p09_post_publish_wrong_store_and_retrieval_rejected_early(
+        tmp_path: Path) -> None:
+    world = _seeded_formal(tmp_path / "probe", outcomes=("violation", "violation"),
+                           g2s=("ADVANCE", "REJECTED"))
+    base = _run_plan(world)
+    source = ObjectStore(Path(str(world.prefix.prefix.state["memory"])))
+    before = read_pointer(source)
+    freeze = replace(world.freeze, p09_evidence=EVIDENCE)
+    wrong_store = replace(base, query=FormalRetrievalQuery(
+        base.query.old,
+        replace(base.query.new,
+                store_root=(tmp_path / "other-memory").resolve())))
+    ledger = FormalLedger(10)
+    with pytest.raises(ValueError, match="new store must be output memory"):
+        run_formal_drs(
+            world.prefix, world.registration, world.design, world.booking,
+            world.manifest, world.policy, world.runtime, ledger, world.output,
+            freeze=freeze, learn=world.learn, p09=wrong_store,
+            published=("evt-1",))
+    assert world.runtime.calls == [] and ledger.spent == 0 and ledger.held == 0
+    assert not world.output.exists() and read_pointer(source) == before
+    _, fixed = _synthetic_query_bindings(world)
+    bad_retrieval = replace(base, retrieval=fixed)
+    ledger2 = FormalLedger(10)
+    with pytest.raises(ValueError, match="requires memory retrieval"):
+        run_formal_drs(
+            world.prefix, world.registration, world.design, world.booking,
+            world.manifest, world.policy, world.runtime, ledger2, world.output,
+            freeze=freeze, learn=world.learn, p09=bad_retrieval,
+            published=("evt-1",))
+    assert world.runtime.calls == [] and ledger2.spent == 0 and ledger2.held == 0
+    assert not world.output.exists()
+
+    class Forged(MemoryFormalRetrieval):
+        def bind(self, query: FormalRetrievalQuery) -> tuple[Binding, Binding]:
+            return fixed.bind(query)
+
+    forged = replace(base, retrieval=Forged())
+    ledger3 = FormalLedger(10)
+    with pytest.raises(ValueError, match="requires memory retrieval"):
+        run_formal_drs(
+            world.prefix, world.registration, world.design, world.booking,
+            world.manifest, world.policy, world.runtime, ledger3, world.output,
+            freeze=freeze, learn=world.learn, p09=forged,
+            published=("evt-1",))
+    assert world.runtime.calls == [] and ledger3.spent == 0 and ledger3.held == 0
+    assert not world.output.exists()
 
 def _stages() -> tuple[tuple[FormalStageResult, FormalStageResult],
                        tuple[FormalStageResult, FormalStageResult]]:

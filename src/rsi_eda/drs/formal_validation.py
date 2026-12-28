@@ -635,7 +635,7 @@ def formal_p09_problem(plan: object, anchor: object, *,
             return "post-publish snapshot pin must be a template"
         if new.store_root.resolve() == anchor.old_store_root:
             return "post-publish new store must differ from P store"
-        if not isinstance(plan.retrieval, MemoryFormalRetrieval):
+        if type(plan.retrieval) is not MemoryFormalRetrieval:
             return "post-publish validation requires memory retrieval"
     else:
         new_pin = pin_problem(plan.query.new)
@@ -881,7 +881,8 @@ def _case_plain(case: FormalIndependentCase) -> dict[str, object]:
 def formal_plan_digest_parts(scope_digest: str, query_digest: str,
                              cases_digest: str, evidence: str,
                              touched_identities: tuple[str, ...],
-                             permits_digest: str, rescorer: str) -> str:
+                             permits_digest: str, rescorer: str,
+                             *, post_publish: bool = False) -> str:
     return canonical_digest({
         "scope": scope_digest,
         "query": query_digest,
@@ -890,10 +891,11 @@ def formal_plan_digest_parts(scope_digest: str, query_digest: str,
         "touched": list(touched_identities),
         "permits": permits_digest,
         "rescorer": rescorer,
+        "post_publish": post_publish,
     })
 
 
-def formal_plan_digests(plan: FormalP09Plan
+def formal_plan_digests(plan: FormalP09Plan, *, post_publish: bool = False
                         ) -> tuple[str, str, str, str, str, str]:
     """Return plan/scope/query/cases/permits digests and rescorer identity."""
     scope_digest = canonical_digest(formal_scope_plain(plan.scope))
@@ -910,15 +912,17 @@ def formal_plan_digests(plan: FormalP09Plan
                 f"{type(plan.rescorer).__module__}.{type(plan.rescorer).__qualname__}")
     plan_digest = formal_plan_digest_parts(
         scope_digest, query_digest, cases_digest, plan.frozen_evidence,
-        plan.touched_identities, permits_digest, rescorer)
+        plan.touched_identities, permits_digest, rescorer,
+        post_publish=post_publish)
     return plan_digest, scope_digest, query_digest, cases_digest, permits_digest, rescorer
 
 
 def formal_plan_record(plan: FormalP09Plan, *,
-                       rescore_audit: str = "") -> dict[str, object]:
+                       rescore_audit: str = "",
+                       post_publish: bool = False) -> dict[str, object]:
     """Plain P09 record sealed into the formal index for replay verification."""
     (plan_digest, scope_digest, query_digest, cases_digest,
-     permits_digest, rescorer) = formal_plan_digests(plan)
+     permits_digest, rescorer) = formal_plan_digests(plan, post_publish=post_publish)
     return {
         "scope": formal_scope_plain(plan.scope),
         "query": {"old": formal_pin_plain(plan.query.old),
@@ -933,6 +937,7 @@ def formal_plan_record(plan: FormalP09Plan, *,
         "query_digest": query_digest,
         "evidence_digest": plan.frozen_evidence,
         "rescore_audit": rescore_audit,
+        "post_publish": post_publish,
     }
 
 

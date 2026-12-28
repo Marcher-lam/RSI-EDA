@@ -23,7 +23,7 @@ from rsi_eda.drs.formal_model import (
 from rsi_eda.drs.formal_runtime import FormalStageResult
 from rsi_eda.drs.formal_source import FormalPrefix, claim_digest
 from rsi_eda.drs.formal_validation import FormalScope, formal_scope
-from rsi_eda.memory.binding import Binding, bind
+from rsi_eda.memory.binding import bind
 from rsi_eda.memory.commit import Settlement
 from rsi_eda.memory.eligibility import SealedSource, admit_learning
 from rsi_eda.memory.evidence import EvidenceArchive, resolve_evidence

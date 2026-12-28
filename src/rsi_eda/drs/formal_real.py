@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import ast
 import json
-import re
-import shutil
 import struct
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
@@ -25,8 +23,7 @@ from rsi_eda.block.permissions import authorize_block
 from rsi_eda.block.placement import EdgeRef
 from rsi_eda.block.script import parse_script
 from rsi_eda.core.geometry import Interval
-from rsi_eda.drs.formal_adapter import DrcReport, MaterialFile
-from rsi_eda.drs.formal_model import FormalClaim, FormalDesign
+from rsi_eda.drs.formal_model import FormalDesign
 from rsi_eda.drs.formal_runtime import FormalSideSpec
 from rsi_eda.drs.formal_source import load_formal_prefix
 from rsi_eda.drs.formal_validation import FormalIndependentCase
@@ -126,6 +123,8 @@ def _gds_records(raw: bytes
 
 def c_initial_gds(original_gds: bytes) -> bytes:
     """Patch only the registered VIA_VIA23 SREF by +4 DBU (pure Python)."""
+    if sha256_bytes(original_gds) != G03_INPUT_DIGEST:
+        raise ValueError("source GDS differs from the frozen G03 input digest")
     records = _gds_records(original_gds)
     cell = ""
     sname: str | None = None
@@ -556,9 +555,14 @@ def build_experiment_package(root: Path) -> dict[str, object]:
     evidence = seal_g03_evidence(G03_ROOT, seal_dir, G03_SEAL_FILES)
     official_script = BENCH / "testcase/asap7/block/layout_script/Block5.py"
     official_gds = BENCH / "testcase/asap7/block/gds/Block5.gds"
+    official_gds_bytes = official_gds.read_bytes()
+    if sha256_bytes(official_gds_bytes) != G03_INPUT_DIGEST:
+        raise ValueError("official Block5 GDS differs from G03 input digest")
+    if sha256_file(G03_ROOT / "repair-run" / "final.gds") != G03_INPUT_DIGEST:
+        raise ValueError("G03 repaired final GDS differs from input digest")
     source_text = official_script.read_text()
     c_text = c_initial_script(source_text)
-    c_gds = c_initial_gds(official_gds.read_bytes())
+    c_gds = c_initial_gds(official_gds_bytes)
     c_script_path = materials / "scripts" / "C.py"
     t_script_path = materials / "scripts" / "T.py"
     c_gds_path = materials / "gds" / "C.gds"
@@ -566,10 +570,14 @@ def build_experiment_package(root: Path) -> dict[str, object]:
     c_script_path.write_text(c_text)
     t_script_path.write_text(source_text)
     c_gds_path.write_bytes(c_gds)
-    t_gds_path.write_bytes(official_gds.read_bytes())
+    t_gds_path.write_bytes(official_gds_bytes)
     prefix = load_formal_prefix(V8_PREFIX, V8_DIGEST, V8_INDEX_SHA)
     binding = asdict(prefix.binding())
     claim_doc = claim_registration_doc(binding, evidence)
+    claim_source = claim_doc["claims"][0]["source"]  # type: ignore[index]
+    assert isinstance(claim_source, dict)
+    if claim_source["input_digest"] != sha256_file(t_gds_path):
+        raise ValueError("claim source input digest differs from T GDS")
     (driver_dir / "claims.json").write_text(
         json.dumps(claim_doc, sort_keys=True, indent=2) + "\n")
     cases_path = driver_dir / "p09-cases.json"
@@ -624,8 +632,9 @@ def build_experiment_package(root: Path) -> dict[str, object]:
         "design": asdict(design_obj),
         "booking": {"pair_id": PAIR_ID, "claim_id": CLAIM_ID,
                     "block": "Block5",
-                    "inputs": [G03_INPUT_DIGEST, C_SCRIPT_SOURCE,
-                               ORIGINAL_GDS_SHA],
+                    "inputs": [sha256_file(t_gds_path), sha256_file(c_gds_path),
+                               sha256_file(t_script_path),
+                               sha256_file(c_script_path)],
                     "required_drc": 4, "repeat": 1, "seed": 7},
         "output": "formal-" + SCOPE,
         "allowed_roots": [str(root), str(BENCH.resolve())],
@@ -639,6 +648,8 @@ def build_experiment_package(root: Path) -> dict[str, object]:
     }
     (driver_dir / "config.json").write_text(
         json.dumps(config, sort_keys=True, indent=2, ensure_ascii=False) + "\n")
+    (driver_dir / "real_stage_precheck.py").write_text(
+        real_stage_precheck_script())
     return {
         "root": str(root), "claim_registration": str(driver_dir / "claims.json"),
         "cases_file": str(cases_path),
@@ -647,13 +658,111 @@ def build_experiment_package(root: Path) -> dict[str, object]:
     }
 
 
+PRECHECK_SCRIPT = r'''#!/usr/bin/env python3
+"""Fail-closed real-stage precheck for g07-p99-a1 (not run offline).
+
+The offline package only proves static digests and static geometry:
+  T: p893 right 3076, target V2 right 3076 -> reserve 0; action +4 DBU -> 4.
+  C: the single VIA_VIA23 partner is placed +4 DBU right (dx 2900):
+     target V2 right 3080, p893 right 3076 -> reserve 4; p893 is unchanged.
+Before any formal output is released, the approved real stage must render
+both scripts in the frozen KLayout image, run official DRC/sanity and prove:
+  T initial: full-image 68 markers, V2.M3.EN.2 target-window count 0;
+  T final  : target window newly contains V2.M3.EN.2 (new_locations > 0);
+  C initial/final: target window V2.M3.EN.2 count 0 and no new location.
+This script exits 2 (fail closed) until --reports-dir supplies normalized
+official JSON reports for those four runs; it never starts a tool itself.
+"""
+from __future__ import annotations
+import argparse, json, sys
+from pathlib import Path
+
+TARGET = "V2.M3.EN.2"
+WINDOW = (3000, 3150, 3160, 3330)
+
+def marker_key_bbox(key: str):
+    try:
+        data = json.loads(key)
+    except Exception:
+        return None
+    bbox = data.get("bbox") if isinstance(data, dict) else None
+    if (not isinstance(bbox, list) or len(bbox) != 4
+            or any(type(v) is not int for v in bbox)):
+        return None
+    return tuple(bbox)
+
+def inside(key: str) -> bool:
+    bbox = marker_key_bbox(key)
+    if bbox is None:
+        return False
+    return not (bbox[2] < WINDOW[0] or bbox[0] > WINDOW[2]
+                or bbox[3] < WINDOW[1] or bbox[1] > WINDOW[3])
+
+def target_count(report: dict) -> int:
+    rules = report.get("rules", {})
+    info = rules.get(TARGET, {}) if isinstance(rules, dict) else {}
+    violations = info.get("violations", []) if isinstance(info, dict) else []
+    total = 0
+    for item in violations if isinstance(violations, list) else []:
+        if not isinstance(item, dict):
+            continue
+        key = item.get("key")
+        if key is None:
+            key = json.dumps({"bbox": item.get("bbox")}, sort_keys=True)
+        if isinstance(key, str) and inside(key):
+            total += int(item.get("multiplicity", 1))
+    return total
+
+def total_count(report: dict) -> int:
+    if type(report.get("total_violations")) is int:
+        return int(report["total_violations"])
+    rules = report.get("rules", {})
+    return sum(int(v.get("violation_count", 0))
+               for v in rules.values() if isinstance(v, dict))
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    ap.add_argument("--reports-dir", type=Path, default=None)
+    args = ap.parse_args()
+    config = json.loads((args.root / "driver" / "config.json").read_text())
+    if config["budget"]["drc"] != 4 or not config["policy"]["allow_add"]:
+        print("invalid frozen config", file=sys.stderr)
+        return 1
+    if (args.root / str(config["output"])).exists():
+        print("formal output already exists", file=sys.stderr)
+        return 1
+    if args.reports_dir is None:
+        print("real normalized reports are absent; fail closed", file=sys.stderr)
+        return 2
+    names = {"T_initial": "T-initial.json", "T_final": "T-final.json",
+             "C_initial": "C-initial.json", "C_final": "C-final.json"}
+    reports = {}
+    for label, name in names.items():
+        path = args.reports_dir / name
+        if not path.is_file():
+            print(f"missing real report {name}; fail closed", file=sys.stderr)
+            return 2
+        reports[label] = json.loads(path.read_bytes())
+    checks = [
+        (total_count(reports["T_initial"]) == 68, "T initial full count 68"),
+        (target_count(reports["T_initial"]) == 0, "T initial target 0"),
+        (target_count(reports["T_final"]) >= 1, "T final target new marker"),
+        (target_count(reports["C_initial"]) == 0, "C initial target 0"),
+        (target_count(reports["C_final"]) == 0, "C final target 0"),
+    ]
+    for ok, label in checks:
+        if not ok:
+            print("precheck failed: " + label, file=sys.stderr)
+            return 1
+    print("real precheck passed")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
 def real_stage_precheck_script() -> str:
-    """Printable fail-closed precheck for the real C-arm materials."""
-    return (
-        "#!/usr/bin/env python3\n"
-        "# Real-stage precheck (NOT executed offline): the frozen C initial\n"
-        "# script/GDS and T official materials must pass real KLayout render,\n"
-        "# sanity, D08/D10 and DRC with target window V2.M3.EN.2 counts:\n"
-        "# T initial 0/68 full, T final +1 target; C initial/final 0 target.\n"
-        "# Any mismatch or missing approval must abort before formal output.\n"
-    )
+    """Return the same fail-closed real-stage precheck written to DEV5."""
+    return PRECHECK_SCRIPT

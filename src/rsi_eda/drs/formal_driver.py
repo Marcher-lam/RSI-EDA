@@ -480,6 +480,19 @@ class Driver:
             _require(selection.claim is not None
                      and selection.claim.claim_id == booking.claim_id,
                      "booking claim differs from selected claim")
+            if isinstance(adapter, dict):
+                assert selection.claim is not None
+                t_gds = _str(adapter["gds"]["T"]["sha256"], "T gds digest")
+                _require(selection.claim.source.input_digest == t_gds,
+                         "claim source input digest differs from T GDS")
+                _require(t_gds in booking.inputs,
+                         "booking inputs missing T GDS digest")
+                for side in ("C", "T"):
+                    for label in ("gds", "scripts"):
+                        digest = _str(adapter[label][side]["sha256"],
+                                      f"{label} {side} digest")
+                        _require(digest in booking.inputs,
+                                 f"booking inputs missing {label} {side} digest")
         request: dict[str, Any] = {
             "format": 1, "scope": scope, "operator": operator,
             "attempts": 1, "retry": 0, "approved": False,
