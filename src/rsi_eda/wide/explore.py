@@ -140,11 +140,8 @@ def _response(request: Request, model: Service | None, audit: Audit) -> tuple[st
     return answer.raw, sha256(data).hexdigest()
 
 
-def propose_cells(context: Context, model: Service | None, registry: Registry,
-                  audit: Audit) -> CellProposals:
-    request = _request(context, registry, audit.frozen)
-    raw, digest = _response(request, model, audit)
-    rows = json.loads(raw)
+def _cell_proposals(rows: object, registry: Registry, digest: str) -> CellProposals:
+    """Validate proposed cells against the registered catalog and permission."""
     if not isinstance(rows, list):
         raise ValueError("expected Explore cell list")
     approved: list[Cell] = []
@@ -161,3 +158,10 @@ def propose_cells(context: Context, model: Service | None, registry: Registry,
         if cell not in destination:
             destination.append(cell)
     return CellProposals(tuple(approved), tuple(pending), digest)
+
+
+def propose_cells(context: Context, model: Service | None, registry: Registry,
+                  audit: Audit) -> CellProposals:
+    request = _request(context, registry, audit.frozen)
+    raw, digest = _response(request, model, audit)
+    return _cell_proposals(json.loads(raw), registry, digest)

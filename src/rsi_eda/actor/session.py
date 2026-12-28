@@ -154,6 +154,7 @@ LMSTUDIO_ROUTE = "loopback-lmstudio-v1"
 WIDE_ROUTE = "loopback-chat-gbnf-v1"
 DEEPSEEK_ROUTE = "deepseek-openai-json-v1"
 DEEPSEEK_REPAIR_ROUTE = "deepseek-openai-json-repair-v1"
+DEEPSEEK_EXPLORE_ROUTE = "deepseek-openai-json-explore-v1"
 
 # A small, nonrecursive GBNF subset. The actor supplies every fact and chooses
 # both whether to act and the signed distance. R07/R09 still validate the reply.

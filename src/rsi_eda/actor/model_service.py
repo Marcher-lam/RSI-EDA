@@ -11,9 +11,10 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Literal, NoReturn
 
 from rsi_eda.actor.session import (
-    DEEPSEEK_REPAIR_ROUTE, DEEPSEEK_ROUTE, FLASH_TASK_PROMPT, LMSTUDIO_PROMPT, LMSTUDIO_ROUTE,
-    PROMPT, WIDE_GBNF, WIDE_PROMPT, WIDE_ROUTE, Answer, Frozen, LateAnswer, Message, RejectedAnswer,
-    Request, Session, lmstudio_format, redact_reply, unique_fields,
+    DEEPSEEK_EXPLORE_ROUTE, DEEPSEEK_REPAIR_ROUTE, DEEPSEEK_ROUTE, FLASH_TASK_PROMPT,
+    LMSTUDIO_PROMPT, LMSTUDIO_ROUTE, PROMPT, WIDE_GBNF, WIDE_PROMPT, WIDE_ROUTE, Answer, Frozen,
+    LateAnswer, Message, RejectedAnswer, Request, Session, lmstudio_format, redact_reply,
+    unique_fields,
 )
 
 
@@ -291,6 +292,32 @@ class DeepSeekRepairRoute(DeepSeekRoute):
             **self.options, "endpoint": f"https://{_FLASH_HOST}{_FLASH_PATH}",
             "retention": "external-provider",
         })
+
+
+_EXPLORE_PROMPT = """You propose Wide cells for one development batch. You have one response and no follow-up call.
+Read the catalog in the visible JSON. Each catalog row names one rule and one restriction.
+Use each listed catalog row exactly once, in either order. For each chosen row copy rule and
+restriction exactly as listed and give a short relation word for the rule interaction.
+Return one JSON object and nothing else: {"cells":[{"rule":"...","relation":"...","restriction":"..."}]}.
+No layout, action, answer or other fields.
+"""
+
+
+@dataclass(frozen=True)
+class DeepSeekExploreRoute(DeepSeekRoute):
+    """DeepSeek route frozen with the Explore prompt; the reply is one JSON object."""
+
+    @property
+    def frozen(self) -> Frozen:
+        return Frozen(route=DEEPSEEK_EXPLORE_ROUTE, prompt=_EXPLORE_PROMPT, parameters={
+            **self.options, "endpoint": f"https://{_FLASH_HOST}{_FLASH_PATH}",
+            "retention": "external-provider",
+        })
+
+    def request(self, visible: str) -> Request:
+        return self.frozen.request((
+            Message(role="system", content=_EXPLORE_PROMPT), Message(role="user", content=visible),
+        ), "act")
 
 
 Stage = Literal["prepare", "connect", "send", "receive", "http", "protocol", "usage", "complete"]
@@ -754,3 +781,51 @@ class DeepSeekLiveService(_ChatService):
         return (not self._task or not isinstance(visible, dict)
                 or not isinstance(visible.get("task"), dict)
                 or not isinstance(visible.get("now"), dict))
+
+
+class DeepSeekExploreService(_ChatService):
+    """One approved DeepSeek Explore request under a standing signed grant.
+
+    The visible input is W07's Explore JSON (``mode=wide, purpose=explore``);
+    the request must equal the sole single-turn request of the frozen route.
+    The transport rules match DeepSeekService: one send, no retry, deadline,
+    redaction and cached-usage accounting.
+    """
+
+    def start_until(self, request: Request, deadline: float | None) -> Callable[[], Answer]:
+        if deadline is None or not math.isfinite(deadline):
+            raise ValueError("missing external deadline")
+        return self._launch(request, time.monotonic(), deadline)
+
+    def cancel_pending(self) -> None:
+        self._gate.fail()
+
+    def __init__(self, route: DeepSeekExploreRoute, grant: DeepSeekGrant, *, secret: str,
+                 gate: DispatchGate | None = None, input_limit: int = FLASH_INPUT_LIMIT) -> None:
+        if type(route) is not DeepSeekExploreRoute or type(grant) is not DeepSeekGrant:
+            raise ValueError("external explore route and grant required")
+        if (not isinstance(grant.manifest, str) or not re.fullmatch("[0-9a-f]{64}", grant.manifest)
+                or grant.manifest != grant.user or grant.manifest != grant.s0):
+            raise ValueError("invalid DeepSeek grant")
+        if not isinstance(secret, str) or not re.fullmatch(r"[!-~]+", secret):
+            raise ValueError("invalid external credential")
+        if type(input_limit) is not int or not 0 < input_limit <= FLASH_INPUT_LIMIT:
+            raise ValueError("invalid input ceiling")
+        super().__init__(route, DeepSeekApproval(grant.manifest, grant.user, grant.s0, ""),
+                         secret=secret)
+        self._grant = grant
+        self._input_limit = input_limit
+        if gate is not None:
+            self._gate = gate
+
+    @property
+    def approval(self) -> Approval:
+        raise ValueError("an explore service approves its one request by digest")
+
+    def _approval_for(self, request: Request) -> Approval:
+        grant = self._grant
+        return DeepSeekApproval(grant.manifest, grant.user, grant.s0, request.digest)
+
+    def _wrong_task(self, visible: object) -> bool:
+        return (not isinstance(visible, dict) or visible.get("mode") != "wide"
+                or visible.get("purpose") != "explore")
