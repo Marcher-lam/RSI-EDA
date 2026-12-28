@@ -765,6 +765,10 @@ def test_formal_run_e2_accepts_live_decisions(tmp_path: Path) -> None:
     assert all(not g.error for g in report.groups), [g.error for g in report.groups]
     assert all(g.paired and g.paired.effective == 2 for g in report.groups)
     report.verify(views)
+    reread = read_e2(plans, views, proof, formal=True)
+    assert reread.formal and not reread.controlled
+    assert [g.formal for g in reread.groups] == [True, True]
+    reread.verify(views)
 
 
 def test_formal_run_e2_rejects_recorded_decisions(tmp_path: Path) -> None:

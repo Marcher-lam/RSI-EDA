@@ -558,9 +558,9 @@ def _read_attempt(scope: RunScope) -> Attempt:
 
 
 def _read_group(plan: FrozenPlan, views: BranchViews,
-                evidence: Callable[[RunScope], Evidence]) -> GroupReport:
+                evidence: Callable[[RunScope], Evidence], *, formal: bool = False) -> GroupReport:
     plan.audit()
-    group = GroupReport(plan, sha256(views.record()).hexdigest(), (), None, ())
+    group = GroupReport(plan, sha256(views.record()).hexdigest(), (), None, (), formal=formal)
     data = checked_path(group.archive).read_bytes()
     if checked_path(group.pin).read_bytes() != sha256(data).hexdigest().encode():
         raise ValueError("group digest changed")
@@ -582,12 +582,13 @@ def _read_group(plan: FrozenPlan, views: BranchViews,
 
 
 def read_e2(manifests: tuple[FrozenPlan, FrozenPlan], views: BranchViews,
-            evidence: Callable[[RunScope], Evidence]) -> ExperimentReport:
+            evidence: Callable[[RunScope], Evidence], *, formal: bool = False) -> ExperimentReport:
     """Read the two sealed groups without an actor or a repair/score runner."""
     views.verify()
     _layout(manifests, views)
     repair, total = manifests
-    first = _read_group(repair, views, evidence)
-    second = _read_group(total, views, evidence)
+    first = _read_group(repair, views, evidence, formal=formal)
+    second = _read_group(total, views, evidence, formal=formal)
     first.verify(views)
-    return ExperimentReport(views.wide.bill.prefix, (first, second))
+    return ExperimentReport(views.wide.bill.prefix, (first, second),
+                            controlled=not formal, formal=formal)
