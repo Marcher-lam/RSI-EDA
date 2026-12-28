@@ -318,3 +318,19 @@ def test_stale_report() -> None:
     assert unknown.total == 0
     assert unknown.window is None
     assert "position_unknown" in unknown.gaps
+
+
+def test_index_is_bounded_for_large_reports() -> None:
+    markers = tuple(
+        _marker("R", f"R@{i}", Rect(100 + 40 * i, 0, 130 + 40 * i, 18))
+        for i in range(20)
+    )
+    context = replace(
+        _context(), report=_Report("v-1", "b" * 64, "VERIFIED", "", markers)
+    )
+    index = inspect(context)
+    assert len(index.index) == 16
+    assert index.truncated is True
+    assert index.rule_counts == {"R": 20}
+    ref = index.index[0].location
+    assert inspect(context, ref=ref).total >= 13

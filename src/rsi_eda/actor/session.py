@@ -148,6 +148,26 @@ what you expect. Recheck what you said you would. Verify a draft once you
 have looked at what the change touches. Stop with a reason when the target
 is gone, when nothing new can be learned, or when the task is out of budget.
 Never state a fact you did not read.
+
+## Starting from the first facts
+
+The task facts list only violation identifiers: "task"."targets" has at most
+16 remaining ones, and "task"."targets_total" appears when more remain. They
+never include object ids, neighbourhoods, measurements or advice; obtain
+those with the tools over several turns. Do not answer with stop merely
+because object ids or measurements are not listed yet.
+
+Start with a program that calls inspect(ref="<exactly one listed rule@key>")
+for a target from task.targets; a program that only looks needs no edit
+basis. Calling inspect() with no arguments returns only a short index (at
+most 16 entries, "truncated": true when more exist); do not rely on it for
+details. Read the inspect reply in "last" next turn: it lists nearby shapes
+with object_id, bounds, editable and protected flags and side. Then, if
+needed, call measure(...) to confirm the gap, and finally send a program
+that calls edit(id, side, delta) with side "left" or "right" and the edit
+basis naming that object id in parameters, followed by verify(); set submit
+true. If a draft is rejected, read "last"."check" and adjust; if the target
+is gone or nothing further can be learned, stop with a reason.
 """
 
 LMSTUDIO_ROUTE = "loopback-lmstudio-v1"

@@ -156,6 +156,9 @@ def _start(offset: int | Cursor, context: Context, ref: Location) -> int:
     return offset.offset
 
 
+INDEX_LIMIT = 16
+
+
 def inspect(
     context: Context, ref: Location | None = None, offset: int | Cursor = 0
 ) -> Inspection:
@@ -185,8 +188,9 @@ def inspect(
                 IndexEntry(
                     Location(marker.rule, marker.key), marker.multiplicity, marker.bounds
                 )
-                for marker in listed
+                for marker in listed[:INDEX_LIMIT]
             ),
+            truncated=len(listed) > INDEX_LIMIT,
         )
     start = _start(offset, context, ref)
     marker = next(

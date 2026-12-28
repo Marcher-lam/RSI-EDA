@@ -268,18 +268,31 @@ def _last(turn: Round) -> dict[str, object]:
     return said
 
 
+_SHOWN_TARGETS = 16
+
+
 def _shown(
     work: Workspace,
     policy: Policy,
     targets: tuple[LocatedTarget, ...],
     last: Round | None,
 ) -> str:
-    """What the model is shown this turn, as text."""
+    """What the model is shown this turn, as text.
+
+    The visible task lists at most ``_SHOWN_TARGETS`` remaining violations;
+    when more remain, ``targets_total`` gives their count. The full target
+    set stays in the policy and record; only the model-visible facts are
+    trimmed so the prompt stays inside the external input budget.
+    """
+    remaining = _remaining(policy, targets, work.report)
+    task: dict[str, object] = {
+        "strategy": policy.strategy,
+        "targets": remaining[:_SHOWN_TARGETS],
+    }
+    if len(remaining) > _SHOWN_TARGETS:
+        task["targets_total"] = len(remaining)
     facts: dict[str, object] = {
-        "task": {
-            "strategy": policy.strategy,
-            "targets": _remaining(policy, targets, work.report),
-        },
+        "task": task,
         "now": {
             "parent": work.parent.digest,
             "revision": None if work.draft is None else work.draft.revision,

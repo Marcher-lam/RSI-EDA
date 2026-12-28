@@ -860,6 +860,22 @@ def test_the_edits_gate_is_closed_until_a_run_opens_it() -> None:
     assert bare.edits is False
 
 
+def test_large_target_lists_are_trimmed_in_the_visible_facts() -> None:
+    standing = tuple(
+        _Position("S.9", f"X@{i}", Rect(500 + i, 0, 520 + i, 18)) for i in range(20)
+    )
+    backend = Layout(standing=standing)
+    trace = diagnose(
+        _state(backend, strategy="block_progress"), Recorded(_stop("done")),
+        backend, _budget(),
+    )
+    task = json.loads(trace.rounds[0].shown)["task"]
+    assert task["strategy"] == "block_progress"
+    assert len(task["targets"]) == 16
+    assert task["targets_total"] == 21
+    assert task["targets"][0] == "S.1@B@117"
+
+
 def test_what_the_actor_is_shown() -> None:
     backend = Layout()
     actor = Recorded(*_DIALOGUE)

@@ -459,6 +459,10 @@ def test_the_prompt_states_what_the_model_must_know() -> None:
         ("failure", '"<tool> failed: <stage>: <exception>"'),
     ):
         assert call in said, tool
+    # 起始事实没有对象 id 时先 inspect(ref=...)；大列表在 facts/index 中截断。
+    assert "targets_total" in said
+    assert 'inspect(ref="<exactly one listed rule@key>")' in said
+    assert "do not answer with stop merely" in said
 
 
 def test_a_replay_says_where_it_diverges() -> None:
