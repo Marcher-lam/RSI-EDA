@@ -110,3 +110,20 @@ def test_formal_inputs_accept_the_registered_route_kinds(tmp_path: Path, route_k
 def test_formal_inputs_reject_an_unknown_route_kind(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="missing joint physical receipts"):
         _formal_receipts(tmp_path, "other-model")
+
+
+def test_admit_formal_slots_admits_mechanism_then_transfer(tmp_path: Path) -> None:
+    from rsi_eda.runtime.budget import Ledger
+    from rsi_eda.wide.admission import admit_slot
+    from rsi_eda.wide.formal_w import admit_formal_slots
+
+    from .test_admission import cases
+
+    plan, first, second = cases(tmp_path)
+    ledger = Ledger("batch", {"drc": 5}, seconds=30)
+    start, revised = admit_formal_slots(plan, first, second, ledger)
+    assert start.result.status == "ADMITTED" and start.ready
+    assert revised.result.status == "ADMITTED" and revised.ready
+    assert ledger.balance("drc").charged == 5
+    with pytest.raises(ValueError, match="wrong task order or frozen plan"):
+        admit_slot(second, (), plan, Ledger("batch", {"drc": 5}, seconds=30))
