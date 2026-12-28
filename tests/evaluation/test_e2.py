@@ -777,3 +777,30 @@ def test_formal_run_e2_rejects_recorded_decisions(tmp_path: Path) -> None:
     for group in report.groups:
         assert group.rows and all(row.validity == "invalid" for row in group.rows)
         assert all("repair guidance" in (row.stop_reason or "") for row in group.rows)
+
+
+def test_formal_contacts_run_the_same_disclosure_check(tmp_path: Path) -> None:
+    from dataclasses import replace as dc_replace
+
+    from rsi_eda.evaluation.e2 import (
+        _Contacts, _paired_contacts, _wide_contacts, check_formal_contacts,
+    )
+    from rsi_eda.synthetic.signature import GridPolicy
+    from rsi_eda.wide.prefix import restore_prefix
+
+    plans, views, _, _ = setup_groups(tmp_path)
+    registration = json.loads(views.wide.registration.read_bytes())
+    prefix = restore_prefix(Path(registration["path"]), views.wide.bill.prefix)
+    key = next(s["key"] for b in prefix.state["batches"] for s in b["samples"])
+    grid = GridPolicy(**key["grid"])
+    contacts = [_wide_contacts("prefix", prefix, grid, key["version"]), *_paired_contacts(views)]
+    if not views.wide.stalled:
+        contacts.append(_wide_contacts(
+            "continue_wide", restore_prefix(views.wide.index, views.wide.digest),
+            grid, key["version"]))
+    check_formal_contacts(plans[0], tuple(contacts))
+    material = plans[0].plan.split.materials[0].material
+    sneaky = dc_replace(material, source=dc_replace(material.source, origin="development"))
+    leak = (*contacts, _Contacts("leak", (sneaky,), frozenset(), "development"))
+    with pytest.raises(ValueError, match="learning contact"):
+        check_formal_contacts(plans[0], leak)

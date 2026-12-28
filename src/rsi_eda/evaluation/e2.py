@@ -410,15 +410,9 @@ def _paired_contacts(views: BranchViews) -> tuple[_Contacts, _Contacts]:
     return _Contacts("DRS", tuple(samples), frozenset(touched)), replace(held, samples=tuple(validation))
 
 
-def _check_contacts(plan: FrozenPlan, views: BranchViews, prefix: Prefix) -> None:
-    """Combine frozen E01 provenance with actual E11 evidence across rule grids."""
+def _disclosure(plan: FrozenPlan, contacts: list[_Contacts]) -> None:
+    """The E01 split check against actual learning contacts, across rule grids."""
     split = plan.plan.split
-    key = next(s["key"] for b in prefix.state["batches"] for s in b["samples"])
-    grid = GridPolicy(**key["grid"])
-    contacts = [_wide_contacts("prefix", prefix, grid, key["version"]), *_paired_contacts(views)]
-    if not views.wide.stalled:
-        wide = restore_prefix(views.wide.index, views.wide.digest)
-        contacts.append(_wide_contacts("continue_wide", wide, grid, key["version"]))
     groups = _source_groups(split.sources + tuple(s.source for c in contacts for s in c.samples))
     inputs = {i.block: i for i in plan.profile.inputs}
     blocks = [(b.name, b.material, b.split) for b in split.materials]
@@ -461,6 +455,27 @@ def _check_contacts(plan: FrozenPlan, views: BranchViews, prefix: Prefix) -> Non
         hidden = sorted(set(split.unseen) - set(actual.unseen))
         if hidden:
             raise ValueError(f"undisclosed learning contact via history: {hidden}")
+
+
+def check_formal_contacts(plan: FrozenPlan, contacts: tuple[_Contacts, ...]) -> None:
+    """Run the E01 disclosure check on driver-derived formal learning contacts.
+
+    The formal artifacts do not use the controlled proof layout, so a formal
+    driver supplies the contacts it read; the split disclosure check is the
+    same one the controlled E11 path runs.
+    """
+    _disclosure(plan, list(contacts))
+
+
+def _check_contacts(plan: FrozenPlan, views: BranchViews, prefix: Prefix) -> None:
+    """Combine frozen E01 provenance with actual E11 evidence across rule grids."""
+    key = next(s["key"] for b in prefix.state["batches"] for s in b["samples"])
+    grid = GridPolicy(**key["grid"])
+    contacts = [_wide_contacts("prefix", prefix, grid, key["version"]), *_paired_contacts(views)]
+    if not views.wide.stalled:
+        wide = restore_prefix(views.wide.index, views.wide.digest)
+        contacts.append(_wide_contacts("continue_wide", wide, grid, key["version"]))
+    _disclosure(plan, contacts)
 
 
 def _layout(plans: tuple[FrozenPlan, FrozenPlan], views: BranchViews, *,
