@@ -393,8 +393,12 @@ Use positional literal arguments only: ROLE is the quoted role string and DELTA 
 nonzero integer within max_delta. KIND must be translate_x when the object's actions list
 translate_x; when its actions list move_edge use move_left or move_right. No comments, no
 keyword arguments, no imports and no other statements or calls. translate_x shifts the whole
-rectangle in x. move_left and move_right change just the named x edge by delta. A shared
-source edge changes in every rotated or mirrored placement. Respect protected objects and bounds.
+rectangle in x. move_left adjusts the object's leftmost edge (minimum x) by delta; move_right
+adjusts its rightmost edge (maximum x) by delta. A positive delta moves that edge toward larger
+x, a negative delta toward smaller x. For a spacing violation, move the edge of the second role
+that faces the first role away from it: if the first role lies at smaller x, move the second
+role's leftmost edge toward larger x (positive move_left). A shared source edge changes in every
+rotated or mirrored placement. Respect protected objects and bounds.
 verify() locks this draft and consumes one preview.
 submit is a top-level request for a simulated judgment only.
 
