@@ -480,3 +480,32 @@ def test_check_formal_contacts_uses_the_pinned_reader(
     unpinned = _formal_views(base / "live", stalled=False, evidence_sha="")
     with pytest.raises(ValueError, match="unpinned formal Wide evidence"):
         _check_formal_contacts(plans[0], cast(BranchViews, unpinned))
+
+
+def test_inventory_routes_formal_views_to_formal_contacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rsi_eda.evaluation import e2 as e2mod
+    from rsi_eda.evaluation.formal_branches import FormalBranchViews
+
+    fake = _formal_views(tmp_path / "views")
+    fake.wide.bill = SimpleNamespace(prefix="a" * 64)
+    fake.drs.bill = SimpleNamespace(prefix="a" * 64)
+    views = FormalBranchViews(cast(Any, fake.wide), cast(Any, fake.drs))
+    key = "c" * 32
+    base = (tmp_path / "reg").resolve()
+    archive, pins = base / "archive", base / "pins"
+    for path in (archive / key / "sessions", archive / key / "attempts",
+                 pins / (key + ".sessions"), pins / (key + ".attempts")):
+        path.mkdir(parents=True)
+    plan = SimpleNamespace(
+        registry=SimpleNamespace(archive=archive, pins=pins),
+        ref=SimpleNamespace(key=key),
+        plan=SimpleNamespace(allocation=SimpleNamespace(shares=(
+            SimpleNamespace(source=fake.wide.bill), SimpleNamespace(source=fake.drs.bill)))))
+    called: list[tuple[object, object]] = []
+    monkeypatch.setattr(e2mod, "_check_formal_contacts",
+                        lambda p, v: called.append((p, v)))
+    group = SimpleNamespace(plan=plan, rows=(), observations=())
+    e2mod._inventory(cast(Any, group), cast(Any, views))
+    assert called == [(plan, views)]

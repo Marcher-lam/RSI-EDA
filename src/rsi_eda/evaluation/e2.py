@@ -170,8 +170,13 @@ def _check_bills(plan: FrozenPlan, views: BranchViews) -> None:
 def _inventory(group: GroupReport, views: BranchViews) -> None:
     plan = group.plan
     _check_bills(plan, views)
-    registration = json.loads(read_proof(views.wide.registration, views.wide.policy_digest))
-    _check_contacts(plan, views, restore_prefix(checked_path(Path(registration["path"])), views.wide.bill.prefix))
+    from rsi_eda.evaluation.formal_branches import FormalBranchViews
+
+    if isinstance(views, FormalBranchViews):
+        _check_formal_contacts(plan, views)
+    else:
+        registration = json.loads(read_proof(views.wide.registration, views.wide.policy_digest))
+        _check_contacts(plan, views, restore_prefix(checked_path(Path(registration["path"])), views.wide.bill.prefix))
     sessions = {r.attempt.scope.session for r in group.rows}
     if len(sessions) != len(group.rows):
         raise ValueError("duplicate session")
