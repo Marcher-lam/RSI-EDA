@@ -113,20 +113,26 @@ def test_formal_inputs_reject_an_unknown_route_kind(tmp_path: Path) -> None:
 
 
 def test_admit_formal_slots_admits_mechanism_then_transfer(tmp_path: Path) -> None:
-    from rsi_eda.runtime.budget import Ledger
     from rsi_eda.wide.admission import admit_slot
     from rsi_eda.wide.formal_w import admit_formal_slots
+    from rsi_eda.wide.workers import WorkerAccounts, reserve_workers
 
     from .test_admission import cases
 
-    plan, first, second = cases(tmp_path)
-    ledger = Ledger("batch", {"drc": 5}, seconds=30)
-    start, revised = admit_formal_slots(plan, first, second, ledger)
+    base, a, b = cases(tmp_path)
+    plan = reserve_workers(base, previews=2)
+    accounts = WorkerAccounts(plan, seconds=30, api_timeout=5)
+    first = replace(a, pick=plan.selected[0])
+    second = replace(b, pick=plan.selected[1])
+    start, revised = admit_formal_slots(plan, first, second, accounts)
     assert start.result.status == "ADMITTED" and start.ready
     assert revised.result.status == "ADMITTED" and revised.ready
-    assert ledger.balance("drc").charged == 5
+    assert [s.result.status for s in revised.steps] == ["REJECTED", "ADMITTED"]
+    assert start.ready.env.ledger is accounts.tasks[0]
+    assert revised.ready.env.ledger is accounts.tasks[1]
+    assert accounts.group.balance("drc").charged == 5
     with pytest.raises(ValueError, match="wrong task order or frozen plan"):
-        admit_slot(second, (), plan, Ledger("batch", {"drc": 5}, seconds=30))
+        admit_slot(second, (), plan, accounts.tasks[1])
 
 
 def test_formal_wide_approvals_match_the_visible_requests(tmp_path: Path,
@@ -231,3 +237,150 @@ def test_close_formal_wide_pins_and_restores_the_written_index(
                         lambda index, pin: Prefix(index.parent / "prefix.json", "0" * 64, raw))
     with pytest.raises(ValueError, match="restored prefix"):
         fw.close_formal_wide(cast(Any, None), tmp_path, "9" * 64, out)
+
+
+def test_dispatch_formal_joint_chains_admission_worker_close_and_restore(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import rsi_eda.wide.formal_w as fw
+    from rsi_eda.wide.prefix import Prefix
+
+    calls: list[Any] = []
+    prefix = Prefix(tmp_path / "out" / "prefix.json", "a" * 64, b"{}")
+
+    def admit(plan: object, first: object, second: object,
+              accounts: object) -> tuple[str, str]:
+        calls.append(("admit", plan, first, second, accounts))
+        return "trace-1", "trace-2"
+
+    def approvals(plan: object, traces: object, actor: object,
+                  manifest: str) -> tuple[str, ...]:
+        calls.append(("approvals", plan, traces, actor, manifest))
+        return ("approval",)
+
+    def dispatch(plan: object, traces: object, actor: object, appr: object,
+                 workers: int) -> tuple[TaskArchive, ...]:
+        calls.append(("dispatch", plan, traces, actor, appr, workers))
+        return ()
+
+    def close(plan: object, root: Path, manifest: str, output: Path) -> Prefix:
+        calls.append(("close", plan, root, manifest, output))
+        return prefix
+
+    monkeypatch.setattr(fw, "admit_formal_slots", admit)
+    monkeypatch.setattr(fw, "formal_wide_approvals", approvals)
+    monkeypatch.setattr(fw, "dispatch_formal_wide", dispatch)
+    monkeypatch.setattr(fw, "close_formal_wide", close)
+    actor = SimpleNamespace(accounts="accounts")
+    result = fw.dispatch_formal_joint(
+        cast(Any, "plan"), cast(Any, "first"), cast(Any, "second"), cast(Any, actor),
+        tmp_path, "9" * 64, tmp_path / "out", workers=3)
+    assert result == prefix
+    assert calls == [
+        ("admit", "plan", "first", "second", "accounts"),
+        ("approvals", "plan", ("trace-1", "trace-2"), actor, "9" * 64),
+        ("dispatch", "plan", ("trace-1", "trace-2"), actor, ("approval",), 3),
+        ("close", "plan", tmp_path, "9" * 64, tmp_path / "out"),
+    ]
+
+    def refuse(*args: object) -> tuple[str, str]:
+        calls.append(("refuse",))
+        raise ValueError("rejected admission")
+
+    calls.clear()
+    monkeypatch.setattr(fw, "admit_formal_slots", refuse)
+    with pytest.raises(ValueError, match="rejected admission"):
+        fw.dispatch_formal_joint(
+            cast(Any, "plan"), cast(Any, "first"), cast(Any, "second"), cast(Any, actor),
+            tmp_path, "9" * 64, tmp_path / "out")
+    assert calls == [("refuse",)]
+
+
+def test_dispatch_formal_joint_offline_real_admission_and_deepseek_workers(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    from unittest.mock import MagicMock
+
+    import rsi_eda.wide.formal_w as fw
+    from rsi_eda.actor.model_service import DeepSeekRoute
+    from rsi_eda.memory.binding import BindingRequest
+    from rsi_eda.memory.genesis import initialize
+    from rsi_eda.memory.objects import ObjectStore
+    from rsi_eda.memory.revision import FactRegistry
+    from rsi_eda.memory.snapshot import SnapshotRef
+    from rsi_eda.wide.prefix import Prefix
+    from rsi_eda.wide.workers import DeepSeekActor, WorkerAccounts, reserve_workers
+
+    from .test_admission import cases
+
+    base, a, b = cases(tmp_path)
+    facts = FactRegistry({}, frozenset({a.binding.rule.digest}))
+    memory = tmp_path / "memory"
+    library = initialize(memory, "runtime-publisher", facts)
+    snapshot = SnapshotRef(library.snapshot_id, library.snapshot_sha256)
+    request = BindingRequest("repair", facts, snapshot_ref=snapshot,
+                             expected_commit=library.genesis_commit_id)
+    assert request.snapshot_ref and request.expected_commit
+    base = replace(base, previous=replace(base.previous, commit=request.expected_commit,
+                                          snapshot_digest=request.snapshot_ref.sha256))
+    plan = reserve_workers(base, previews=2)
+    accounts = WorkerAccounts(plan, seconds=30, api_timeout=5)
+    actor = DeepSeekActor(request, ObjectStore(memory), accounts, DeepSeekRoute(512), (),
+                          secret="synthetic-actor-only")
+    wire = MagicMock()
+    monkeypatch.setattr(http.client, "HTTPSConnection", wire)
+
+    def connect(host: str, *, timeout: float) -> MagicMock:
+        assert host == "api.deepseek.com"
+        conn = MagicMock()
+
+        def respond() -> MagicMock:
+            body = json.loads(conn.request.call_args.args[2])
+            response = MagicMock(status=200)
+            response.read.return_value = json.dumps({
+                "model": body["model"],
+                "usage": dict(prompt_tokens=40, completion_tokens=8, total_tokens=48),
+                "choices": [{"message": {"role": "assistant",
+                                         "content": '{"stop":"missing edge evidence"}'},
+                             "finish_reason": "stop"}],
+            }).encode()
+            return response
+
+        conn.getresponse.side_effect = respond
+        return conn
+
+    wire.side_effect = connect
+    output = tmp_path / "W"
+    raw = b'{"prefix": true}'
+    sealed = Prefix(output / "prefix.json", sha256(raw).hexdigest(), raw)
+    seen: dict[str, object] = {}
+
+    def close(plan_arg: object, root: Path, inventory: dict[str, str], out: Path, *,
+              manifest: str) -> SimpleNamespace:
+        assert out == output and manifest == "9" * 64
+        seen.update(plan=plan_arg, root=root, inventory=sorted(inventory))
+        out.mkdir(parents=True)
+        (out / "prefix.json").write_bytes(raw)
+        (out / "index.json").write_bytes(b"index")
+        return SimpleNamespace(prefix=sealed)
+
+    def restore(index: Path, pin: str) -> Prefix:
+        assert index == output / "index.json" and pin == sha256(b"index").hexdigest()
+        return sealed
+
+    monkeypatch.setattr(fw, "close_physical", close)
+    monkeypatch.setattr(fw, "restore_joint", restore)
+    first = replace(a, pick=plan.selected[0])
+    second = replace(b, pick=plan.selected[1])
+    result = fw.dispatch_formal_joint(plan, first, second, actor, tmp_path, "9" * 64, output)
+    assert result == sealed
+    assert wire.call_count == 2
+    archives = sorted(tmp_path.rglob("worker/archive.json"))
+    assert len(archives) == 2
+    rows = [json.loads(path.read_bytes()) for path in archives]
+    assert all(row["route_kind"] == "deepseek-flash" for row in rows)
+    assert sorted(row["task_id"] for row in rows) == sorted(p.seed.task_id for p in plan.selected)
+    assert accounts.group.balance("api").charged == 2
+    assert seen["plan"] == plan and seen["root"] == tmp_path
+    inventory = cast(list[str], seen["inventory"])
+    assert "first/admission-v0-t0.json" in inventory
+    assert "second/admission-v1-t0.json" in inventory

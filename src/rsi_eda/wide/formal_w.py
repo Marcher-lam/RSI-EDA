@@ -9,7 +9,6 @@ from pathlib import Path
 
 from rsi_eda.actor.model_service import DeepSeekApproval
 from rsi_eda.actor.session import Service
-from rsi_eda.runtime.budget import Ledger
 from rsi_eda.wide.admission import AdmissionTrace, Slot, admit_slot, verify_trace
 from rsi_eda.wide.allocation import BatchPlan
 from rsi_eda.wide.explore import Audit, Registry
@@ -17,8 +16,8 @@ from rsi_eda.wide.formal_explore import propose_cells_formal
 from rsi_eda.wide.prefix import Prefix
 from rsi_eda.wide.run import close_physical, inventory_of, launch_joint, restore_joint
 from rsi_eda.wide.workers import (
-    DeepSeekActor, TaskArchive, _lock, _query, connections_by_task, run_deepseek,
-    visible_task,
+    DeepSeekActor, TaskArchive, WorkerAccounts, _lock, _query, connections_by_task,
+    run_deepseek, visible_task,
 )
 
 
@@ -35,16 +34,20 @@ def launch_joint_formal(root: Path, manifest: str, base: BatchPlan, registry: Re
 
 
 def admit_formal_slots(plan: BatchPlan, first: Slot, second: Slot,
-                       ledger: Ledger) -> tuple[AdmissionTrace, AdmissionTrace]:
+                       accounts: WorkerAccounts) -> tuple[AdmissionTrace, AdmissionTrace]:
     """Admit the two W10 slots of a joint plan in registered order, then verify.
 
-    The mechanism slot is admitted against an empty history; the transfer slot
+    Each slot is admitted against its own W10 task ledger (``accounts.tasks``),
+    the exact ledger ``run_deepseek`` later requires on the ready trace. The
+    mechanism slot is admitted against an empty history; the transfer slot
     against that one trace (it may be revised once). Both traces are verified
     before any DeepSeek request is built from their admissions.
     """
-    start = admit_slot(first, (), plan, ledger)
+    if accounts.plan != plan or len(accounts.tasks) != 2:
+        raise ValueError("worker accounts do not match the joint plan")
+    start = admit_slot(first, (), plan, accounts.tasks[0])
     verify_trace(start)
-    revised = admit_slot(second, (start,), plan, ledger)
+    revised = admit_slot(second, (start,), plan, accounts.tasks[1])
     verify_trace(revised)
     return start, revised
 
@@ -87,6 +90,23 @@ def dispatch_formal_wide(plan: BatchPlan, traces: tuple[AdmissionTrace, ...],
     tasks and that each request matches its approval before anything is sent.
     """
     return run_deepseek(plan, traces, replace(actor, approvals=approvals), workers)
+
+
+def dispatch_formal_joint(plan: BatchPlan, first: Slot, second: Slot, actor: DeepSeekActor,
+                          root: Path, manifest: str, output: Path, *,
+                          workers: int = 2) -> Prefix:
+    """Run one formal W joint dispatch: admit, call DeepSeek, seal and restore.
+
+    ``admit_formal_slots`` books both W09 admissions against the actor's own
+    W10 task ledgers, ``formal_wide_approvals`` derives the per-request
+    approvals under ``manifest``, ``dispatch_formal_wide`` sends the DeepSeek
+    calls, and ``close_formal_wide`` seals the joint root and restores the
+    index-pinned prefix.
+    """
+    traces = admit_formal_slots(plan, first, second, actor.accounts)
+    approvals = formal_wide_approvals(plan, traces, actor, manifest)
+    dispatch_formal_wide(plan, traces, actor, approvals, workers)
+    return close_formal_wide(plan, root, manifest, output)
 
 
 def close_formal_wide(plan: BatchPlan, root: Path, manifest: str, output: Path) -> Prefix:
