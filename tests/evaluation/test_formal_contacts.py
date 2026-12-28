@@ -299,6 +299,47 @@ def test_formal_wide_contacts_require_the_pinned_joint_index(
         fc.formal_wide_contacts("prefix", prefix_path, pin)
 
 
+def test_published_branch_extras_are_exact_and_strict(tmp_path: Path) -> None:
+    storage = tmp_path / "W"
+    views = storage / "memory" / "views"
+    views.mkdir(parents=True)
+    view_id = "a" * 64
+    view_sha = _digest(b"view")
+    (views / f"{view_id}.json").write_bytes(b"view")
+    record = ["s" * 64, str(storage / "memory"),
+              {"view_id": view_id, "view_digest": view_sha}, {}, [], "p" * 64,
+              str(storage / "prefix.json"), "d" * 64, ""]
+    branch = storage / "branch.json"
+    branch.write_bytes(json.dumps(record).encode())
+    assert fc._published_extras(storage) == {
+        "branch.json": _digest(branch.read_bytes()),
+        f"memory/views/{view_id}.json": view_sha,
+    }
+    (views / f"{view_id}.json").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="joint evidence changed"):
+        fc._published_extras(storage)
+    (views / f"{view_id}.json").write_bytes(b"view")
+    (views / ("b" * 64 + ".json")).write_bytes(b"extra")
+    with pytest.raises(ValueError, match="joint evidence changed"):
+        fc._published_extras(storage)
+
+
+def test_formal_wide_contacts_reject_storage_without_published_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = tmp_path / "index.json"
+    index.write_bytes(json.dumps({"version": 1, "prefix": str(tmp_path / "prefix.json"),
+                                  "outputs": {}}).encode())
+    pin = _digest(index.read_bytes())
+
+    def broken(path: Path, digest: str) -> Any:
+        raise ValueError("joint evidence changed")
+
+    monkeypatch.setattr(fc, "restore_joint", broken)
+    with pytest.raises(ValueError, match="joint evidence changed"):
+        fc.formal_wide_contacts("prefix", index, pin)
+
+
 def _paired_index(tmp_path: Path) -> tuple[Path, str, dict[str, Any]]:
     prefix, index_sha = "a" * 64, "b" * 64
     pair: dict[str, Any] = {

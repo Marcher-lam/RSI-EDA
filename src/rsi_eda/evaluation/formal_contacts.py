@@ -22,7 +22,10 @@ from rsi_eda.core.geometry import Interval, Rect
 from rsi_eda.drs.validation import _recorded_scene
 from rsi_eda.evaluation.e2 import _Contacts
 from rsi_eda.evaluation.manifest import checked_path
+from rsi_eda.memory.binding import bind
+from rsi_eda.memory.objects import ObjectStore
 from rsi_eda.memory.request import canonical_digest
+from rsi_eda.memory.revision import FactRegistry
 from rsi_eda.runtime.budget import Charge
 from rsi_eda.synthetic.pair import Budget, Grant, Grid, Incidental
 from rsi_eda.synthetic.signature import GridPolicy
@@ -31,7 +34,8 @@ from rsi_eda.wide.coverage import read_proof
 from rsi_eda.wide.mechanism import DevelopmentRule, flat_gds
 from rsi_eda.wide.mechanism_backend import box
 from rsi_eda.wide.partition import Material, Registry, Use
-from rsi_eda.wide.run import restore_joint
+from rsi_eda.wide.prefix import Prefix, restore_prefix
+from rsi_eda.wide.run import inventory_of, restore_joint
 from rsi_eda.wide.seeding import Sample, SeedTable
 from rsi_eda.wide.signature import Goal, Scene, scene_signature
 from rsi_eda.wide.transfer import (
@@ -349,6 +353,68 @@ def _read_wide(route: str, state: dict[str, Any], root: Path,
     return _Contacts(route, tuple(materials), frozenset(touched))
 
 
+def _published_extras(storage: Path) -> dict[str, str]:
+    """Verify the two post-seal branch files published beside a Wide prefix."""
+    branch = storage / "branch.json"
+    views = storage / "memory" / "views"
+    if (branch.is_symlink() or not branch.is_file() or branch.stat().st_nlink != 1
+            or views.is_symlink() or not views.is_dir()):
+        raise ValueError("joint evidence changed")
+    files = sorted(views.iterdir())
+    if len(files) != 1 or not files[0].name.endswith(".json"):
+        raise ValueError("joint evidence changed")
+    view = files[0]
+    if view.is_symlink() or not view.is_file() or view.stat().st_nlink != 1:
+        raise ValueError("joint evidence changed")
+    try:
+        record = json.loads(branch.read_bytes())
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("joint evidence changed") from exc
+    if (not isinstance(record, list) or len(record) != 9
+            or record[1] != str(storage / "memory")
+            or not isinstance(record[2], dict)
+            or record[6] != str(storage / "prefix.json")):
+        raise ValueError("joint evidence changed")
+    memory = record[2]
+    view_id, view_sha = memory.get("view_id"), memory.get("view_digest")
+    if (not isinstance(view_id, str) or not isinstance(view_sha, str)
+            or view.name != f"{view_id}.json"
+            or sha256(view.read_bytes()).hexdigest() != view_sha):
+        raise ValueError("joint evidence changed")
+    return {"branch.json": sha256(branch.read_bytes()).hexdigest(),
+            f"memory/views/{view.name}": view_sha}
+
+
+def _restore_published(index: Path, raw: bytes, index_sha: str) -> Prefix:
+    """Reopen a Wide joint index after the fork published its branch artifacts."""
+    try:
+        data = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("joint evidence changed") from exc
+    storage = index.parent
+    if (not isinstance(data, dict) or data.get("version") != 1
+            or data.get("prefix") != str(storage / "prefix.json")):
+        raise ValueError("joint evidence changed")
+    outputs = data.get("outputs")
+    if not isinstance(outputs, dict):
+        raise ValueError("joint evidence changed")
+    try:
+        observed = inventory_of(storage)
+        extras = _published_extras(storage)
+    except (OSError, ValueError) as exc:
+        raise ValueError("joint evidence changed") from exc
+    if observed != dict(outputs, **{"index.json": index_sha}, **extras):
+        raise ValueError("joint evidence changed")
+    prefix = restore_prefix(checked_path(storage / "prefix.json"), str(data.get("digest", "")))
+    bound = bind(prefix.binding(FactRegistry({}, frozenset())),
+                 ObjectStore(storage / "memory"), None)
+    if (bound.status != "LOADED" or bound.commit_id != prefix.state["commit"]
+            or bound.snapshot_sha256 != prefix.state["snapshot"]["sha256"]
+            or prefix.state["memory"] != str(storage / "memory")):
+        raise ValueError("cannot restore joint snapshot")
+    return prefix
+
+
 def formal_wide_contacts(route: str, index: Path, index_sha: str) -> _Contacts:
     """Read every formal Wide learning contact from its pinned joint index."""
     index = checked_path(index)
@@ -357,7 +423,10 @@ def formal_wide_contacts(route: str, index: Path, index_sha: str) -> _Contacts:
     raw = index.read_bytes()
     if sha256(raw).hexdigest() != index_sha:
         raise ValueError("formal Wide evidence differs from its pin")
-    prefix = restore_joint(index, index_sha)
+    try:
+        prefix = restore_joint(index, index_sha)
+    except ValueError:
+        prefix = _restore_published(index, raw, index_sha)
     data = json.loads(raw)
     root = checked_path(Path(data["root"]))
     inventory = data["inventory"]

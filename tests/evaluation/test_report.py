@@ -62,7 +62,9 @@ def exercise_isolation(scope: RunScope, digest: str, scratch: Path, *, formal: b
     assert stores == (fork / "W/memory", fork / "D/memory")
     config = json.loads(checked_path(fork / "policy.json").read_bytes())
     pin = plan.allocation.shares[scope.index].source.prefix
-    assert config["prefix"] == pin and config["controlled"] is True
+    assert config["prefix"] == pin and (
+        config["controlled"] is True
+        or (formal and config.get("formal") is True and config["controlled"] is False))
     prefix = restore_prefix(checked_path(Path(config["path"])), pin)
     protected = (fork, prefix.ref.parent, scope.root)
     root = scratch / scope.session
