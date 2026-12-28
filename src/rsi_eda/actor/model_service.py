@@ -11,9 +11,9 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Literal, NoReturn
 
 from rsi_eda.actor.session import (
-    DEEPSEEK_ROUTE, FLASH_TASK_PROMPT, LMSTUDIO_PROMPT, LMSTUDIO_ROUTE, WIDE_GBNF, WIDE_PROMPT, WIDE_ROUTE,
-    Answer, Frozen, LateAnswer, Message, RejectedAnswer, Request, Session, lmstudio_format,
-    redact_reply, unique_fields,
+    DEEPSEEK_REPAIR_ROUTE, DEEPSEEK_ROUTE, FLASH_TASK_PROMPT, LMSTUDIO_PROMPT, LMSTUDIO_ROUTE,
+    PROMPT, WIDE_GBNF, WIDE_PROMPT, WIDE_ROUTE, Answer, Frozen, LateAnswer, Message, RejectedAnswer,
+    Request, Session, lmstudio_format, redact_reply, unique_fields,
 )
 
 
@@ -227,6 +227,19 @@ class DeepSeekApproval(Approval):
     """Both signers explicitly approved external disclosure of this exact request."""
 
 
+@dataclass(frozen=True)
+class DeepSeekGrant:
+    """Standing two-signer grant from one signed experiment registration.
+
+    One grant covers a whole repair session; the service binds each request to
+    its own digest when it is sent and keeps the manifest/user/s0 agreement.
+    """
+
+    manifest: str
+    user: str
+    s0: str
+
+
 _FLASH_HOST = "api.deepseek.com"
 _FLASH_PATH = "/chat/completions"
 _FLASH_PROMPT = FLASH_TASK_PROMPT + """
@@ -261,6 +274,23 @@ class DeepSeekRoute:
         return self.frozen.request((
             Message(role="system", content=_FLASH_PROMPT), Message(role="user", content=visible),
         ), "act")
+
+
+@dataclass(frozen=True)
+class DeepSeekRepairRoute(DeepSeekRoute):
+    """DeepSeek route frozen with the multi-turn repair-loop Actor prompt.
+
+    Same model and request options as the Wide task route; the frozen prompt
+    is the repair-loop protocol (R07/R08/R09) and a repair Session keeps its
+    own visible history, so a request is not limited to two messages.
+    """
+
+    @property
+    def frozen(self) -> Frozen:
+        return Frozen(route=DEEPSEEK_REPAIR_ROUTE, prompt=PROMPT, parameters={
+            **self.options, "endpoint": f"https://{_FLASH_HOST}{_FLASH_PATH}",
+            "retention": "external-provider",
+        })
 
 
 Stage = Literal["prepare", "connect", "send", "receive", "http", "protocol", "usage", "complete"]
@@ -354,6 +384,8 @@ class DispatchGate:
 class _ChatService:
     """One operator-approved request. The driver verifies assets and consumes the run slot."""
 
+    _single_use = True
+
     def __init__(self, route: LocalRoute | DeepSeekRoute, approval: Approval, *, secret: str) -> None:
         self._route = route
         self._approval = approval
@@ -376,6 +408,19 @@ class _ChatService:
     def approval(self) -> Approval:
         return self._approval
 
+    def _approval_for(self, request: Request) -> Approval:
+        """The approval that covers this request; one request for a single-use service."""
+        return self._approval
+
+    def _matches(self, route: LocalRoute | DeepSeekRoute, request: Request, shown: str) -> bool:
+        """Whether the request is exactly what the route builds for this visible input."""
+        return request == route.request(shown)
+
+    def _wrong_task(self, visible: object) -> bool:
+        """Whether the decoded visible input is not one of this task's."""
+        return (not self._task or not isinstance(visible, dict)
+                or visible.get("mode") != "wide" or visible.get("task_id") != self._task)
+
     def session(self, run: str, task: str) -> Session:
         with self._guard:
             if self._task is not None or not run.strip() or not task.strip():
@@ -392,23 +437,22 @@ class _ChatService:
         return self._launch(request, started_at, started_at + timeout)
 
     def _launch(self, request: Request, started_at: float, deadline: float) -> Callable[[], Answer]:
-        route, approval = self.route, self.approval
+        route, approval = self.route, self._approval_for(request)
         provider = "DeepSeek" if isinstance(route, DeepSeekRoute) else "local"
         lmstudio = isinstance(route, LocalRoute) and route.protocol == "lmstudio"
         shown = request.messages[-1].content
         if ((isinstance(route, LocalRoute) and not lmstudio and not request.grammar)
-                or request.digest != approval.request_digest or request != route.request(shown)
+                or request.digest != approval.request_digest or not self._matches(route, request, shown)
                 or approval.manifest != approval.user or approval.manifest != approval.s0
                 or not re.fullmatch("[0-9a-f]{64}", approval.manifest)):
             raise ValueError(f"unapproved {provider} request")
         external = isinstance(route, DeepSeekRoute)
         request.check_wide_secrets((self._secret,) if self._secret else (), external=external)
         visible = json.loads(shown, object_pairs_hook=unique_fields) if lmstudio else json.loads(shown)
-        if (not self._task or not isinstance(visible, dict)
-                or visible.get("mode") != "wide" or visible.get("task_id") != self._task):
+        if self._wrong_task(visible):
             raise ValueError(f"wrong {provider} task")
         with self._guard:
-            if self._used:
+            if self._used and self._single_use:
                 raise ValueError("already consumed")
             self._used = True
         if lmstudio:
@@ -655,3 +699,58 @@ class DeepSeekService(_ChatService):
         self._input_limit = input_limit
         if gate is not None:
             self._gate = gate
+
+
+class DeepSeekLiveService(_ChatService):
+    """Multi-turn DeepSeek repair session under one standing signed grant.
+
+    The transport rules of DeepSeekService still hold: one send per request,
+    no retry, an absolute deadline, secret redaction and a bounded answer with
+    cached-usage accounting. The difference is that a repair Session keeps its
+    history, so a request may carry earlier turns and each request is bound to
+    its own digest at launch from the grant.
+    """
+
+    _single_use = False
+
+    def start_until(self, request: Request, deadline: float | None) -> Callable[[], Answer]:
+        if deadline is None or not math.isfinite(deadline):
+            raise ValueError("missing external deadline")
+        return self._launch(request, time.monotonic(), deadline)
+
+    def cancel_pending(self) -> None:
+        self._gate.fail()
+
+    def __init__(self, route: DeepSeekRepairRoute, grant: DeepSeekGrant, *, secret: str,
+                 gate: DispatchGate | None = None, input_limit: int = FLASH_INPUT_LIMIT) -> None:
+        if type(route) is not DeepSeekRepairRoute or type(grant) is not DeepSeekGrant:
+            raise ValueError("external repair route and grant required")
+        if (not isinstance(grant.manifest, str) or not re.fullmatch("[0-9a-f]{64}", grant.manifest)
+                or grant.manifest != grant.user or grant.manifest != grant.s0):
+            raise ValueError("invalid DeepSeek grant")
+        if not isinstance(secret, str) or not re.fullmatch(r"[!-~]+", secret):
+            raise ValueError("invalid external credential")
+        if type(input_limit) is not int or not 0 < input_limit <= FLASH_INPUT_LIMIT:
+            raise ValueError("invalid input ceiling")
+        super().__init__(route, DeepSeekApproval(grant.manifest, grant.user, grant.s0, ""),
+                         secret=secret)
+        self._grant = grant
+        self._input_limit = input_limit
+        if gate is not None:
+            self._gate = gate
+
+    @property
+    def approval(self) -> Approval:
+        raise ValueError("a live service approves each request by its digest")
+
+    def _approval_for(self, request: Request) -> Approval:
+        grant = self._grant
+        return DeepSeekApproval(grant.manifest, grant.user, grant.s0, request.digest)
+
+    def _matches(self, route: LocalRoute | DeepSeekRoute, request: Request, shown: str) -> bool:
+        return request == route.frozen.request(request.messages, request.phase)
+
+    def _wrong_task(self, visible: object) -> bool:
+        return (not self._task or not isinstance(visible, dict)
+                or not isinstance(visible.get("task"), dict)
+                or not isinstance(visible.get("now"), dict))

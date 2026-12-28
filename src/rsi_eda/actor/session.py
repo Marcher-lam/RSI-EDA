@@ -153,6 +153,7 @@ Never state a fact you did not read.
 LMSTUDIO_ROUTE = "loopback-lmstudio-v1"
 WIDE_ROUTE = "loopback-chat-gbnf-v1"
 DEEPSEEK_ROUTE = "deepseek-openai-json-v1"
+DEEPSEEK_REPAIR_ROUTE = "deepseek-openai-json-repair-v1"
 
 # A small, nonrecursive GBNF subset. The actor supplies every fact and chooses
 # both whether to act and the signed distance. R07/R09 still validate the reply.
@@ -738,7 +739,9 @@ class Session:
             messages.append(Message(role="assistant", content=turn.response))
         messages.append(Message(role="user", content=shown))
         request = self._frozen.request(tuple(messages), phase)
-        request.check_wide_secrets(self._secrets, external=self._frozen.route == DEEPSEEK_ROUTE)
+        request.check_wide_secrets(
+            self._secrets, external=self._frozen.route in (DEEPSEEK_ROUTE, DEEPSEEK_REPAIR_ROUTE)
+        )
         return request
 
 
@@ -1070,3 +1073,19 @@ def _decided(raw: str, phase: Phase) -> ProgramRequest:
             submit=False,
         )
     return decode(body, phase)
+
+
+class SessionActor:
+    """The repair-loop Actor over one model Session (R10 ``ask``).
+
+    The session carries the frozen route and the visible history; every call
+    books one API charge in the caller's ledger through ``ask``.
+    """
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def __call__(
+        self, visible_input: str, budget: ApiBudget, *, phase: Phase = "act"
+    ) -> RecordedDecision:
+        return ask(self.session, visible_input, budget, phase=phase)
