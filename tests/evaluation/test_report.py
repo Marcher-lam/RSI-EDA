@@ -10,8 +10,6 @@ from pathlib import Path
 import pytest
 
 from rsi_eda import SYSTEM_NAME
-from rsi_eda.block.handoff import SealedHandoff
-from rsi_eda.block.scoring import score_handoff
 from rsi_eda.evaluation.branches import BranchViews
 from rsi_eda.evaluation.e2 import Drivers, ExperimentReport, Observation, read_e2, run_e2
 from rsi_eda.evaluation.isolation import RunScope
@@ -179,25 +177,10 @@ def _ref(path: Path) -> Reference:
 
 
 def _rescore(row: ResultRow, driver: Callable[[RunScope], RsiEdaDriver], root: Path) -> Reference:
-    scope = row.attempt.scope
-    assert row.score_ref
-    before = row.score_ref
-    hp = scope.output / row.block / "handoff.json"
-    item = json.loads(hp.read_bytes())
-    refs = item["references"]
-    handoff = SealedHandoff(
-        "SEALED", "", str(hp), _ref(hp).sha256, refs["final_gds"]["path"],
-        item["final_gds_sha256"], refs["final_drc"]["path"], item["final_drc_sha256"],
-        item["verification_id"], item["parent_digest"], item["event_id"], item["baseline"],
-        (), item["dependencies"],
-    )
-    controlled = driver(scope)
-    audit = score_handoff(controlled.assets, handoff, root / scope.session,
-                          run=controlled.score_runner)
-    assert audit.status == "SCORED" and audit.audit_path
-    assert before == _ref(before.path) and audit.official_score_sha256 == before.sha256
-    assert audit.official_score_path != str(before.path)
-    return _ref(Path(audit.audit_path))
+    from rsi_eda.evaluation.report import rescore_row
+
+    controlled = driver(row.attempt.scope)
+    return rescore_row(row, controlled.assets, controlled.score_runner, root)
 
 
 def _material(tmp_path: Path) -> tuple[ExperimentReport, BranchViews, Audits]:
@@ -501,3 +484,27 @@ def test_formal_learning_summary_reads_formal_pair_and_prefix(tmp_path: Path) ->
     assert drs["verdict"] == pair["verdict"] and drs["learn"] == pair["learn"]
     assert drs["counts"] == pair["counts"]
     assert summary["wide"]["tasks"] == 0 and summary["prefix"]["digest"] == "a" * 64
+
+
+def test_rescore_row_writes_an_independent_receipt_and_checks_the_score(
+    tmp_path: Path,
+) -> None:
+    from rsi_eda.evaluation.report import rescore_row
+
+    plans, views, driver, proof = setup_groups(tmp_path)
+    run_e2(plans, views, Drivers(observe, driver, proof))
+    e2 = read_e2(plans, views, proof)
+    row = next(r for group in e2.groups for r in group.rows if r.score_ref)
+    assert row.score_ref is not None
+    controlled = driver(row.attempt.scope)
+    fresh = rescore_row(row, controlled.assets, controlled.score_runner, tmp_path / "fresh")
+    assert fresh != row.score_ref and fresh.path.name == "score_audit.json"
+    assert json.loads(fresh.path.read_bytes())["destination"].endswith(row.attempt.scope.session)
+    with pytest.raises(FileExistsError):
+        rescore_row(row, controlled.assets, controlled.score_runner, tmp_path / "fresh")
+    bad = replace(row, score_ref=replace(row.score_ref, sha256="0" * 64))
+    with pytest.raises(ValueError, match="does not reproduce"):
+        rescore_row(bad, controlled.assets, controlled.score_runner, tmp_path / "other")
+    with pytest.raises(ValueError, match="official score"):
+        rescore_row(replace(row, score_ref=None), controlled.assets, controlled.score_runner,
+                    tmp_path / "none")

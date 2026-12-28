@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from rsi_eda import SYSTEM_NAME
+from rsi_eda.block.assets import AssetSet
+from rsi_eda.block.handoff import SealedHandoff
+from rsi_eda.block.scoring import ScoreRunner, score_handoff
 from rsi_eda.memory.eligibility import LearningPermit, admit_learning
 from rsi_eda.evaluation.manifest import check_locations, checked_path
 from rsi_eda.wide.coverage import rate
@@ -224,6 +227,40 @@ def _group(group: GroupReport) -> dict[str, Any]:
         a.update(needed_rate=arm.needed_rate, failure_rate=arm.failure_rate, standalone=standalone,
                  no_repair_rate=arm.no_repair_rate, behavior=behavior)
     return data
+
+
+def rescore_row(row: ResultRow, assets: AssetSet, score_runner: ScoreRunner,
+                root: Path) -> Reference:
+    """Independently rescore one sealed E2 row in a fresh output directory.
+
+    Rebuilds the sealed handoff from the row's own ``handoff.json`` and runs
+    the official scorer against the supplied assets and runner; the returned
+    receipt is the entry ``compile_evaluation`` expects in ``Audits.rescores``.
+    """
+    scope = row.attempt.scope
+    before = row.score_ref
+    if before is None:
+        raise ValueError("row has no official score to rescore")
+    handoff_path = checked_path(scope.output / row.block / "handoff.json")
+    raw = handoff_path.read_bytes()
+    item = json.loads(raw)
+    refs = item["references"]
+    handoff = SealedHandoff(
+        "SEALED", "", str(handoff_path), sha256(raw).hexdigest(),
+        refs["final_gds"]["path"], item["final_gds_sha256"],
+        refs["final_drc"]["path"], item["final_drc_sha256"],
+        item["verification_id"], item["parent_digest"], item["event_id"], item["baseline"],
+        (), item["dependencies"],
+    )
+    destination = checked_path(root) / scope.session
+    audit = score_handoff(assets, handoff, destination, run=score_runner)
+    if audit.status != "SCORED" or not audit.audit_path or not audit.official_score_path:
+        raise ValueError(f"independent rescore failed: {audit.reason}")
+    if (audit.official_score_sha256 != before.sha256
+            or checked_path(Path(audit.official_score_path)) == before.path):
+        raise ValueError("rescore does not reproduce the official score")
+    path = checked_path(Path(audit.audit_path))
+    return Reference(path, sha256(path.read_bytes()).hexdigest())
 
 
 def _audit(row: ResultRow, ref: Reference) -> dict[str, Any]:
