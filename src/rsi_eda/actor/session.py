@@ -166,12 +166,19 @@ inspect() with no arguments returns only a short index (at most 16 entries,
 inspect reply in "last" next turn: it lists nearby shapes with object_id,
 bounds, editable and protected flags and side. A null side means no shape
 edge bound that marker boundary; use each object's bounds and the bbox and
-edges inside the target key to pick the editable object to move. Then, if
-needed, call measure(...) to confirm the gap, and finally send a program
-that calls edit(id, side, delta) with side "left" or "right" and the edit
-basis naming that object id in parameters, followed by verify(); set submit
-true. If a draft is rejected, read "last"."check" and adjust; if the target
-is gone or nothing further can be learned, stop with a reason.
+edges inside the target key to pick the editable object to move. Do not call
+the same tool with the same arguments twice: the facts "last" already show
+that call and its reply, and repeating a program ends the loop as no new
+evidence. After one inspect(ref=...) reply with items and, if needed, one
+measure(...) reply, move on to edit+verify or pick another target from
+task.targets. When a spacing measurement gives contributors and edges,
+choose the editable object whose edge lies on the violation boundary and
+compute the integer delta that reaches the rule minimum in the needed
+direction; state that measurement and delta in the edit basis. Then send a
+program that calls edit(id, side, delta) with side "left" or "right" and the
+edit basis naming that object id in parameters, followed by verify(); set
+submit true. If a draft is rejected, read "last"."check" and adjust; if the
+target is gone or nothing further can be learned, stop with a reason.
 """
 
 LMSTUDIO_ROUTE = "loopback-lmstudio-v1"
