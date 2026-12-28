@@ -6,7 +6,7 @@ RSI-EDA 的第一项交付，是让一位没有参与开发的人，凭一条命
 
 ## 从哪里开始
 
-- 要开始开发，打开[任务入口](../docs-temp/README.md)，从 [M00](../docs-temp/10-pair/M00.md) 进入。只领取一张依赖已满足的卡。
+- 要开始开发，打开[任务入口](../docs-temp/README.md)，从 [M00](../docs-temp/10-pair/M00.md) 进入。M09 后使用[10 个分组启动词](../docs-temp/09-session-prompts.md)，在同一会话内逐卡验收。
 - 要确认业务范围，读[需求与出处](../docs-temp/01-requirements.md)和[阶段顺序](../docs-temp/02-roadmap.md)。
 - 要对接两个模块，查[共享契约](contracts.md)。要让多个会话分别执行，查[开发与评审约定](workflow.md)和[并行分派表](../docs-temp/03-sessions.md)。
 - 要判断能否进入下一阶段，查[验收矩阵](../docs-temp/04-acceptance.md)和[签核输入](../docs-temp/05-signoff.md)。
