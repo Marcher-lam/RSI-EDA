@@ -391,6 +391,35 @@ def formal_drs_increment(
     return DrsIncrement(index=result.index, stalled=stalled)
 
 
+def formal_drs_driver(
+    prefix: FormalPrefix, *, registration: ClaimRegistration | None, design: FormalDesign,
+    booking: PairBooking, manifest: FormalManifest | None, policy: FormalPolicy,
+    runtime: FormalRuntime | None, ledger: FormalLedger, freeze: FormalFreeze,
+    learn: FormalLearn | None = None, validation: tuple[IndependentCase, ...] = (),
+    rescore: Callable[[tuple[IndependentRow, ...]], str | RescoreResult] | None = None,
+    p09: FormalP09Plan | None = None, published: tuple[str, ...] = (),
+    touched: tuple[str, ...] = (),
+) -> Callable[[Prefix, Resources, Path], DrsIncrement]:
+    """Bind one loaded formal P and its frozen DRS inputs into a fork driver.
+
+    ``fork_formal_e2`` hands the restored P plus the increment and the
+    driver's output directory to each arm; the D driver only accepts the same
+    frozen P and forwards every registered claim/design/booking/freeze input
+    to :func:`formal_drs_increment` (the booking output must be that path).
+    """
+
+    def drs(p: Prefix, increment: Resources, out: Path) -> DrsIncrement:
+        if p.digest != prefix.prefix.digest or p.state != prefix.prefix.state:
+            raise ValueError("paired DRS driver prefix differs from the frozen P")
+        return formal_drs_increment(
+            prefix, registration=registration, design=design, booking=booking,
+            manifest=manifest, policy=policy, runtime=runtime, ledger=ledger, output=out,
+            freeze=freeze, learn=learn, validation=validation, rescore=rescore, p09=p09,
+            published=published, touched=touched)
+
+    return drs
+
+
 def formal_wide_increment(
     root: Path, manifest: str, base: BatchPlan, registry: ExploreRegistry, audit: Audit,
     service: Service, slots: Callable[[BatchPlan], tuple[Slot, Slot]], actor: DeepSeekActor,

@@ -304,3 +304,44 @@ def test_formal_wide_increment_composes_launch_admit_dispatch_and_close(
             cast(Any, "service"), slots, cast(Any, "actor"), cast(Any, "ledger"),
             tmp_path / "never")
     assert silent == [1] and not (tmp_path / "never").exists()
+
+
+def test_formal_drs_driver_binds_the_frozen_prefix_and_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any, cast
+
+    import rsi_eda.evaluation.formal_branches as fb
+    from rsi_eda.drs.formal_source import FormalPrefix
+
+    raw = json.dumps({"batches": [], "marker": 1}).encode()
+    ref = tmp_path / "prefix.json"
+    ref.write_bytes(raw)
+    prefix = Prefix(ref, sha256(raw).hexdigest(), raw)
+    formal = FormalPrefix(ref, tmp_path / "index.json", "a" * 64, prefix)
+    seen: dict[str, Any] = {}
+
+    def increment(p: Any, **kwargs: Any) -> Any:
+        seen["prefix"] = p
+        seen["kwargs"] = kwargs
+        return fb.DrsIncrement(index=tmp_path / "D" / "index.json")
+
+    monkeypatch.setattr(fb, "formal_drs_increment", increment)
+    frozen: dict[str, Any] = dict(registration=None, design="design", booking="booking",
+                                  manifest="manifest", policy="policy", runtime="runtime",
+                                  ledger="ledger", freeze="freeze", learn="learn",
+                                  validation=("case",), rescore="rescore", p09="plan",
+                                  published=("pub",), touched=("touch",))
+    drs = fb.formal_drs_driver(formal, **{k: cast(Any, v) for k, v in frozen.items()})
+    out = tmp_path / "fork" / "D"
+    result = drs(prefix, Resources(1), out)
+    assert result.index == tmp_path / "D" / "index.json"
+    assert seen["prefix"] is formal
+    kwargs = seen["kwargs"]
+    assert kwargs["output"] == out and kwargs["design"] == "design"
+    assert kwargs["p09"] == "plan" and kwargs["rescore"] == "rescore"
+    assert kwargs["published"] == ("pub",) and kwargs["touched"] == ("touch",)
+    assert kwargs["validation"] == ("case",) and kwargs["learn"] == "learn"
+    other = json.dumps({"batches": [], "marker": 2}).encode()
+    with pytest.raises(ValueError, match="differs from the frozen P"):
+        drs(Prefix(ref, sha256(other).hexdigest(), other), Resources(1), out)
