@@ -244,11 +244,14 @@ class DeepSeekGrant:
 _FLASH_HOST = "api.deepseek.com"
 _FLASH_PATH = "/chat/completions"
 _FLASH_PROMPT = FLASH_TASK_PROMPT + """
-For a proposal use this JSON shape. Replace placeholders with your own evidence.
-{"program":"Python source","edit":{"target":"exact listed target","checkpoint":"measurement",
-"parameters":{"<role>.delta":"justification"},"expected":"effect","recheck":["relation"]},
-"references":[],"submit":true}
+For a proposal use exactly this JSON shape and no other fields anywhere:
+{"program":"edit('ROLE', 'KIND', DELTA)\\nverify()","edit":{"target":"<exact listed target>",
+"checkpoint":"<measurement>","parameters":{"<role>.delta":"<justification>"},
+"expected":"<effect>","recheck":["<relation>"]},"references":[],"submit":true}
+The response object has only these keys: stop, or program, edit, references and submit.
+The edit object has only these five keys: target, checkpoint, parameters, expected, recheck.
 references is an array of visible IDs. submit may be true or false.
+A stop response is only {"stop":"<reason>"} and nothing else.
 """
 
 
