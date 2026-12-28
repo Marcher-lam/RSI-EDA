@@ -750,7 +750,8 @@ class DeepSeekLiveService(_ChatService):
         return self._launch(request, time.monotonic(), deadline)
 
     def cancel_pending(self) -> None:
-        self._gate.fail()
+        """A finished live turn is not a batch launch: a refused answer keeps the next turn open."""
+        return
 
     def __init__(self, route: DeepSeekRepairRoute, grant: DeepSeekGrant, *, secret: str,
                  gate: DispatchGate | None = None, input_limit: int = LIVE_INPUT_LIMIT) -> None:

@@ -142,6 +142,22 @@ def test_live_service_uses_the_larger_repair_input_ceiling(flash_stub: MagicMock
     assert refused.outcome == "FAILED" and "usage" in refused.reason
 
 
+def test_live_service_keeps_the_gate_open_after_a_refused_answer(flash_stub: MagicMock) -> None:
+    route = DeepSeekRepairRoute(max_tokens=512)
+    service = DeepSeekLiveService(route, DeepSeekGrant(_GRANT, _GRANT, _GRANT),
+                                  secret="fixture-key")
+    actor = SessionActor(service.session("run-1", "task-1"))
+    book = Ledger("task", {"api": 3}, seconds=30, api_timeout=10)
+    _answered(flash_stub, '{"program":"edit(id=\\"p1\\", side=\\"right\\", delta=5)\\nverify()"}')
+    first = actor(_VISIBLE, ApiBudget(book, _charge("act-1")))
+    assert first.outcome == "ANSWERED" and first.decision is not None
+    assert first.decision.kind == "refused"
+    _answered(flash_stub, '{"stop":"done"}')
+    second = actor(_SECOND, ApiBudget(book, _charge("act-2")))
+    assert second.outcome == "ANSWERED" and second.decision is not None
+    assert second.decision.kind == "stop"
+
+
 def test_live_service_binds_each_request_digest(flash_stub: MagicMock) -> None:
     route = DeepSeekRepairRoute(max_tokens=256)
     grant = DeepSeekGrant(_GRANT, _GRANT, _GRANT)
