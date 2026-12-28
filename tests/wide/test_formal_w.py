@@ -260,7 +260,10 @@ def test_dispatch_formal_joint_chains_admission_worker_close_and_restore(
     def dispatch(plan: object, traces: object, actor: object, appr: object,
                  workers: int) -> tuple[TaskArchive, ...]:
         calls.append(("dispatch", plan, traces, actor, appr, workers))
-        return ()
+        return cast(tuple[TaskArchive, ...], ("archive-1",))
+
+    def completed(archives: tuple[TaskArchive, ...]) -> None:
+        calls.append(("completed", archives))
 
     def close(plan: object, root: Path, manifest: str, output: Path) -> Prefix:
         calls.append(("close", plan, root, manifest, output))
@@ -273,12 +276,13 @@ def test_dispatch_formal_joint_chains_admission_worker_close_and_restore(
     actor = SimpleNamespace(accounts="accounts")
     result = fw.dispatch_formal_joint(
         cast(Any, "plan"), cast(Any, "first"), cast(Any, "second"), cast(Any, actor),
-        tmp_path, "9" * 64, tmp_path / "out", workers=3)
+        tmp_path, "9" * 64, tmp_path / "out", workers=3, completed=completed)
     assert result == prefix
     assert calls == [
         ("admit", "plan", "first", "second", "accounts"),
         ("approvals", "plan", ("trace-1", "trace-2"), actor, "9" * 64),
         ("dispatch", "plan", ("trace-1", "trace-2"), actor, ("approval",), 3),
+        ("completed", ("archive-1",)),
         ("close", "plan", tmp_path, "9" * 64, tmp_path / "out"),
     ]
 
@@ -295,7 +299,27 @@ def test_dispatch_formal_joint_chains_admission_worker_close_and_restore(
     assert calls == [("refuse",)]
 
 
-def test_dispatch_formal_joint_offline_real_admission_and_deepseek_workers(
+def _w4_transfer_slot(slot: Any, first: Any) -> Any:
+    """The transfer hierarchy shape the formal W contract expects (remote block copies)."""
+    from rsi_eda.wide.catalog import register_template
+    from rsi_eda.wide.transfer import Binding as TransferBinding
+    from rsi_eda.wide.transfer import Copy
+
+    binding = slot.binding
+    assert isinstance(binding, TransferBinding)
+    material = replace(binding.material, copies=(
+        Copy("VIA_dev", 1, False, 40, 0), Copy("VIA_dev", 0, True, 90, 40),
+        Copy("STD", 0, False, 96, 7), Copy("STD", 0, False, 102, 17)))
+    spec = replace(binding.template.spec, roles=binding.template.spec.roles + ("i0004_block",))
+    source = replace(binding.template.source, material_digest=material.digest)
+    policy = replace(binding.permissions, development=(source,))
+    template = register_template(spec, source, policy)
+    binding.registry.sources = (first.binding.template.source, source)
+    return replace(slot, binding=replace(binding, material=material, template=template,
+                                         permissions=policy))
+
+
+def test_dispatch_formal_joint_offline_full_chain_with_real_close_and_restore(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import http.client
     from unittest.mock import MagicMock
@@ -307,14 +331,17 @@ def test_dispatch_formal_joint_offline_real_admission_and_deepseek_workers(
     from rsi_eda.memory.objects import ObjectStore
     from rsi_eda.memory.revision import FactRegistry
     from rsi_eda.memory.snapshot import SnapshotRef
-    from rsi_eda.wide.prefix import Prefix
+    from rsi_eda.wide.run import _encode, restore_joint
     from rsi_eda.wide.workers import DeepSeekActor, WorkerAccounts, reserve_workers
 
     from .test_admission import cases
 
+    root = tmp_path / "root"
+    root.mkdir()
     base, a, b = cases(tmp_path)
+    b = _w4_transfer_slot(b, a)
     facts = FactRegistry({}, frozenset({a.binding.rule.digest}))
-    memory = tmp_path / "memory"
+    memory = root / "memory"
     library = initialize(memory, "runtime-publisher", facts)
     snapshot = SnapshotRef(library.snapshot_id, library.snapshot_sha256)
     request = BindingRequest("repair", facts, snapshot_ref=snapshot,
@@ -323,11 +350,65 @@ def test_dispatch_formal_joint_offline_real_admission_and_deepseek_workers(
     base = replace(base, previous=replace(base.previous, commit=request.expected_commit,
                                           snapshot_digest=request.snapshot_ref.sha256))
     plan = reserve_workers(base, previews=2)
+    charge = {"run_id": root.name, "input_digest": "e" * 64}
+    explore = {"frozen": {"f": "x"}, "request": {"r": "y"}, "charge": charge,
+               "events": [{"state": s, "request": charge}
+                          for s in ("reserved", "charged", "started", "completed")],
+               "usage": {"prompt_tokens": 0}}
+    explore_bytes = _encode(explore)
+    explore_sha = sha256(explore_bytes).hexdigest()
+    (root / "explore.json").write_bytes(explore_bytes)
+    plan = replace(plan, archive=explore_sha)
+    (root / "plan.json").write_bytes(_encode(asdict(plan)))
+    template = json.loads(_encode({k: v for k, v in asdict(plan).items() if k != "archive"}))
+    proposal = dict(run_id=root.name, scope="g08-e2-test", attempts=1, retry=False,
+                    exclusive_output=str(root), budget_sha256="1" * 64, approved=False,
+                    operator="fixture", batch_id=plan.policy.batch_id,
+                    explore=dict(frozen=explore["frozen"], request=explore["request"],
+                                 digest=charge["input_digest"]),
+                    plan_template=template)
+    request_bytes = _encode(proposal)
+    (root / "request.json").write_bytes(request_bytes)
+    manifest = sha256(request_bytes).hexdigest()
+    refs: dict[str, dict[str, Any]] = {}
+    for role in ("user", "s0"):
+        quote = f"offline fixture {role} has no authority"
+        text = quote.encode()
+        (root / f"{role}.md").write_bytes(text)
+        ref: dict[str, Any] = dict(
+            approved=True, request_sha256=manifest, scope="g08-e2-test",
+            budget_sha256="1" * 64, decision="approve_execution", attempts=1,
+            retries=0, role=role, original_checked=True, operator="fixture",
+            grant=quote, source=role, statement_sha256=sha256(text).hexdigest())
+        (root / f"{role}.json").write_bytes(_encode(ref))
+        refs[role] = ref
+    (root / "approvals.json").write_bytes(_encode(refs))
+    (root / "audit.json").write_bytes(_encode({"manifest": manifest, "ok": True,
+                                               "audit_complete": True, "accepted": False}))
+
+    def rebind(slot: Any, side: str) -> Any:
+        binding = replace(slot.binding, out=root / side,
+                          charge=replace(slot.binding.charge, run_id=root.name))
+        return replace(slot, binding=binding)
+
+    a, b = rebind(replace(a, pick=plan.selected[0]), "first"), \
+        rebind(replace(b, pick=plan.selected[1]), "second")
     accounts = WorkerAccounts(plan, seconds=30, api_timeout=5)
     actor = DeepSeekActor(request, ObjectStore(memory), accounts, DeepSeekRoute(512), (),
                           secret="synthetic-actor-only")
     wire = MagicMock()
     monkeypatch.setattr(http.client, "HTTPSConnection", wire)
+
+    def reply(visible: dict[str, Any]) -> dict[str, Any]:
+        editable = next(item for item in visible["objects"] if item["actions"])
+        role, actions = editable["role"], editable["actions"]
+        kind = "translate_x" if "translate_x" in actions else "move_left"
+        return {"program": f"edit({role!r}, {kind!r}, 3)\nverify()",
+                "edit": {"target": visible["targets"][0],
+                         "checkpoint": "measured spacing gap in DBU",
+                         "parameters": {f"{role}.delta": "gap in DBU from visible target"},
+                         "expected": "increase spacing", "recheck": ["spacing"]},
+                "references": [], "submit": True}
 
     def connect(host: str, *, timeout: float) -> MagicMock:
         assert host == "api.deepseek.com"
@@ -335,12 +416,12 @@ def test_dispatch_formal_joint_offline_real_admission_and_deepseek_workers(
 
         def respond() -> MagicMock:
             body = json.loads(conn.request.call_args.args[2])
+            content = json.dumps(reply(json.loads(body["messages"][1]["content"])))
             response = MagicMock(status=200)
             response.read.return_value = json.dumps({
                 "model": body["model"],
                 "usage": dict(prompt_tokens=40, completion_tokens=8, total_tokens=48),
-                "choices": [{"message": {"role": "assistant",
-                                         "content": '{"stop":"missing edge evidence"}'},
+                "choices": [{"message": {"role": "assistant", "content": content},
                              "finish_reason": "stop"}],
             }).encode()
             return response
@@ -350,37 +431,26 @@ def test_dispatch_formal_joint_offline_real_admission_and_deepseek_workers(
 
     wire.side_effect = connect
     output = tmp_path / "W"
-    raw = b'{"prefix": true}'
-    sealed = Prefix(output / "prefix.json", sha256(raw).hexdigest(), raw)
-    seen: dict[str, object] = {}
+    seen: list[tuple[str, ...]] = []
 
-    def close(plan_arg: object, root: Path, inventory: dict[str, str], out: Path, *,
-              manifest: str) -> SimpleNamespace:
-        assert out == output and manifest == "9" * 64
-        seen.update(plan=plan_arg, root=root, inventory=sorted(inventory))
-        out.mkdir(parents=True)
-        (out / "prefix.json").write_bytes(raw)
-        (out / "index.json").write_bytes(b"index")
-        return SimpleNamespace(prefix=sealed)
+    def completed(archives: tuple[TaskArchive, ...]) -> None:
+        seen.append(tuple(archive.status for archive in archives))
+        (root / "completion.json").write_bytes(_encode({
+            "finished": [archive.task_id for archive in archives],
+            "seals": [{"task": archive.task_id, "digest": archive.digest}
+                      for archive in archives],
+        }))
 
-    def restore(index: Path, pin: str) -> Prefix:
-        assert index == output / "index.json" and pin == sha256(b"index").hexdigest()
-        return sealed
-
-    monkeypatch.setattr(fw, "close_physical", close)
-    monkeypatch.setattr(fw, "restore_joint", restore)
-    first = replace(a, pick=plan.selected[0])
-    second = replace(b, pick=plan.selected[1])
-    result = fw.dispatch_formal_joint(plan, first, second, actor, tmp_path, "9" * 64, output)
-    assert result == sealed
+    prefix = fw.dispatch_formal_joint(plan, a, b, actor, root, manifest, output,
+                                      completed=completed)
+    assert seen == [("SIMULATED_PASS", "REJECTED")]
     assert wire.call_count == 2
-    archives = sorted(tmp_path.rglob("worker/archive.json"))
-    assert len(archives) == 2
-    rows = [json.loads(path.read_bytes()) for path in archives]
-    assert all(row["route_kind"] == "deepseek-flash" for row in rows)
-    assert sorted(row["task_id"] for row in rows) == sorted(p.seed.task_id for p in plan.selected)
+    index = prefix.ref.parent / "index.json"
+    assert restore_joint(index, sha256(index.read_bytes()).hexdigest()) == prefix
+    record = json.loads((output / "index.json").read_bytes())
+    assert record["finished"] == [p.seed.task_id for p in plan.selected]
+    assert record["prefix"] == str(prefix.ref) and record["manifest"] == manifest
+    archives = [json.loads(path.read_bytes())
+                for path in sorted(root.rglob("worker/archive.json"))]
+    assert [row["route_kind"] for row in archives] == ["deepseek-flash"] * 2
     assert accounts.group.balance("api").charged == 2
-    assert seen["plan"] == plan and seen["root"] == tmp_path
-    inventory = cast(list[str], seen["inventory"])
-    assert "first/admission-v0-t0.json" in inventory
-    assert "second/admission-v1-t0.json" in inventory

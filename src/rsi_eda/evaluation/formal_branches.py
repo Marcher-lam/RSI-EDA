@@ -45,7 +45,7 @@ from rsi_eda.wide.explore import Audit, Registry as ExploreRegistry
 from rsi_eda.wide.formal_w import dispatch_formal_joint, launch_joint_formal
 from rsi_eda.wide.prefix import Prefix, restore_prefix
 from rsi_eda.wide.run import restore_joint
-from rsi_eda.wide.workers import DeepSeekActor
+from rsi_eda.wide.workers import DeepSeekActor, TaskArchive
 
 
 @dataclass(frozen=True)
@@ -419,7 +419,8 @@ def formal_drs_driver(
 def formal_wide_increment(
     root: Path, manifest: str, base: BatchPlan, registry: ExploreRegistry, audit: Audit,
     service: Service, slots: Callable[[BatchPlan], tuple[Slot, Slot]], actor: DeepSeekActor,
-    output: Path, workers: int = 2,
+    output: Path, workers: int = 2, *,
+    completed: Callable[[tuple[TaskArchive, ...]], None] | None = None,
 ) -> WideIncrement:
     """Run the formal W99 joint batch and close it into a pinned W increment.
 
@@ -427,14 +428,15 @@ def formal_wide_increment(
     derives the joint plan; the slot callback supplies the two registered
     admission slots for that plan, and ``dispatch_formal_joint`` admits them
     against the actor's W10 task ledgers, sends the DeepSeek calls under the
-    same ``manifest`` and seals the next prefix with its joint index pin.
+    same ``manifest``, lets ``completed`` record the completion/audit
+    originals, and seals the next prefix with its joint index pin.
     """
     sealed: list[Prefix] = []
 
     def dispatch(plan: BatchPlan) -> None:
         first, second = slots(plan)
         sealed.append(dispatch_formal_joint(plan, first, second, actor, root, manifest,
-                                            output, workers=workers))
+                                            output, workers=workers, completed=completed))
 
     launch_joint_formal(root, manifest, base, registry, audit, service, dispatch)
     if len(sealed) != 1:

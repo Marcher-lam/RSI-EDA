@@ -94,18 +94,22 @@ def dispatch_formal_wide(plan: BatchPlan, traces: tuple[AdmissionTrace, ...],
 
 def dispatch_formal_joint(plan: BatchPlan, first: Slot, second: Slot, actor: DeepSeekActor,
                           root: Path, manifest: str, output: Path, *,
-                          workers: int = 2) -> Prefix:
+                          workers: int = 2,
+                          completed: Callable[[tuple[TaskArchive, ...]], None] | None = None) -> Prefix:
     """Run one formal W joint dispatch: admit, call DeepSeek, seal and restore.
 
     ``admit_formal_slots`` books both W09 admissions against the actor's own
     W10 task ledgers, ``formal_wide_approvals`` derives the per-request
     approvals under ``manifest``, ``dispatch_formal_wide`` sends the DeepSeek
-    calls, and ``close_formal_wide`` seals the joint root and restores the
-    index-pinned prefix.
+    calls, the optional ``completed`` callback records the returned archives
+    as the root's completion/audit originals, and ``close_formal_wide`` seals
+    the joint root and restores the index-pinned prefix.
     """
     traces = admit_formal_slots(plan, first, second, actor.accounts)
     approvals = formal_wide_approvals(plan, traces, actor, manifest)
-    dispatch_formal_wide(plan, traces, actor, approvals, workers)
+    archives = dispatch_formal_wide(plan, traces, actor, approvals, workers)
+    if completed is not None:
+        completed(archives)
     return close_formal_wide(plan, root, manifest, output)
 
 

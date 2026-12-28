@@ -257,23 +257,28 @@ def test_formal_wide_increment_composes_launch_dispatch_and_close(
         return "first", "second"
 
     def dispatch_joint(p: Any, first: Any, second: Any, actor: Any, jroot: Path,
-                       manifest: str, output: Path, *, workers: int) -> Prefix:
-        calls.append(("dispatch_joint", p, first, second, actor, jroot, manifest, output, workers))
+                       manifest: str, output: Path, *, workers: int,
+                       completed: Any) -> Prefix:
+        calls.append(("dispatch_joint", p, first, second, actor, jroot, manifest, output,
+                      workers, completed))
         output.mkdir()
         raw = b'{"prefix": true}'
         (output / "prefix.json").write_bytes(raw)
         (output / "index.json").write_bytes(b"index-bytes")
         return Prefix(output / "prefix.json", sha256(raw).hexdigest(), raw)
 
+    def record(archives: tuple[Any, ...]) -> None:
+        calls.append(("completed", archives))
+
     monkeypatch.setattr(fb, "launch_joint_formal", launch)
     monkeypatch.setattr(fb, "dispatch_formal_joint", dispatch_joint)
     increment = fb.formal_wide_increment(
         root, "9" * 64, cast(Any, "base"), cast(Any, "registry"), cast(Any, "audit"),
-        cast(Any, "service"), slots, cast(Any, "actor"), out, 3)
+        cast(Any, "service"), slots, cast(Any, "actor"), out, 3, completed=record)
     assert calls == [
         ("launch", root, "9" * 64, "base", "registry", "audit", "service"),
         ("slots", plan),
-        ("dispatch_joint", plan, "first", "second", "actor", root, "9" * 64, out, 3),
+        ("dispatch_joint", plan, "first", "second", "actor", root, "9" * 64, out, 3, record),
     ]
     assert increment == WideIncrement(index=out / "prefix.json",
                                       evidence_sha=sha256(b"index-bytes").hexdigest())
