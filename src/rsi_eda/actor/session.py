@@ -385,12 +385,17 @@ In program give the Python source. In edit give the exact target. In checkpoint 
 target edge the edit affects and the measured relation to the rule. In parameters justify the
 signed adjustment for that role. State the expected effect and the relations to recheck,
 including shared placements. Keep evidence concise. Cite only visible experience in references.
-For a proposal, choose one target exactly as listed. Use one edit(id, side, delta) and then verify().
-Use literal arguments only. Choose a permitted role and a signed nonzero integer
-delta within max_delta. translate_x shifts the whole rectangle in x. move_left and move_right
+For a proposal, choose one target exactly as listed. The "program" string must be exactly two
+lines of Python and nothing else:
+edit('ROLE', 'KIND', DELTA)
+verify()
+Use positional literal arguments only: ROLE is the quoted role string, KIND is one of the kinds
+listed in that object's actions (translate_x, move_left or move_right), DELTA is a signed
+nonzero integer within max_delta. No comments, no keyword arguments, no imports and no other
+statements or calls. translate_x shifts the whole rectangle in x. move_left and move_right
 change just the named x edge by delta. For move_edge choose move_left or move_right. A shared
 source edge changes in every rotated or mirrored placement. Respect protected objects and bounds.
-verify() locks this draft and consumes one preview. No further edits, imports or other calls.
+verify() locks this draft and consumes one preview.
 submit is a top-level request for a simulated judgment only.
 
 If you cannot justify a permitted edit, return only the stop field. Name the specific missing
