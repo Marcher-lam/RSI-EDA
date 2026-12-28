@@ -391,7 +391,7 @@ def _connect_until(conn: http.client.HTTPSConnection, deadline: float, fail: Cal
 
 
 FLASH_INPUT_LIMIT = 16_384
-LIVE_INPUT_LIMIT = 32_768
+LIVE_INPUT_LIMIT = 131_072
 
 
 class DispatchGate:

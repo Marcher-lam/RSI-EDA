@@ -174,10 +174,19 @@ measure(...) reply, move on to edit+verify or pick another target from
 task.targets. When a spacing measurement gives contributors and edges,
 choose the editable object whose edge lies on the violation boundary and
 compute the integer delta that reaches the rule minimum in the needed
-direction; state that measurement and delta in the edit basis. Then send a
-program that calls edit(id, side, delta) with side "left" or "right" and the
-edit basis naming that object id in parameters, followed by verify(); set
-submit true. If a draft is rejected, read "last"."check" and adjust; if the
+direction: move the contributor with side "right" to the right (positive
+delta) or the one with side "left" to the left (negative delta) by at least
+the rule minimum minus the measured value (a negative value means overlap);
+state that measurement and delta in the edit basis. Put "edit" in a response
+only when the program calls edit, undo, reset or run_experience; a response
+that only calls inspect, rule or measure must not contain an "edit" field.
+Every edit program response also includes "submit": true beside program and
+edit. Then send a program that calls edit(id, side, delta) with side "left"
+or "right" and the edit basis naming that object id in parameters, followed
+by verify(). verify() only locks the draft for a formal check; its answer
+comes in "last"."check" on the next turn. If that check does not advance, the
+loop is still open: do not stop saying the Runtime decides; read
+"last"."check" and send a corrected edit or choose another target. If the
 target is gone or nothing further can be learned, stop with a reason.
 """
 
