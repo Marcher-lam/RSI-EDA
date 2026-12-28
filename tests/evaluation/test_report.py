@@ -422,5 +422,82 @@ def test_formal_bundle_marks_the_formal_report(tmp_path: Path) -> None:
     assert signoff["provider"] == "deepseek"
     assert (signoff["calibration"], signoff["scoring"], signoff["a14"]) == (
         "official", "official", "official")
+    # The formal summary carries the formal-only DRS verdict and learn fields.
+    assert "learn" in data["learning"]["drs"] and "verdict" in data["learning"]["drs"]
     with pytest.raises(ValueError, match="report mode"):
         compile_evaluation(e2, views, audits)
+
+
+def test_formal_revision_quality_reads_the_formal_p09_check() -> None:
+    from rsi_eda.evaluation.report import formal_revision_quality
+
+    pair = {
+        "selection": {"claim": {"experience_id": "exp-1", "opening_revision": 0}},
+        "check": {"passed": True, "rows": [
+            {"name": "pos", "keep": True, "hit": True, "excluded": False, "reason": ""},
+            {"name": "neg", "keep": False, "hit": True, "excluded": True, "reason": ""},
+        ]},
+    }
+    summary = formal_revision_quality(pair)
+    assert summary["passed"] is True and summary["hits"] == 1 and summary["exclusions"] == 1
+    assert summary["experience"] == "exp-1" and summary["revision"] == 0
+    assert [case["name"] for case in summary["cases"]] == ["pos", "neg"]
+    missing = formal_revision_quality({})
+    assert missing["passed"] is None and missing["cases"] == []
+    contradicted = json.loads(json.dumps(pair))
+    contradicted["check"]["rows"][0]["hit"] = False
+    with pytest.raises(ValueError, match="contradicts"):
+        formal_revision_quality(contradicted)
+    inconsistent = json.loads(json.dumps(pair))
+    inconsistent["check"]["passed"] = False
+    with pytest.raises(ValueError, match="inconsistent"):
+        formal_revision_quality(inconsistent)
+
+
+def test_formal_learning_summary_reads_formal_pair_and_prefix(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from rsi_eda.evaluation.budgets import Exploration, Resources
+    from rsi_eda.evaluation.manifest import Memory
+    from rsi_eda.evaluation.report import _learning
+
+    base = tmp_path.resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    prefix = base / "prefix.json"
+    prefix.write_bytes(json.dumps({"batches": []}).encode())
+    w_index = base / "W.json"
+    w_index.write_bytes(json.dumps({"batches": []}).encode())
+    pair = {
+        "counts": {"planned": 1, "valid": 1, "supported": 0, "refuted": 1,
+                   "inconclusive": 0, "confounded": 0, "invalid": 0, "stalled": 0},
+        "selection": {"claim": {"experience_id": "exp-1", "opening_revision": 0}},
+        "check": {"passed": True, "rows": [
+            {"name": "pos", "keep": True, "hit": True, "excluded": False, "reason": ""},
+            {"name": "neg", "keep": False, "hit": True, "excluded": True, "reason": ""},
+        ]},
+        "receipt": {"status": "PUBLISHED"},
+        "verdict": {"status": "REFUTED", "g2": ["REJECTED", "REJECTED"], "reasons": []},
+        "learn": {"published": True, "pending": "", "receipt": "settle-1", "replay": None},
+    }
+    d_index = base / "D.json"
+    d_index.write_bytes(json.dumps(pair).encode())
+    registration = base / "policy.json"
+    registration.write_bytes(json.dumps({"path": str(prefix)}).encode())
+    memory = Memory("s" * 64, "c" * 64, "d" * 64, "v" * 64, "e" * 64, "f" * 64, "text")
+    bill = Exploration("continue_wide", "a" * 64, Resources(), Resources(), Resources(1),
+                       Resources(1))
+
+    def side(index: Path) -> Any:
+        return SimpleNamespace(registration=registration, index=index, digest="0" * 64,
+                               memory=memory, stalled=False, unused=Resources(), bill=bill)
+
+    views = SimpleNamespace(wide=side(w_index), drs=side(d_index),
+                            release=base / "release.json")
+    summary = _learning(cast(BranchViews, views), formal=True)
+    drs = summary["drs"]
+    assert drs["validation"]["passed"] is True and drs["validation"]["hits"] == 1
+    assert drs["generated"] == 1
+    assert drs["verdict"] == pair["verdict"] and drs["learn"] == pair["learn"]
+    assert drs["counts"] == pair["counts"]
+    assert summary["wide"]["tasks"] == 0 and summary["prefix"]["digest"] == "a" * 64

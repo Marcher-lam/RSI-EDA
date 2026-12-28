@@ -112,14 +112,56 @@ def revision_quality(pair: dict[str, Any]) -> dict[str, Any]:
                 exclusions=sum(not c["retain"] and c["excluded"] and not c["reason"] for c in cases))
 
 
-def _learning(views: BranchViews) -> dict[str, Any]:
+def formal_revision_quality(pair: dict[str, Any]) -> dict[str, Any]:
+    """Formal P09 independent validation rows for the selected claim.
+
+    The formal DRS index carries the reduced ``check`` (P09) instead of the
+    controlled per-suggestion validation rows; the summary keys match the
+    controlled ``revision_quality`` so E99 reads one shape.
+    """
+    check = pair.get("check")
+    if check is None:
+        return dict(experience=None, revision=None, passed=None, cases=[], hits=0, exclusions=0)
+    if not isinstance(check, dict) or not isinstance(check.get("rows"), list):
+        raise ValueError("invalid formal validation rows")
+    selection = pair.get("selection")
+    claim = selection.get("claim") if isinstance(selection, dict) else None
+    claim = claim if isinstance(claim, dict) else {}
+    cases = []
+    for row in check["rows"]:
+        if (not isinstance(row, dict) or type(row.get("keep")) is not bool
+                or type(row.get("hit")) is not bool or type(row.get("excluded")) is not bool
+                or not isinstance(row.get("reason"), str)
+                or not isinstance(row.get("name"), str)):
+            raise ValueError("invalid formal validation row")
+        retain, hit, excluded = row["keep"], row["hit"], row["excluded"]
+        reason = row["reason"]
+        if not reason and (retain and not hit or not retain and not excluded):
+            raise ValueError("independent case contradicts selected revision")
+        cases.append(dict(name=row["name"], retain=retain, hit=hit, excluded=excluded,
+                          reason=reason))
+    passed = {c["retain"] for c in cases} == {True, False} and not any(c["reason"] for c in cases)
+    if check.get("passed") is not passed:
+        raise ValueError("inconsistent revision decision")
+    return dict(experience=claim.get("experience_id"), revision=claim.get("opening_revision"),
+                passed=passed, cases=cases,
+                hits=sum(c["retain"] and c["hit"] and not c["reason"] for c in cases),
+                exclusions=sum(not c["retain"] and c["excluded"] and not c["reason"] for c in cases))
+
+
+def _learning(views: BranchViews, *, formal: bool = False) -> dict[str, Any]:
     w, d = views.wide, views.drs
     prefix = Path(_read(w.registration)["path"])
     wide = _wide({"batches": []} if w.stalled else _read(w.index))
     pair = _read(d.index)
-    drs = dict(counts=pair["counts"], validation=revision_quality(pair),
-        generated=int((pair["receipt"] or {}).get("status") == "PUBLISHED"),
+    validation = formal_revision_quality(pair) if formal else revision_quality(pair)
+    drs: dict[str, Any] = dict(
+        counts=pair["counts"], validation=validation,
+        generated=int((pair.get("receipt") or {}).get("status") == "PUBLISHED"),
         per_pair=[asdict(d.bill.spent)] if pair["counts"]["planned"] and d.bill.spent else [])
+    if formal:
+        drs["verdict"] = pair.get("verdict")
+        drs["learn"] = pair.get("learn")
     for item, side in ((wide, w), (drs, d)):
         item.update(index=str(side.index), digest=side.digest, memory=asdict(side.memory),
                     stalled=side.stalled, unused=asdict(side.unused), ledger=asdict(side.bill))
@@ -327,7 +369,8 @@ def compile_evaluation(e2: ExperimentReport, learning: BranchViews, audits: Audi
                              calibration=mode, scoring=mode, a14=mode,
                              manifests=[asdict(g.plan.ref) for g in e2.groups],
                              learning_registration=learning.wide.policy_digest),
-                difference="D - W", groups=[_group(g) for g in e2.groups], learning=_learning(learning),
+                difference="D - W", groups=[_group(g) for g in e2.groups],
+                learning=_learning(learning, formal=formal),
                 audits=dict(exposures=[asdict(e) for e in split.exposures], contacts=split.contacts,
                             unseen=split.unseen, rescores=checks, isolation=isolation),
                 cost=dict(rescore_calls=len(checks), repair=asdict(repair), unknown=unknown, learning=asdict(learning_paid),
