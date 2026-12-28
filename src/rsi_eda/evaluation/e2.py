@@ -85,6 +85,7 @@ class GroupReport:
     accounts: tuple[Account, ...]
     error: str = ""
     observations: tuple[tuple[str, str, str], ...] = ()
+    formal: bool = False
 
     @property
     def mode(self) -> str:
@@ -112,7 +113,8 @@ class GroupReport:
             dict(pair=asdict(p.pair), values=p.values, difference=p.difference, missing=p.missing)
             for p in summary.pairs]
         return json.dumps(dict(
-            system=SYSTEM_NAME, experiment="E2", controlled=True, formal=False,
+            system=SYSTEM_NAME, experiment="E2", controlled=not self.formal,
+            formal=self.formal,
             manifest=asdict(self.plan.ref), release=self.release, mode=self.mode,
             allocation=asdict(self.plan.plan.allocation), accounts=[asdict(a) for a in self.accounts],
             error=self.error, observations=self.observations, rows=[json.loads(r.payload()) for r in self.rows], paid=asdict(self.paid),
@@ -144,7 +146,9 @@ class ExperimentReport:
     formal: bool = False
 
     def verify(self, views: BranchViews) -> None:
-        if (self.prefix != views.wide.bill.prefix or self.controlled is not True or self.formal is not False
+        if (self.prefix != views.wide.bill.prefix
+                or (self.controlled, self.formal) not in ((True, False), (False, True))
+                or any(g.formal != self.formal for g in self.groups)
                 or tuple(g.mode for g in self.groups) != ("equal_repair", "equal_total")):
             raise ValueError("wrong experiment registration")
         _layout((self.groups[0].plan, self.groups[1].plan), views)

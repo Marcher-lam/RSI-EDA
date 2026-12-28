@@ -733,3 +733,18 @@ def test_prior_refusal_propagates_actual_learning_contact(tmp_path: Path, disclo
             run_e2(changed, views, Drivers(observe, driver, proof))
         with pytest.raises(ValueError, match="learning contact.*case"):
             read_e2(changed, views, proof)
+
+
+def test_formal_group_payload_flags_and_report_registration(tmp_path: Path) -> None:
+    plans, views, driver, proof = setup_groups(tmp_path)
+    report = run_e2(plans, views, Drivers(observe, driver, proof))
+    controlled = json.loads(report.groups[0].payload())
+    assert controlled["controlled"] is True and controlled["formal"] is False
+    formal_group = replace(report.groups[0], formal=True)
+    formal = json.loads(formal_group.payload())
+    assert formal["controlled"] is False and formal["formal"] is True
+    with pytest.raises(ValueError, match="wrong experiment registration"):
+        replace(report, groups=(formal_group, report.groups[1]),
+                controlled=False, formal=True).verify(views)
+    with pytest.raises(ValueError, match="wrong experiment registration"):
+        replace(report, controlled=False, formal=True).verify(views)
