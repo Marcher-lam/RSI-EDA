@@ -6,6 +6,7 @@ their own constants, defaults and CLI semantics.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -186,6 +187,84 @@ class ClaimRegistration:
             seen.add(claim.claim_id)
 
 
+def marker_bbox(key: str) -> tuple[int, int, int, int] | None:
+    """Read the DBU bbox carried by one normalized marker key."""
+    if not isinstance(key, str):
+        return None
+    try:
+        data = json.loads(key)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    bbox = data.get("bbox")
+    if (not isinstance(bbox, list) or len(bbox) != 4
+            or any(type(value) is not int for value in bbox)):
+        return None
+    if bbox[0] > bbox[2] or bbox[1] > bbox[3]:
+        return None
+    return (bbox[0], bbox[1], bbox[2], bbox[3])
+
+
+def marker_in_window(key: str, window: tuple[int, int, int, int]) -> bool:
+    """True when one marker bbox intersects the registered DBU window."""
+    bbox = marker_bbox(key)
+    if bbox is None:
+        return False
+    return not (bbox[2] < window[0] or bbox[0] > window[2]
+                or bbox[3] < window[1] or bbox[1] > window[3])
+
+
+def select_target_markers(
+    target_rule: str, window: tuple[int, int, int, int] | None,
+    markers: tuple[tuple[str, str, int], ...],
+) -> tuple[tuple[str, str, int], ...]:
+    """Filter full DRC markers to the preregistered target rule/window."""
+    if not target_rule:
+        return tuple(markers)
+    rows: list[tuple[str, str, int]] = []
+    for rule, key, mult in markers:
+        if rule != target_rule:
+            continue
+        if window is not None and not marker_in_window(key, window):
+            continue
+        rows.append((rule, key, mult))
+    return tuple(rows)
+
+
+def target_stage_outcome(
+    design: "FormalDesign",
+    initial_markers: tuple[tuple[str, str, int], ...] | None,
+    markers: tuple[tuple[str, str, int], ...],
+) -> tuple[str, int, int, int]:
+    """Derive (outcome, initial_count, new_count, remaining_count).
+
+    Initial stage: violation when target-window markers exist.  Final stage:
+    counts are relative to the initial target markers; outcome is violation
+    when any target-window marker remains or is newly added.  With an empty
+    ``target_rule`` the full marker set is the target, preserving the
+    existing whole-image semantics.
+    """
+    target = select_target_markers(design.target_rule, design.window, markers)
+    initial_count = 0
+    if initial_markers is not None:
+        initial_target = select_target_markers(
+            design.target_rule, design.window, initial_markers)
+        initial_count = sum(mult for _, _, mult in initial_target)
+        prior: dict[tuple[str, str], int] = {}
+        for rule, key, mult in initial_target:
+            prior[(rule, key)] = prior.get((rule, key), 0) + mult
+        current: dict[tuple[str, str], int] = {}
+        for rule, key, mult in target:
+            current[(rule, key)] = current.get((rule, key), 0) + mult
+        remaining = sum(min(prior.get(k, 0), v) for k, v in current.items())
+        new_count = sum(max(0, v - prior.get(k, 0)) for k, v in current.items())
+        outcome = "violation" if (new_count > 0 or remaining > 0) else "clean"
+        return outcome, initial_count, new_count, remaining
+    current_count = sum(mult for _, _, mult in target)
+    return ("violation" if current_count else "clean"), current_count, 0, current_count
+
+
 @dataclass(frozen=True)
 class FormalDesign:
     """Registered formal design: section 3.3.1 fields are explicit and checked.
@@ -214,6 +293,11 @@ class FormalDesign:
     tolerance: int
     expected: tuple[str, str]
     budget_drc: int
+    target_rule: str = ""
+    window: tuple[int, int, int, int] | None = None
+    physical_relation: str = "spacing"
+    topology: str = "via"
+    exclusive_lower: bool = False
 
     def validate(self) -> None:
         if not isinstance(self.pair_id, str) or not self.pair_id.strip():
@@ -272,6 +356,24 @@ class FormalDesign:
             raise ValueError(problem)
         if type(self.budget_drc) is not int or self.budget_drc != 4:
             raise ValueError("formal design budget is four registered DRCs")
+        if not isinstance(self.target_rule, str) or (
+                self.target_rule and not self.target_rule.strip()):
+            raise ValueError("formal design target rule must be a string")
+        if self.window is not None:
+            if not self.target_rule:
+                raise ValueError("target window needs a target rule")
+            if (not isinstance(self.window, tuple) or len(self.window) != 4
+                    or any(type(value) is not int for value in self.window)
+                    or self.window[0] > self.window[2]
+                    or self.window[1] > self.window[3]):
+                raise ValueError("formal design target window is invalid")
+        if (not isinstance(self.physical_relation, str)
+                or not self.physical_relation.strip()):
+            raise ValueError("formal design needs a physical relation")
+        if not isinstance(self.topology, str) or not self.topology.strip():
+            raise ValueError("formal design needs a topology")
+        if not isinstance(self.exclusive_lower, bool):
+            raise ValueError("formal design exclusive lower flag must be boolean")
 
     @property
     def action(self) -> str:

@@ -38,6 +38,7 @@ class IndependentCase:
     observations: tuple[str, ...] = ()
     evidence: str = ""
     problem: str = ""
+    old_miss: bool = False
 
 
 @dataclass(frozen=True)
@@ -201,6 +202,14 @@ def check_independent(
         elif (case.required
               and not observations_complete(case.required, case.observations)):
             reason = "observations incomplete"
+        elif case.old_miss:
+            if case.old_hit:
+                reason = "scope not reproduced"
+            elif case.retain:
+                if not (case.new_hit and not case.new_excluded):
+                    reason = "scope not reproduced"
+            elif not (case.new_excluded and not case.new_hit):
+                reason = "scope not reproduced"
         elif case.retain:
             if not (case.old_hit and case.new_hit and not case.new_excluded):
                 reason = "scope not reproduced"
@@ -353,6 +362,18 @@ class FormalScope:
     claim: str
     old_observations: tuple[Observation, ...]
     new_observations: tuple[Observation, ...]
+    add: bool = False
+
+
+def add_experience_id(claim: FormalClaim, design: FormalDesign) -> str:
+    """Deterministic new experience id for the registered add path."""
+    number = int(canonical_digest({
+        "claim_id": claim.claim_id, "proposition": claim.proposition,
+        "metric": claim.metric, "action": claim.action,
+        "rule_bundle": claim.rule_bundle, "variable": design.variable,
+        "scope": [claim.scope.lo, claim.scope.hi],
+    })[:8], 16) % 1_000_000
+    return f"exp-{number:06d}"
 
 
 def formal_scope_problem(scope: object) -> str:
@@ -363,19 +384,25 @@ def formal_scope_problem(scope: object) -> str:
         return "invalid scope experience"
     if not isinstance(scope.claim, str) or not scope.claim.strip():
         return "invalid scope claim"
-    if type(scope.old_revision) is not int or scope.old_revision < 1:
+    if not isinstance(scope.add, bool):
+        return "invalid scope add flag"
+    if scope.add:
+        if scope.old_revision != 0 or scope.new_revision != 1:
+            return "add scope must create revision 1"
+    elif type(scope.old_revision) is not int or scope.old_revision < 1:
         return "invalid scope old revision"
-    if (type(scope.new_revision) is not int
-            or scope.new_revision != scope.old_revision + 1):
+    elif (type(scope.new_revision) is not int
+          or scope.new_revision != scope.old_revision + 1):
         return "scope revisions must be adjacent"
     groups = (scope.old_observations, scope.new_observations)
     if any(not isinstance(group, tuple) or len(group) != 2 for group in groups):
         return "scope needs gte/lte observations"
-    for group in groups:
+    for index, group in enumerate(groups):
         if any(not isinstance(item, Observation) for item in group):
             return "invalid scope observation"
         low, high = group[0], group[1]
-        if (low.operator != "gte" or high.operator != "lte"
+        allowed_low = ("gte", "gt") if index == 1 else ("gte",)
+        if (low.operator not in allowed_low or high.operator != "lte"
                 or not isinstance(low.fact, str) or not low.fact.strip()
                 or low.fact != high.fact
                 or not isinstance(low.unit, str) or not low.unit.strip()
@@ -393,23 +420,39 @@ def formal_scope_problem(scope: object) -> str:
 
 
 def formal_scope(claim: FormalClaim, design: FormalDesign) -> FormalScope:
-    """Derive the frozen old/new revision scope from a registered formal pair."""
+    """Derive the frozen old/new revision scope from a registered formal pair.
+
+    Add claims (no opening revision/experience) have no old experience: their
+    scope records revision 0 -> 1, the deterministic new experience id, the
+    claim scope as old bounds and the design scope as the new bounds.
+    """
     design.validate()
     claim.validate_static()
-    if claim.experience_id is None or claim.opening_revision is None:
-        raise ValueError("formal scope requires an opening experience revision")
     if (claim.metric != design.metric or claim.action != design.action
             or claim.expected != design.expected
             or claim.rule_bundle != design.rule_bundle
             or not (claim.scope.lo <= design.scope.lo <= design.scope.hi
                     <= claim.scope.hi)):
         raise ValueError("claim and design are not aligned")
+    if claim.opening_revision is None:
+        if claim.experience_id is not None:
+            raise ValueError("add claim must not name an old experience")
+        experience_id = add_experience_id(claim, design)
+        old_revision, new_revision, add = 0, 1, True
+    else:
+        if claim.experience_id is None:
+            raise ValueError("formal scope requires an experience id")
+        experience_id = claim.experience_id
+        old_revision = claim.opening_revision
+        new_revision = claim.opening_revision + 1
+        add = False
     old = (Observation(design.variable, "gte", claim.scope.lo, design.unit),
            Observation(design.variable, "lte", claim.scope.hi, design.unit))
-    new = (Observation(design.variable, "gte", design.scope.lo, design.unit),
+    new_low = "gt" if design.exclusive_lower else "gte"
+    new = (Observation(design.variable, new_low, design.scope.lo, design.unit),
            Observation(design.variable, "lte", design.scope.hi, design.unit))
-    scope = FormalScope(claim.experience_id, claim.opening_revision,
-                        claim.opening_revision + 1, claim.proposition, old, new)
+    scope = FormalScope(experience_id, old_revision, new_revision,
+                        claim.proposition, old, new, add)
     problem = formal_scope_problem(scope)
     if problem:
         raise ValueError(problem)
@@ -481,6 +524,7 @@ class FormalP09Plan:
     touched_identities: tuple[str, ...] = ()
     permits: tuple[LearningPermit, ...] = ()
     rescorer: Rescorer | None = None
+    post_publish: bool = False
 
 
 def _str_tuple(value: object) -> bool:
@@ -564,9 +608,39 @@ def formal_p09_problem(plan: object, anchor: object, *,
     old_pin = pin_problem(plan.query.old)
     if old_pin:
         return "invalid old snapshot pin: " + old_pin
-    new_pin = pin_problem(plan.query.new)
-    if new_pin:
-        return "invalid new snapshot pin: " + new_pin
+    if plan.post_publish:
+        new = plan.query.new
+        if not isinstance(new, FormalSnapshotPin):
+            return "invalid new snapshot pin: invalid snapshot pin"
+        if (not isinstance(new.store_root, Path)
+                or not new.store_root.is_absolute()):
+            return "invalid new snapshot pin: snapshot store root must be absolute"
+        if not isinstance(new.registry, FactRegistry):
+            return "invalid new snapshot pin: invalid snapshot pin registry"
+        if new.mode not in ("repair", "acceptance", "evaluation"):
+            return "invalid new snapshot pin: invalid snapshot pin mode"
+        if (not isinstance(new.retrieval_strategy, str)
+                or not new.retrieval_strategy.strip()):
+            return "invalid new snapshot pin: invalid retrieval strategy"
+        if new.mode == "repair":
+            if new.view_id is not None or new.view_sha256 is not None:
+                return ("invalid new snapshot pin: "
+                        "repair snapshot pin must not carry a view")
+        elif (not isinstance(new.view_id, str) or not new.view_id.strip()
+              or not is_digest(new.view_sha256)):
+            return ("invalid new snapshot pin: "
+                    "acceptance/evaluation snapshot pin needs view pins")
+        if (new.commit_id != "" or new.snapshot_id != ""
+                or new.snapshot_sha256 != ""):
+            return "post-publish snapshot pin must be a template"
+        if new.store_root.resolve() == anchor.old_store_root:
+            return "post-publish new store must differ from P store"
+        if not isinstance(plan.retrieval, MemoryFormalRetrieval):
+            return "post-publish validation requires memory retrieval"
+    else:
+        new_pin = pin_problem(plan.query.new)
+        if new_pin:
+            return "invalid new snapshot pin: " + new_pin
     pin = plan.query.old
     if pin.store_root.resolve() != anchor.old_store_root:
         return "P09 old snapshot store mismatch"
@@ -624,6 +698,21 @@ def _scope_problem(scope: FormalScope, query: FormalRetrievalQuery,
             or not old_binding.commit_id or not new_binding.commit_id
             or old_binding.commit_id == new_binding.commit_id):
         return "scope not reproduced"
+    if scope.add:
+        if not isinstance(old_binding.entries, tuple) or old_binding.entries:
+            return "scope not reproduced"
+        revised = next(
+            (entry for entry in new_binding.entries
+             if entry.experience_id == scope.experience_id
+             and entry.revision == scope.new_revision), None)
+        if (not isinstance(revised, Revision)
+                or revised.status != "recommended"
+                or revised.previous_revision is not None
+                or revised.revision != 1
+                or revised.guidance.claim != scope.claim
+                or revised.match.required_observations != scope.new_observations):
+            return "scope not reproduced"
+        return ""
     previous = next(
         (entry for entry in old_binding.entries
          if entry.experience_id == scope.experience_id
@@ -714,6 +803,7 @@ def formal_scope_plain(scope: FormalScope) -> dict[str, object]:
                              for item in scope.old_observations],
         "new_observations": [_observation_plain(item)
                              for item in scope.new_observations],
+        "add": scope.add,
     }
 
 
@@ -960,7 +1050,8 @@ def check_formal_independent(
             family=case.family, registration=case.registration,
             required=case.required_observations,
             observations=case.observations,
-            evidence=case.evidence_digest, problem=problem_text))
+            evidence=case.evidence_digest, problem=problem_text,
+            old_miss=plan.scope.add))
     result = check_independent(
         tuple(converted), registration_digest=registration_digest,
         frozen_digest=frozen_digest, published=published,

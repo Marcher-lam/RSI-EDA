@@ -71,6 +71,11 @@ class FormalStageResult:
     new_via: bool = False
     confounded: bool = False
     reason: str = ""
+    target_rule: str = ""
+    initial_target_count: int = 0
+    target_new_count: int = 0
+    target_remaining_count: int = 0
+    new_locations: tuple[str, ...] = ()
 
 
 def derive_formal_sides(claim: FormalClaim, design: FormalDesign,

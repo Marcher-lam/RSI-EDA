@@ -49,7 +49,12 @@ from rsi_eda.block.environment import (
 )
 from rsi_eda.block.normalize import OfficialReport, ReportParser, normalize_block
 from rsi_eda.block.sanity import ProcessResult, SanityCandidate, run_sanity
-from rsi_eda.drs.formal_model import FormalManifest, is_digest, valid_pair_id
+from rsi_eda.drs.formal_model import (
+    FormalManifest,
+    is_digest,
+    target_stage_outcome,
+    valid_pair_id,
+)
 from rsi_eda.drs.formal_runtime import FormalSideSpec, FormalStageResult
 from rsi_eda.gates.g2 import Policy, judge
 from rsi_eda.gates.locations import Location
@@ -98,6 +103,8 @@ class DrcReport:
     deck_sha256: str = ""
     confounded: bool = False
     reason: str = ""
+    target_rule: str = ""
+    window: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -121,6 +128,7 @@ class AdapterMaterials:
     case: str
     workdir: Path
     targets: tuple[tuple[str, str], ...] = ()
+    dynamic_reports: bool = False
 
 
 class ToolGateway(Protocol):
@@ -289,6 +297,28 @@ def _check_asset(asset: object, missing: tuple[str, ...], roots: tuple[Path, ...
         raise FormalAdapterError(f"{label} digest changed")
 
 
+def _check_dynamic_report(file: object, roots: tuple[Path, ...],
+                          label: str) -> None:
+    """Validate the frozen destination path for a not-yet-generated initial report."""
+    if not isinstance(file, MaterialFile):
+        raise PermissionError(f"invalid {label} material")
+    if file.sha256 != "":
+        raise PermissionError(f"{label} digest must not be prefilled")
+    path = file.path
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise PermissionError(f"{label} must be absolute")
+    if path.is_symlink():
+        raise PermissionError(f"{label} must not be a symlink")
+    if path.resolve() != path:
+        raise PermissionError(f"{label} must be a resolved path")
+    if not any(path == root or path.is_relative_to(root) for root in roots):
+        raise PermissionError(f"{label} outside frozen roots")
+    if not path.parent.is_dir():
+        raise PermissionError(f"{label} destination parent missing")
+    if path.exists() and not path.is_file():
+        raise PermissionError(f"{label} destination is not a regular file")
+
+
 def _verify_materials(materials: AdapterMaterials,
                       roots: tuple[Path, ...]) -> None:
     if not isinstance(materials.case, str) or not materials.case.strip():
@@ -327,12 +357,21 @@ def _verify_materials(materials: AdapterMaterials,
         raise PermissionError("workdir outside frozen roots")
     if workdir.exists() and not workdir.is_dir():
         raise PermissionError("workdir must be a directory")
-    for label, table in (("script", materials.scripts), ("gds", materials.gds),
-                         ("report", materials.reports)):
+    if not isinstance(materials.dynamic_reports, bool):
+        raise PermissionError("invalid dynamic reports flag")
+    for label, table in (("script", materials.scripts), ("gds", materials.gds)):
         if not isinstance(table, Mapping) or set(table) != set(SIDES):
             raise PermissionError(f"missing or extra {label} sides")
         for side in SIDES:
             _check_material(table[side], roots, f"{label} {side}")
+    reports = materials.reports
+    if not isinstance(reports, Mapping) or set(reports) != set(SIDES):
+        raise PermissionError("missing or extra report sides")
+    for side in SIDES:
+        if materials.dynamic_reports:
+            _check_dynamic_report(reports[side], roots, f"report {side}")
+        else:
+            _check_material(reports[side], roots, f"report {side}")
     targets = materials.targets
     if not isinstance(targets, tuple) or any(
             not isinstance(item, tuple) or len(item) != 2
@@ -369,6 +408,7 @@ class FormalAdapter:
         self._markers: dict[tuple[str, str], tuple[tuple[str, str, int], ...]] = {}
         self._hard: dict[tuple[str, str],
                          tuple[tuple[str, CheckStatus, tuple[str, ...]], ...]] = {}
+        self._dynamic_report_sha: dict[str, str] = {}
 
     # ------------------------------------------------------------ authorization
 
@@ -377,6 +417,13 @@ class FormalAdapter:
         if request.side not in SIDES:
             raise FormalAdapterError("invalid side")
         _safe_pair_id(request.pair_id)
+        if self._materials.dynamic_reports:
+            sealed = self._dynamic_report_sha.get(request.side)
+            if sealed is not None:
+                path = self._materials.reports[request.side].path
+                if (path.is_symlink() or not path.is_file()
+                        or _file_digest(path) != sealed):
+                    raise FormalAdapterError("dynamic initial report changed")
         _verify_materials(self._materials, self._roots)
 
     # ----------------------------------------------------------------- boundaries
@@ -446,6 +493,10 @@ class FormalAdapter:
         parser = self._gateway.report_parser(request)
         raw = self._materials.reports[request.side]
         script = self._materials.scripts[request.side]
+        if self._materials.dynamic_reports and not raw.path.exists():
+            return canonical_digest({"deferred_initial_report": str(raw.path),
+                                     "script": script.sha256,
+                                     "case": self._materials.case})
         report = normalize_block(raw.path, script.path, self._materials.case, parser)
         if report.status != "OK":
             raise FormalAdapterError(f"normalize {report.status}: {report.reason}")
@@ -505,6 +556,9 @@ class FormalAdapter:
         deck = self._materials.assets.entries["deck"]
         if not is_digest(report.deck_sha256) or report.deck_sha256 != deck.sha256:
             raise FormalAdapterError("DRC report deck mismatch")
+        if (report.target_rule != design.target_rule
+                or report.window != design.window):
+            raise FormalAdapterError("DRC target criterion mismatch")
         markers = _check_markers(report.markers)
         hard = _check_hard_items(report.hard_items, report.hard_status)
         self._reports[request.side, stage] = report
@@ -514,19 +568,34 @@ class FormalAdapter:
 
     def initial_drc(self, request: FormalSideSpec) -> FormalStageResult:
         self._authorize("initial_drc", request)
-        official = self._official.get(request.side)
-        if not isinstance(official, OfficialReport):
-            raise FormalAdapterError("missing normalize evidence")
+        if not self._materials.dynamic_reports:
+            official = self._official.get(request.side)
+            if not isinstance(official, OfficialReport):
+                raise FormalAdapterError("missing normalize evidence")
+        else:
+            official = None
+            report_file = self._materials.reports[request.side]
+            if report_file.path.exists() or report_file.path.is_symlink():
+                raise FormalAdapterError("dynamic initial report already exists")
         report = self._report(request, "initial", "")
         materials = self._materials
-        if report.report_sha256 != materials.reports[request.side].sha256:
-            raise FormalAdapterError("initial report digest differs from frozen raw")
-        if report.report_sha256 != official.raw_sha256:
-            raise FormalAdapterError("initial report digest differs from normalize")
+        if materials.dynamic_reports:
+            report_path = materials.reports[request.side].path
+            if report_path.is_symlink() or not report_path.is_file():
+                raise FormalAdapterError("dynamic initial report missing")
+            if _file_digest(report_path) != report.report_sha256:
+                raise FormalAdapterError("dynamic initial report digest mismatch")
+            self._dynamic_report_sha[request.side] = report.report_sha256
+        else:
+            assert official is not None
+            if report.report_sha256 != materials.reports[request.side].sha256:
+                raise FormalAdapterError("initial report digest differs from frozen raw")
+            if report.report_sha256 != official.raw_sha256:
+                raise FormalAdapterError("initial report digest differs from normalize")
         if report.gds_sha256 != materials.gds[request.side].sha256:
             raise FormalAdapterError("initial GDS digest differs from frozen material")
         markers = self._markers[request.side, "initial"]
-        if markers != official.positions:
+        if official is not None and markers != official.positions:
             raise FormalAdapterError("initial markers differ from normalized positions")
         if report.hard_status == "PASSED" and not report.reason:
             status = "ADMITTED"
@@ -534,12 +603,17 @@ class FormalAdapter:
             status = "UNVERIFIED"
         else:
             status = "REJECTED"
+        outcome, initial_count, _new, remaining = target_stage_outcome(
+            request.design, None, markers)
         return FormalStageResult(
             request.side, "initial", status, report.report_sha256,
-            report.gds_sha256, outcome="violation" if markers else "clean",
+            report.gds_sha256, outcome=outcome,
             rule_bundle=report.rule_bundle, unit=report.unit,
             measure=report.measure, markers=_marker_texts(markers),
-            confounded=report.confounded, reason=report.reason)
+            confounded=report.confounded, reason=report.reason,
+            target_rule=request.design.target_rule,
+            initial_target_count=initial_count, target_new_count=0,
+            target_remaining_count=remaining)
 
     def final_drc(self, request: FormalSideSpec, initial: FormalStageResult,
                   action: str) -> FormalStageResult:
@@ -564,20 +638,27 @@ class FormalAdapter:
         prior_counts = {(rule, key): mult for rule, key, mult in prior}
         new_via = any(_via_rule(rule) and mult > prior_counts.get((rule, key), 0)
                       for rule, key, mult in markers)
+        prior_texts = set(_marker_texts(prior))
+        new_locations = tuple(sorted(
+            text for text in _marker_texts(markers) if text not in prior_texts))
         if report.hard_status == "PASSED" and not report.reason:
             status = "REPORTED"
         elif report.hard_status == "REJECTED":
             status = "REJECTED"
         else:
             status = "UNVERIFIED"
+        outcome, initial_count, new_count, remaining = target_stage_outcome(
+            request.design, prior, markers)
         return FormalStageResult(
             request.side, "final", status, report.report_sha256, report.gds_sha256,
             action_digest=sha256(action.encode()).hexdigest(),
-            hard_status=report.hard_status,
-            outcome="violation" if markers else "clean",
+            hard_status=report.hard_status, outcome=outcome,
             rule_bundle=report.rule_bundle, unit=report.unit,
             measure=report.measure, markers=_marker_texts(markers), new_via=new_via,
-            confounded=report.confounded, reason=report.reason)
+            confounded=report.confounded, reason=report.reason,
+            target_rule=request.design.target_rule,
+            initial_target_count=initial_count, target_new_count=new_count,
+            target_remaining_count=remaining, new_locations=new_locations)
 
     def g2(self, request: FormalSideSpec, initial: FormalStageResult,
            final: FormalStageResult) -> str:
@@ -596,14 +677,21 @@ class FormalAdapter:
                 or current is None or hard_items is None):
             raise FormalAdapterError("missing stored DRC reports for G2")
         expected_action = sha256(request.design.action.encode()).hexdigest()
+        init_probe = target_stage_outcome(request.design, None, prior)
+        final_probe = target_stage_outcome(request.design, prior, current)
         if (initial.status != "ADMITTED"
                 or initial.report_digest != stored_initial.report_sha256
                 or initial.gds_sha256 != stored_initial.gds_sha256
-                or initial.outcome != ("violation" if prior else "clean")
+                or initial.outcome != init_probe[0]
+                or initial.initial_target_count != init_probe[1]
+                or initial.target_remaining_count != init_probe[3]
                 or final.report_digest != stored_final.report_sha256
                 or final.gds_sha256 != stored_final.gds_sha256
                 or final.hard_status != stored_final.hard_status
-                or final.outcome != ("violation" if current else "clean")
+                or final.outcome != final_probe[0]
+                or final.initial_target_count != final_probe[1]
+                or final.target_new_count != final_probe[2]
+                or final.target_remaining_count != final_probe[3]
                 or final.action_digest != expected_action):
             raise FormalAdapterError("G2 stage binding mismatch")
         parent_facts = tuple(MarkerFact(rule, key, mult) for rule, key, mult in prior)

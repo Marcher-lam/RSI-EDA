@@ -834,7 +834,8 @@ class FormalToolGateway:
             hard_status=v.hard_status, markers=markers, hard_items=items,
             rule_bundle=request.design.rule_bundle, unit=request.design.unit,
             measure=request.design.measure, deck_sha256=deck_sha256,
-            confounded=False, reason=reason)
+            confounded=False, reason=reason,
+            target_rule=request.design.target_rule, window=request.design.window)
 
     def _deck_asset(self) -> Asset:
         return self._asset("deck")
@@ -860,7 +861,7 @@ class FormalToolGateway:
         if not isinstance(report_bytes, (bytes, bytearray)):
             raise GatewayError("invalid DRC report bytes")
         report_sha = _digest_bytes(bytes(report_bytes))
-        if report_sha != report_file.sha256:
+        if not self._materials.dynamic_reports and report_sha != report_file.sha256:
             raise GatewayError("initial report digest differs from frozen report")
         official = normalize_block(report_path, script_file.path,
                                    self._materials.case, parser)
@@ -868,6 +869,19 @@ class FormalToolGateway:
             raise GatewayError(f"normalize {official.status}: {official.reason}")
         if official.raw_sha256 != report_sha or official.case != self._materials.case:
             raise GatewayError("normalized report binding mismatch")
+        if self._materials.dynamic_reports:
+            # Seal the generated initial report after D08 and before D10.
+            if report_file.sha256 != "":
+                raise GatewayError("dynamic initial report digest prefilled")
+            if report_file.path.exists() or report_file.path.is_symlink():
+                raise GatewayError("dynamic initial report destination exists")
+            try:
+                with report_file.path.open("xb") as stream:
+                    stream.write(bytes(report_bytes))
+            except OSError as exc:
+                raise GatewayError(f"seal initial report failed: {exc}") from exc
+            if _digest_bytes(report_file.path.read_bytes()) != report_sha:
+                raise GatewayError("sealed initial report digest mismatch")
         baseline = self._baseline_for(side, parser)
         assets = self._materials.assets
         original_gds = self._asset("gds").sha256

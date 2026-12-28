@@ -15,11 +15,14 @@ from rsi_eda.drs.formal_model import (
     FormalDesign,
     FormalFreeze,
     FormalManifest,
+    FormalPolicy,
     FormalVerdict,
     PairBooking,
+    add_authorized,
 )
 from rsi_eda.drs.formal_runtime import FormalStageResult
 from rsi_eda.drs.formal_source import FormalPrefix, claim_digest
+from rsi_eda.drs.formal_validation import FormalScope, formal_scope
 from rsi_eda.memory.binding import Binding, bind
 from rsi_eda.memory.commit import Settlement
 from rsi_eda.memory.eligibility import SealedSource, admit_learning
@@ -30,7 +33,13 @@ from rsi_eda.memory.learn import Claim as Lesson
 from rsi_eda.memory.learn import LearnBinding, ProposerDecision, SealedTask, propose
 from rsi_eda.memory.objects import ObjectIdentity, ObjectStore, safe_path
 from rsi_eda.memory.request import canonical_bytes, canonical_digest
-from rsi_eda.memory.revision import FactRegistry, Observation, Revision
+from rsi_eda.memory.revision import (
+    FactRegistry,
+    Guidance,
+    Match,
+    Observation,
+    Revision,
+)
 from rsi_eda.memory.settlement import (
     ReplayContext,
     ReplayReport,
@@ -90,9 +99,30 @@ def fork_formal(prefix: FormalPrefix, root: Path, registry: FactRegistry) -> Obj
     return store
 
 
-def _scope(variable: str, low: int, high: int, unit: str) -> tuple[Observation, Observation]:
-    return (Observation(variable, "gte", low, unit),
+def _scope(variable: str, low: int, high: int, unit: str,
+           exclusive_lower: bool = False) -> tuple[Observation, Observation]:
+    low_operator = "gt" if exclusive_lower else "gte"
+    return (Observation(variable, low_operator, low, unit),
             Observation(variable, "lte", high, unit))
+
+
+def formal_add_revision(claim: FormalClaim, design: FormalDesign,
+                        scope: FormalScope, refs: tuple[str, ...]) -> Revision:
+    """Deterministic new experience revision for the registered add path."""
+    if not scope.add or claim.opening_revision is not None:
+        raise ValueError("add revision requires an add scope")
+    if scope.claim != claim.proposition:
+        raise ValueError("add scope claim mismatch")
+    span_scope = scope.new_observations
+    return Revision(
+        format_version=1, experience_id=scope.experience_id, revision=1,
+        previous_revision=None, status="recommended",
+        match=Match(claim.rule_bundle, design.physical_relation,
+                    design.topology, span_scope),
+        guidance=Guidance(claim.proposition, (design.action,),
+                          tuple(design.derived)),
+        skill_refs=(), evidence_refs=tuple(sorted(set(refs))),
+        change_reason="formal add counterexample")
 
 
 def _four_reports(stages: tuple[tuple[FormalStageResult, FormalStageResult],
@@ -141,7 +171,8 @@ def settle_formal(prefix: FormalPrefix, claim: FormalClaim, design: FormalDesign
                   stages: tuple[tuple[FormalStageResult, FormalStageResult],
                                 tuple[FormalStageResult, FormalStageResult]],
                   learn: FormalLearn, output: Path, freeze: FormalFreeze,
-                  manifest: FormalManifest) -> FormalSettlement:
+                  manifest: FormalManifest, *,
+                  policy: FormalPolicy | None = None) -> FormalSettlement:
     """Publish only a REFUTED pair on the registered free of scope changes."""
     if verdict.status != "REFUTED":
         return FormalSettlement(None, "only a refuted pair may reach Learn/G3")
@@ -179,8 +210,20 @@ def settle_formal(prefix: FormalPrefix, claim: FormalClaim, design: FormalDesign
         "learn", freeze.permits)
     if not decision.admitted:
         return FormalSettlement(None, "learn source not permitted: " + decision.reason)
-    if claim.opening_revision is None or claim.experience_id is None:
-        return FormalSettlement(None, "add path requires a separate formal G3 path")
+    effective_policy = policy if policy is not None else FormalPolicy()
+    effective_policy.validate()
+    is_add = claim.opening_revision is None
+    if is_add:
+        if claim.experience_id is not None:
+            raise ValueError("add claim must not name an old experience")
+        if not (effective_policy.allow_add and add_authorized(claim.authorization)):
+            return FormalSettlement(
+                None, "add path requires policy allow_add and add authorization")
+        scope = formal_scope(claim, design)
+    else:
+        if claim.experience_id is None:
+            raise ValueError("formal settlement requires an experience id")
+        scope = formal_scope(claim, design)
     if learn.archive.root != learn.policy.archive.root:
         raise ValueError("formal learn archive differs from settlement policy")
     for index in (0, 1):
@@ -194,17 +237,25 @@ def settle_formal(prefix: FormalPrefix, claim: FormalClaim, design: FormalDesign
             raise ValueError("formal settlement requires passed final hard checks")
     refs = _approved(claim, design, booking, plan_identity, stages, verdict, learn)
     unit = design.unit
-    scope = _scope(design.variable, claim.scope.lo, claim.scope.hi, unit)
-    narrowed = _scope(design.variable, design.scope.lo, design.scope.hi, unit)
+    claim_scope = _scope(design.variable, claim.scope.lo, claim.scope.hi, unit)
+    narrowed = _scope(design.variable, design.scope.lo, design.scope.hi, unit,
+                      design.exclusive_lower)
+    if claim_scope != scope.old_observations or narrowed != scope.new_observations:
+        raise ValueError("formal scope observations differ from design")
     base = canonical_digest((booking.base_commit, booking.base_snapshot, booking.block))
     arms = []
     arm_names: tuple[Literal["control", "experimental"],
                      Literal["control", "experimental"]] = ("control", "experimental")
     for index, arm_name in enumerate(arm_names):
         initial, final = stages[index]
+        new_locations = tuple(final.new_locations) if arm_name == "experimental" else ()
+        if not new_locations and arm_name == "experimental":
+            new_locations = tuple(sorted(
+                text for text in final.markers if text not in set(initial.markers)))
         arms.append(PairedArm(
             arm_name, base, claim.action, design.variable, design.fixed,
             final.report_digest, verdict.g2[index],
+            new_locations=new_locations,
             new_via=bool(arm_name == "experimental" and final.new_via)))
     span = f"{design.variable} [{design.scope.lo},{design.scope.hi}] {design.unit}"
     protocol = ExperimentProtocol(
@@ -227,31 +278,45 @@ def settle_formal(prefix: FormalPrefix, claim: FormalClaim, design: FormalDesign
             or opening.commit_id != state["commit"]
             or opening.snapshot_sha256 != state["snapshot"]["sha256"]):
         raise ValueError("incorrect formal opening snapshot")
-    old = next((r for r in opening.entries
-                if r.experience_id == claim.experience_id), None)
-    if (old is None or old.status != "recommended"
-            or old.revision != claim.opening_revision
-            or old.guidance.claim != claim.proposition
-            or old.match.rule_bundle != claim.rule_bundle
-            or old.match.required_observations != scope):
-        raise ValueError("opening experience or scope mismatch")
-    revision = learn.revision
-    if (revision.experience_id != old.experience_id
-            or revision.previous_revision != old.revision
-            or revision.revision != old.revision + 1
-            or revision.status != old.status
-            or revision.guidance != old.guidance
-            or revision.match != replace(old.match, required_observations=narrowed)
-            or revision.skill_refs != old.skill_refs
-            or revision.evidence_refs != refs or not revision.change_reason.strip()):
-        raise ValueError("not the registered formal narrowing")
+    if is_add:
+        if opening.entries:
+            raise ValueError("add path requires empty opening memory")
+        old = None
+        expected_revision = formal_add_revision(claim, design, scope, refs)
+        revision = learn.revision
+        if revision != expected_revision:
+            raise ValueError("not the registered formal add revision")
+    else:
+        old = next((r for r in opening.entries
+                    if r.experience_id == claim.experience_id), None)
+        if (old is None or old.status != "recommended"
+                or old.revision != claim.opening_revision
+                or old.guidance.claim != claim.proposition
+                or old.match.rule_bundle != claim.rule_bundle
+                or old.match.required_observations != claim_scope):
+            raise ValueError("opening experience or scope mismatch")
+        revision = learn.revision
+        if (revision.experience_id != old.experience_id
+                or revision.previous_revision != old.revision
+                or revision.revision != old.revision + 1
+                or revision.status != old.status
+                or revision.guidance != old.guidance
+                or revision.match != replace(old.match,
+                                             required_observations=narrowed)
+                or revision.skill_refs != old.skill_refs
+                or revision.evidence_refs != refs
+                or not revision.change_reason.strip()):
+            raise ValueError("not the registered formal narrowing")
     view_id = canonical_digest((booking.base_snapshot, claim.claim_id, design.pair_id,
                                 task, protocol, verdict, list(verdict.reports),
                                 list(claim.permits)))
+    view_claim = claim.proposition if old is None else old.guidance.claim
     view = LearnBinding(task.task_id, task.revision, task.origin, task.split, view_id,
-                        (old.guidance.claim,))
+                        (view_claim,))
     lesson = Lesson(claim.proposition, "counterexample", span)
-    proposal_decision = ProposerDecision("refine", revision.change_reason, refs, (lesson,))
+    operation: Literal["add", "refine"] = "add" if is_add else "refine"
+    proposal_decision = ProposerDecision(operation, revision.change_reason, refs,
+                                         (lesson,))
     proposal = propose(view, task, lambda _: proposal_decision, 1)
     review = resolve_evidence(refs, learn.archive, learn.policy.permits)
     g3_decision = review_claims(proposal, review, protocol)

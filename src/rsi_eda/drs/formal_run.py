@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal, cast
@@ -50,6 +50,7 @@ from rsi_eda.drs.formal_source import (
 from rsi_eda.drs.formal_validation import (
     FormalP09Anchor,
     FormalP09Plan,
+    FormalRetrievalQuery,
     IndependentCase,
     IndependentCheck,
     IndependentRow,
@@ -62,6 +63,8 @@ from rsi_eda.drs.formal_validation import (
     formal_plan_record,
 )
 from rsi_eda.memory.commit import Settlement
+from rsi_eda.memory.history import read_pointer
+from rsi_eda.memory.objects import ObjectStore
 from rsi_eda.memory.request import canonical_digest
 
 SIDES: tuple[Literal["C", "T"], ...] = ("C", "T")
@@ -199,6 +202,36 @@ def judge_formal_pair(claim: FormalClaim, design: FormalDesign,
         (f"proposition refuted: expected {claim.expected[0]}/{claim.expected[1]}, "
          f"observed {observed[0]}/{observed[1]}",),
         g2_tuple, reports)
+
+
+def _failed_p09_check(plan: FormalP09Plan, reason: str,
+                      registration_digest: str, frozen_digest: str,
+                      published: tuple[str, ...]) -> IndependentCheck:
+    rows: list[IndependentRow] = []
+    if isinstance(plan.cases, tuple):
+        for case in plan.cases:
+            name = getattr(case, "name", "")
+            keep = getattr(case, "retain", False)
+            rows.append(IndependentRow(
+                name if isinstance(name, str) else "",
+                keep if type(keep) is bool else False, False, False, reason))
+    return IndependentCheck(tuple(rows), False, registration_digest,
+                            frozen_digest, len(published), "not_applicable")
+
+
+def _resolved_publication_plan(plan: FormalP09Plan, output: Path) -> FormalP09Plan:
+    root = output / "memory"
+    memory_root = root.resolve()
+    if plan.query.new.store_root.resolve() != memory_root:
+        raise ValueError(
+            "formal P09 new snapshot store must be the output memory")
+    pointer = read_pointer(ObjectStore(memory_root))
+    new_pin = replace(plan.query.new, store_root=memory_root,
+                      commit_id=pointer.commit_id,
+                      snapshot_id=pointer.snapshot_id,
+                      snapshot_sha256=pointer.sha256)
+    return replace(plan, query=FormalRetrievalQuery(plan.query.old, new_pin),
+                   post_publish=False)
 
 
 def run_formal_drs(
@@ -506,71 +539,165 @@ def run_formal_drs(
             verdict.g2, verdict.reports)
         pending = f"frozen evidence changed: {evidence_problem}"
     check: IndependentCheck
-    try:
-        if p09 is not None:
-            check = check_formal_independent(
-                p09, registration_digest=reg_digest,
-                frozen_digest=freeze.registration_sha256, published=published,
-                touched_families=touched, rescore=rescore,
-                anchor=p09_anchor, claim=claim, design=design)
-        else:
-            check = check_independent(
-                validation, registration_digest=reg_digest,
-                frozen_digest=freeze.registration_sha256, published=published,
-                touched_families=touched, rescore=rescore)
-    except BaseException as exc:
-        if interrupted is None:
-            interrupted = exc
-        check = IndependentCheck((), False, reg_digest, freeze.registration_sha256,
-                                 len(published), "interrupted")
-        pending = "interrupted before completion"
-    if p09 is not None and p09_anchor is not None and interrupted is None:
-        try:
-            p09_info = formal_plan_record(p09, rescore_audit=check.rescore_audit)
-        except Exception:
-            p09_info = None
-    hits = tuple(row.name for row in check.rows if row.keep and row.hit)
-    excluded = tuple(row.name for row in check.rows if not row.keep and row.excluded)
+    checked_plan: FormalP09Plan | None = p09
     receipt: Settlement | None = None
     published_flag = False
     learn_info: dict[str, object] | None = None
-    if interrupted is None and verdict.status == "REFUTED":
+
+    def run_check(plan: FormalP09Plan | None) -> IndependentCheck:
+        nonlocal interrupted, pending
+        try:
+            if plan is not None:
+                return check_formal_independent(
+                    plan, registration_digest=reg_digest,
+                    frozen_digest=freeze.registration_sha256, published=published,
+                    touched_families=touched, rescore=rescore,
+                    anchor=p09_anchor, claim=claim, design=design)
+            return check_independent(
+                validation, registration_digest=reg_digest,
+                frozen_digest=freeze.registration_sha256, published=published,
+                touched_families=touched, rescore=rescore)
+        except BaseException as exc:
+            if interrupted is None:
+                interrupted = exc
+            pending = "interrupted before completion"
+            return IndependentCheck(
+                (), False, reg_digest, freeze.registration_sha256,
+                len(published), "interrupted")
+
+    if p09 is not None and p09.post_publish and (
+            (p09.query.new.store_root.resolve() != (output / "memory").resolve())):
+        raise ValueError("formal P09 plan mismatch: new store must be output memory")
+    if p09 is None:
+        check = run_check(None)
+        if interrupted is None and verdict.status == "REFUTED":
+            if not policy.learn_refuted:
+                pending = "formal Learn disabled by policy"
+            elif learn is None:
+                pending = "no approved Learn input"
+            elif not check.passed:
+                pending = "independent validation failed or missing"
+            else:
+                try:
+                    settled = settle_formal(
+                        prefix, claim, design, booking, booked.identity, verdict,
+                        (stages["C"], stages["T"]), learn, output, freeze, manifest,
+                        policy=policy)
+                    learn_info = dict(
+                        published=settled.published, pending=settled.pending,
+                        replay=None if settled.replay is None else dict(
+                            ok=settled.replay.ok, event_id=settled.replay.event_id,
+                            first_mismatch=settled.replay.first_mismatch,
+                            checked=list(settled.replay.checked)),
+                        receipt=None if settled.receipt is None
+                        else settled.receipt.event_id, audit=settled.audit_path)
+                    if settled.published and settled.receipt is not None:
+                        receipt = settled.receipt
+                        published_flag = True
+                        if receipt.commit_id:
+                            ledger.record_publication(
+                                booking.pair_id, receipt.commit_id)
+                        pending = ""
+                    else:
+                        receipt = None
+                        pending = settled.pending or "publication not released"
+                except Exception as exc:
+                    pending = f"settlement blocked: {type(exc).__name__}: {exc}"
+                    learn_info = dict(published=False, pending=pending, replay=None)
+                except BaseException as exc:
+                    if interrupted is None:
+                        interrupted = exc
+                    pending = "interrupted before completion"
+                    learn_info = dict(published=False, pending=pending, replay=None)
+    elif interrupted is not None:
+        check = IndependentCheck((), False, reg_digest,
+                                 freeze.registration_sha256, len(published),
+                                 "interrupted")
+    elif verdict.status == "REFUTED" and policy.learn_refuted and learn is not None:
+        try:
+            settled = settle_formal(
+                prefix, claim, design, booking, booked.identity, verdict,
+                (stages["C"], stages["T"]), learn, output, freeze, manifest,
+                policy=policy)
+            learn_info = dict(
+                published=settled.published, pending=settled.pending,
+                replay=None if settled.replay is None else dict(
+                    ok=settled.replay.ok, event_id=settled.replay.event_id,
+                    first_mismatch=settled.replay.first_mismatch,
+                    checked=list(settled.replay.checked)),
+                receipt=None if settled.receipt is None
+                else settled.receipt.event_id, audit=settled.audit_path)
+            if settled.published and settled.receipt is not None:
+                receipt = settled.receipt
+                published_flag = True
+                if receipt.commit_id:
+                    ledger.record_publication(booking.pair_id, receipt.commit_id)
+                pending = ""
+            else:
+                receipt = None
+                pending = settled.pending or "publication not released"
+        except Exception as exc:
+            pending = f"settlement blocked: {type(exc).__name__}: {exc}"
+            learn_info = dict(published=False, pending=pending, replay=None)
+        except BaseException as exc:
+            if interrupted is None:
+                interrupted = exc
+            pending = "interrupted before completion"
+            learn_info = dict(published=False, pending=pending, replay=None)
+        if interrupted is not None:
+            check = IndependentCheck((), False, reg_digest,
+                                     freeze.registration_sha256, len(published),
+                                     "interrupted")
+        elif receipt is not None:
+            try:
+                resolved = _resolved_publication_plan(p09, output)
+            except ValueError as exc:
+                check = _failed_p09_check(
+                    p09, f"publication snapshot unavailable: {exc}",
+                    reg_digest, freeze.registration_sha256, published)
+                pending = "independent validation failed or missing"
+                checked_plan = None
+            else:
+                checked_plan = resolved
+                check = run_check(resolved)
+                if interrupted is None and not check.passed and not pending:
+                    pending = "independent validation failed or missing"
+        elif p09.post_publish:
+            check = _failed_p09_check(
+                p09, "post-publish independent validation requires publication",
+                reg_digest, freeze.registration_sha256, published)
+            checked_plan = None
+        else:
+            check = run_check(p09)
+    elif verdict.status == "REFUTED":
         if not policy.learn_refuted:
             pending = "formal Learn disabled by policy"
         elif learn is None:
             pending = "no approved Learn input"
-        elif not check.passed:
-            pending = "independent validation failed or missing"
+        if p09.post_publish:
+            check = _failed_p09_check(
+                p09, "post-publish independent validation requires publication",
+                reg_digest, freeze.registration_sha256, published)
+            checked_plan = None
         else:
-            try:
-                settled = settle_formal(
-                    prefix, claim, design, booking, booked.identity, verdict,
-                    (stages["C"], stages["T"]), learn, output, freeze, manifest)
-                learn_info = dict(
-                    published=settled.published, pending=settled.pending,
-                    replay=None if settled.replay is None else dict(
-                        ok=settled.replay.ok, event_id=settled.replay.event_id,
-                        first_mismatch=settled.replay.first_mismatch,
-                        checked=list(settled.replay.checked)),
-                    receipt=None if settled.receipt is None
-                    else settled.receipt.event_id, audit=settled.audit_path)
-                if settled.published and settled.receipt is not None:
-                    receipt = settled.receipt
-                    published_flag = True
-                    if receipt.commit_id:
-                        ledger.record_publication(booking.pair_id, receipt.commit_id)
-                    pending = ""
-                else:
-                    receipt = None
-                    pending = settled.pending or "publication not released"
-            except Exception as exc:
-                pending = f"settlement blocked: {type(exc).__name__}: {exc}"
-                learn_info = dict(published=False, pending=pending, replay=None)
-            except BaseException as exc:
-                if interrupted is None:
-                    interrupted = exc
-                pending = "interrupted before completion"
-                learn_info = dict(published=False, pending=pending, replay=None)
+            check = run_check(p09)
+    else:
+        if p09.post_publish:
+            check = _failed_p09_check(
+                p09, "post-publish independent validation requires publication",
+                reg_digest, freeze.registration_sha256, published)
+            checked_plan = None
+        else:
+            check = run_check(p09)
+    if (p09 is not None and p09_anchor is not None and interrupted is None
+            and checked_plan is not None and check.plan_digest):
+        try:
+            p09_info = formal_plan_record(
+                checked_plan, rescore_audit=check.rescore_audit)
+        except Exception:
+            p09_info = None
+    hits = tuple(row.name for row in check.rows if row.keep and row.hit)
+    excluded = tuple(row.name for row in check.rows if not row.keep and row.excluded)
     if interrupted is None:
         ledger.release_unused()
     result = finish(
@@ -643,7 +770,7 @@ _P09_PIN_KEYS = frozenset({
 })
 _P09_SCOPE_KEYS = frozenset({
     "experience_id", "old_revision", "new_revision", "claim",
-    "old_observations", "new_observations",
+    "old_observations", "new_observations", "add",
 })
 _P09_OBS_KEYS = frozenset({"fact", "operator", "value", "unit"})
 
@@ -689,12 +816,19 @@ def _p09_scope_record_problem(value: object) -> dict[str, object]:
         text = data[key]
         if not isinstance(text, str) or not text.strip():
             raise ValueError("invalid P09 scope field")
+    add = data["add"]
+    if type(add) is not bool:
+        raise ValueError("invalid P09 scope add flag")
     old_rev, new_rev = data["old_revision"], data["new_revision"]
-    if (type(old_rev) is not int or old_rev < 1 or type(new_rev) is not int
-            or new_rev != old_rev + 1):
+    if type(old_rev) is not int or type(new_rev) is not int:
+        raise ValueError("invalid P09 scope revisions")
+    if add:
+        if old_rev != 0 or new_rev != 1:
+            raise ValueError("invalid add P09 scope revisions")
+    elif old_rev < 1 or new_rev != old_rev + 1:
         raise ValueError("invalid P09 scope revisions")
     parsed: list[tuple[dict[str, object], dict[str, object]]] = []
-    for key in ("old_observations", "new_observations"):
+    for index, key in enumerate(("old_observations", "new_observations")):
         group = data[key]
         if not isinstance(group, list) or len(group) != 2:
             raise ValueError("invalid P09 scope observations")
@@ -704,14 +838,16 @@ def _p09_scope_record_problem(value: object) -> dict[str, object]:
                 raise ValueError("invalid P09 scope observation")
             obs = cast(dict[str, object], item)
             fact, unit = obs["fact"], obs["unit"]
+            allowed_low = ("gte", "gt") if index == 1 else ("gte",)
             if (not isinstance(fact, str) or not fact.strip()
                     or not isinstance(unit, str) or not unit.strip()
-                    or obs["operator"] not in ("gte", "lte")
+                    or obs["operator"] not in (*allowed_low, "lte")
                     or type(obs["value"]) is not int):
                 raise ValueError("invalid P09 scope observation")
             rows.append(obs)
         low, high = rows
-        if (low["operator"], high["operator"]) != ("gte", "lte"):
+        allowed_low = ("gte", "gt") if index == 1 else ("gte",)
+        if low["operator"] not in allowed_low or high["operator"] != "lte":
             raise ValueError("invalid P09 scope observation order")
         if (low["fact"], low["unit"]) != (high["fact"], high["unit"]):
             raise ValueError("invalid P09 scope observation bounds")
@@ -768,6 +904,20 @@ def _verify_p09_record(data: dict[str, object], prefix: FormalPrefix) -> tuple[s
             or old_pin["snapshot_id"] != str(snapshot_state.get("snapshot_id", ""))
             or old_pin["snapshot_sha256"] != str(snapshot_state.get("sha256", ""))):
         raise ValueError("P09 old snapshot mismatch")
+    receipt = data.get("receipt")
+    booking = data.get("booking")
+    if data.get("published") is True:
+        if not isinstance(receipt, dict) or not isinstance(booking, dict):
+            raise ValueError("invalid P09 publication record")
+        output_text = booking.get("output")
+        if not isinstance(output_text, str) or not output_text:
+            raise ValueError("missing P09 output binding")
+        expected_root = (Path(output_text) / "memory").resolve()
+        if Path(str(new_pin["store_root"])).resolve() != expected_root:
+            raise ValueError("P09 new snapshot store mismatch")
+        if (new_pin["commit_id"] != str(receipt.get("commit_id", ""))
+                or new_pin["snapshot_id"] != str(receipt.get("snapshot_id", ""))):
+            raise ValueError("P09 new snapshot differs from publication")
     scope_digest = canonical_digest(scope)
     query_digest = canonical_digest({"old": old_pin, "new": new_pin})
     for source in (p09_data, check_data):

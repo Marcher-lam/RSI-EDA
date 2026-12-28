@@ -609,7 +609,7 @@ def test_formal_p09_malformed_plan_and_cases_fail_closed(tmp_path: Path) -> None
             design=world.seeded.design)
 
 
-class _RaisingRetrieval:
+class _RaisingRetrieval(MemoryFormalRetrieval):
     def bind(self, query: FormalRetrievalQuery) -> tuple[Binding, Binding]:
         raise RuntimeError("bind down")
 
@@ -655,11 +655,11 @@ def test_formal_p09_retrieval_failure_seals_and_replays(tmp_path: Path) -> None:
         world.manifest, world.policy, world.runtime, FormalLedger(10),
         world.output, freeze=replace(world.freeze, p09_evidence=EVIDENCE),
         learn=world.learn, p09=plan, published=("evt-1",))
-    assert result.refuted == 1 and result.published is False
-    assert result.receipt is None and result.check is not None
+    assert result.refuted == 1 and result.published is True
+    assert result.receipt is not None and result.check is not None
     assert not result.check.passed
     assert result.pending == "independent validation failed or missing"
-    assert not (world.output / "memory").exists()
+    assert (world.output / "memory").exists()
     assert len(result.p09_plan_digest) == 64
     close_formal(world.output, world.prefix)
     anchor_path = world.output / "anchor.json"
@@ -722,7 +722,16 @@ def test_formal_p09_run_rejects_unanchored_plan_before_runtime(
 
 def _run_plan(world: _SeededFormal, *, rescorer: Any = None
               ) -> FormalP09Plan:
-    query, retrieval = _synthetic_query_bindings(world)
+    state = world.prefix.prefix.state
+    source_memory = Path(str(state["memory"]))
+    old_pointer = read_pointer(ObjectStore(source_memory))
+    old_pin = FormalSnapshotPin(
+        source_memory, old_pointer.commit_id, old_pointer.snapshot_id,
+        old_pointer.sha256, world.learn.policy.registry)
+    new_pin = FormalSnapshotPin(
+        (world.output / "memory").resolve(), "", "", "",
+        world.learn.policy.registry)
+    query = FormalRetrievalQuery(old_pin, new_pin)
     reg_digest = registration_digest(world.registration)
     cases = (
         _case("hold", 7, True, registration=reg_digest),
@@ -730,8 +739,8 @@ def _run_plan(world: _SeededFormal, *, rescorer: Any = None
     )
     return FormalP09Plan(
         scope=formal_scope(world.claim, world.design), query=query,
-        retrieval=retrieval, cases=cases, frozen_evidence=EVIDENCE,
-        rescorer=rescorer)
+        retrieval=MemoryFormalRetrieval(), cases=cases,
+        frozen_evidence=EVIDENCE, rescorer=rescorer, post_publish=True)
 
 
 def test_formal_p09_run_integration_refuted_supported_and_failures(
@@ -801,10 +810,11 @@ def test_formal_p09_run_integration_refuted_supported_and_failures(
         world_fail.runtime, FormalLedger(10), world_fail.output,
         freeze=replace(world_fail.freeze, p09_evidence=EVIDENCE),
         learn=world_fail.learn, p09=plan_fail, published=("evt-1",))
-    assert failed.refuted == 1 and failed.receipt is None
-    assert failed.published is False
+    assert failed.refuted == 1 and failed.receipt is not None
+    assert failed.published is True
     assert failed.pending == "independent validation failed or missing"
-    assert not (world_fail.output / "memory").exists()
+    assert failed.check is not None and not failed.check.passed
+    assert (world_fail.output / "memory").exists()
     support_root = tmp_path / "supported"
     world_sup = _seeded_formal(support_root, outcomes=("violation", "clean"),
                                g2s=("ADVANCE", "ADVANCE"))
@@ -929,5 +939,7 @@ def test_formal_settlement_audit_protocol_and_policy_edges(
             FormalVerdict("REFUTED"), _stages(), world.learn,
             tmp_path / "out-align", world.freeze, world.manifest)
     no_scope = replace(world.claim, opening_revision=None, experience_id=None)
-    with pytest.raises(ValueError, match="opening"):
-        formal_scope(no_scope, world.design)
+    add_scope = formal_scope(no_scope, world.design)
+    assert add_scope.add and add_scope.old_revision == 0
+    assert add_scope.new_revision == 1
+    assert add_scope.experience_id.startswith("exp-")
