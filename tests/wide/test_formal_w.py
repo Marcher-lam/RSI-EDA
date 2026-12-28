@@ -195,3 +195,39 @@ def test_dispatch_formal_wide_runs_deepseek_with_the_approvals(tmp_path: Path,
     results = dispatch_formal_wide(plan, traces, replace(actor, approvals=()), approvals, 2)
     assert [r.status for r in results] == ["STOPPED", "STOPPED"]
     assert wire.call_count == 2
+
+
+def test_close_formal_wide_pins_and_restores_the_written_index(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import rsi_eda.wide.formal_w as fw
+    from rsi_eda.wide.prefix import Prefix
+
+    out = tmp_path / "out"
+    raw = b"{}"
+    digest = sha256(raw).hexdigest()
+
+    def close(plan: object, root: object, inventory: object, output: Path, *,
+              manifest: str) -> object:
+        assert inventory == {"inv": "1"} and manifest == "9" * 64
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "prefix.json").write_bytes(raw)
+        (output / "index.json").write_bytes(b"index")
+        return SimpleNamespace(prefix=Prefix(output / "prefix.json", digest, raw))
+
+    seen: dict[str, str] = {}
+
+    def restore(index: Path, pin: str) -> Prefix:
+        seen.update(index=str(index), pin=pin)
+        return Prefix(index.parent / "prefix.json", digest, raw)
+
+    monkeypatch.setattr(fw, "close_physical", close)
+    monkeypatch.setattr(fw, "inventory_of", lambda root: {"inv": "1"})
+    monkeypatch.setattr(fw, "restore_joint", restore)
+    prefix = fw.close_formal_wide(cast(Any, None), tmp_path, "9" * 64, out)
+    assert prefix.digest == digest and seen["pin"] == sha256(b"index").hexdigest()
+    assert seen["index"] == str(out / "index.json")
+
+    monkeypatch.setattr(fw, "restore_joint",
+                        lambda index, pin: Prefix(index.parent / "prefix.json", "0" * 64, raw))
+    with pytest.raises(ValueError, match="restored prefix"):
+        fw.close_formal_wide(cast(Any, None), tmp_path, "9" * 64, out)

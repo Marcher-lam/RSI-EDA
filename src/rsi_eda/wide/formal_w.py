@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 from rsi_eda.actor.model_service import DeepSeekApproval
@@ -13,7 +14,8 @@ from rsi_eda.wide.admission import AdmissionTrace, Slot, admit_slot, verify_trac
 from rsi_eda.wide.allocation import BatchPlan
 from rsi_eda.wide.explore import Audit, Registry
 from rsi_eda.wide.formal_explore import propose_cells_formal
-from rsi_eda.wide.run import launch_joint
+from rsi_eda.wide.prefix import Prefix
+from rsi_eda.wide.run import close_physical, inventory_of, launch_joint, restore_joint
 from rsi_eda.wide.workers import (
     DeepSeekActor, TaskArchive, _lock, _query, connections_by_task, run_deepseek,
     visible_task,
@@ -85,3 +87,18 @@ def dispatch_formal_wide(plan: BatchPlan, traces: tuple[AdmissionTrace, ...],
     tasks and that each request matches its approval before anything is sent.
     """
     return run_deepseek(plan, traces, replace(actor, approvals=approvals), workers)
+
+
+def close_formal_wide(plan: BatchPlan, root: Path, manifest: str, output: Path) -> Prefix:
+    """Close the workers' joint root into a sealed next prefix and restore it.
+
+    ``close_physical`` re-reads both physical task archives against the
+    registered manifest and writes ``index.json``; the pin is that index's own
+    digest, and ``restore_joint`` must restore the same sealed prefix.
+    """
+    replay = close_physical(plan, root, inventory_of(root), output, manifest=manifest)
+    index = replay.prefix.ref.parent / "index.json"
+    restored = restore_joint(index, sha256(index.read_bytes()).hexdigest())
+    if restored != replay.prefix:
+        raise ValueError("restored prefix differs from the sealed one")
+    return restored
