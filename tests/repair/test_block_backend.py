@@ -1024,3 +1024,28 @@ def test_diagnose_after_partial(tmp_path: Path) -> None:
     trace = _exercise(backend, ledger)
     assert trace.accepted == trace.formal_checks == 2
     assert trace.outcome == "COMPLETED"
+
+
+def test_initial_report_markers_carry_bounds_and_rule_layer(tmp_path: Path) -> None:
+    from rsi_eda.block.normalize import ViolationEntry
+
+    raw = tmp_path / "raw.lyrpt"
+    raw.write_text("x")
+    digest = sha256(b"x").hexdigest()
+    report = OfficialReport(
+        "OK", "", _CASE, ("M1.S.2",), MappingProxyType({"M1.S.2": 1}),
+        MappingProxyType({"M1.S.2": 1}), 1, 0, 0,
+        (("M1.S.2", "key", 1),),
+        (ViolationEntry("M1.S.2", "key", "edge_pair", (10, 20, 30, 40), 1),),
+        digest, str(raw),
+    )
+    built = block_backend.initial_report(report, "vid", {"M1": (19, 0)})
+    assert built.markers is not None
+    marker = built.markers[0]
+    assert (marker.rule, marker.key, marker.multiplicity) == ("M1.S.2", "key", 1)
+    assert marker.bounds == Rect(10, 20, 30, 40)
+    assert (marker.layer, marker.datatype) == (19, 0)
+    plain = block_backend.initial_report(report, "vid")
+    assert plain.markers is not None
+    assert plain.markers[0].bounds == Rect(10, 20, 30, 40)
+    assert plain.markers[0].layer is None and plain.markers[0].datatype is None

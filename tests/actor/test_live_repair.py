@@ -124,6 +124,24 @@ def test_live_service_multi_turn_session_keeps_history(flash_stub: MagicMock) ->
     assert second.usage["prompt_cache_miss_tokens"] == 32
 
 
+def test_live_service_uses_the_larger_repair_input_ceiling(flash_stub: MagicMock) -> None:
+    route = DeepSeekRepairRoute(max_tokens=512)
+    service = DeepSeekLiveService(route, DeepSeekGrant(_GRANT, _GRANT, _GRANT),
+                                  secret="fixture-key")
+    actor = SessionActor(service.session("run-1", "task-1"))
+    book = Ledger("task", {"api": 2}, seconds=30, api_timeout=10)
+    _answered(flash_stub, '{"stop":"done"}', dict(
+        prompt_tokens=20_000, completion_tokens=4, total_tokens=20_004,
+        prompt_cache_hit_tokens=0, prompt_cache_miss_tokens=20_000))
+    reply = actor(_VISIBLE, ApiBudget(book, _charge("act-1")))
+    assert reply.outcome == "ANSWERED" and reply.decision and reply.decision.kind == "stop"
+    _answered(flash_stub, '{"stop":"done"}', dict(
+        prompt_tokens=32_769, completion_tokens=4, total_tokens=32_773,
+        prompt_cache_hit_tokens=0, prompt_cache_miss_tokens=32_769))
+    refused = actor(_SECOND, ApiBudget(book, _charge("act-2")))
+    assert refused.outcome == "FAILED" and "usage" in refused.reason
+
+
 def test_live_service_binds_each_request_digest(flash_stub: MagicMock) -> None:
     route = DeepSeekRepairRoute(max_tokens=256)
     grant = DeepSeekGrant(_GRANT, _GRANT, _GRANT)

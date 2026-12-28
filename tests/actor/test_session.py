@@ -463,6 +463,7 @@ def test_the_prompt_states_what_the_model_must_know() -> None:
     assert "targets_total" in said
     assert 'inspect(ref="<exactly one listed rule@key>")' in said
     assert "do not answer with stop merely" in said
+    assert "there is no print tool" in said
 
 
 def test_a_replay_says_where_it_diverges() -> None:

@@ -287,15 +287,40 @@ class _Report:
     markers: tuple[_Marker, ...] | None
 
 
-def initial_report(official: OfficialReport, verification_id: str) -> InitialReport:
-    """The task report the loop reads, from a normalised official report."""
+def initial_report(
+    official: OfficialReport,
+    verification_id: str,
+    layers: Mapping[str, tuple[int, int]] | None = None,
+) -> InitialReport:
+    """The task report the loop reads, from a normalised official report.
+
+    Markers carry the violation bbox from ``official.violations`` and, when
+    the caller supplies a rule-prefix to (layer, datatype) map, that checked
+    layer. Without the map the layer stays unknown; inspect still needs the
+    bbox to return a violation's neighbourhood.
+    """
     ok = official.status == "OK"
+    by_key = {(entry.rule, entry.key): entry for entry in official.violations}
+
+    def marker(rule: str, key: str, multiplicity: int) -> _Marker:
+        entry = by_key.get((rule, key))
+        bounds = None
+        if entry is not None and entry.bbox is not None:
+            bounds = Rect(entry.bbox[0], entry.bbox[1], entry.bbox[2], entry.bbox[3])
+        layer: int | None = None
+        datatype: int | None = None
+        if layers is not None:
+            found = layers.get(rule.split(".", 1)[0])
+            if found is not None:
+                layer, datatype = found
+        return _Marker(rule, key, multiplicity, bounds, layer, datatype)
+
     return _Report(
         status="VERIFIED" if ok else official.status,
         reason="" if ok else official.reason,
         verification_id=verification_id,
         report_sha256=official.raw_sha256,
-        markers=tuple(_Marker(rule, key, mult) for rule, key, mult in official.positions)
+        markers=tuple(marker(rule, key, mult) for rule, key, mult in official.positions)
         if ok
         else None,
     )
@@ -411,6 +436,7 @@ class BlockBackend:
         runtime: BlockRuntime,
         work_root: Path,
         prefix: str = "verify",
+        layers: Mapping[str, tuple[int, int]] | None = None,
     ) -> None:
         problem = install_problem(installs)
         if problem:
@@ -432,6 +458,7 @@ class BlockBackend:
         self.routes_requirement = routes
         self.runtime = runtime
         self.work_root = work_root
+        self.layers = layers
         self._prefix = prefix
         original = BlockParent(
             digest=orig_gds_sha,
@@ -852,7 +879,7 @@ class BlockBackend:
             f"{self._prefix}-check-{prepared.gds_sha[:12]}-"
             f"{_draft_tag(candidate.draft.parent_digest, revision)}"
         )
-        prepared.report = initial_report(official, verification_id)
+        prepared.report = initial_report(official, verification_id, self.layers)
         block_candidate = BlockCandidate(
             status="LOCKED",
             reason="",

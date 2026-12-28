@@ -159,10 +159,14 @@ because object ids or measurements are not listed yet.
 
 Start with a program that calls inspect(ref="<exactly one listed rule@key>")
 for a target from task.targets; a program that only looks needs no edit
-basis. Calling inspect() with no arguments returns only a short index (at
-most 16 entries, "truncated": true when more exist); do not rely on it for
-details. Read the inspect reply in "last" next turn: it lists nearby shapes
-with object_id, bounds, editable and protected flags and side. Then, if
+basis. There is no print tool: do not call print(...); the Runtime records
+every tool call and its reply and shows them in "last" next turn. Calling
+inspect() with no arguments returns only a short index (at most 16 entries,
+"truncated": true when more exist); do not rely on it for details. Read the
+inspect reply in "last" next turn: it lists nearby shapes with object_id,
+bounds, editable and protected flags and side. A null side means no shape
+edge bound that marker boundary; use each object's bounds and the bbox and
+edges inside the target key to pick the editable object to move. Then, if
 needed, call measure(...) to confirm the gap, and finally send a program
 that calls edit(id, side, delta) with side "left" or "right" and the edit
 basis naming that object id in parameters, followed by verify(); set submit

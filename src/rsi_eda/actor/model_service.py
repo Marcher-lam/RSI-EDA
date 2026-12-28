@@ -391,6 +391,7 @@ def _connect_until(conn: http.client.HTTPSConnection, deadline: float, fail: Cal
 
 
 FLASH_INPUT_LIMIT = 16_384
+LIVE_INPUT_LIMIT = 32_768
 
 
 class DispatchGate:
@@ -752,7 +753,7 @@ class DeepSeekLiveService(_ChatService):
         self._gate.fail()
 
     def __init__(self, route: DeepSeekRepairRoute, grant: DeepSeekGrant, *, secret: str,
-                 gate: DispatchGate | None = None, input_limit: int = FLASH_INPUT_LIMIT) -> None:
+                 gate: DispatchGate | None = None, input_limit: int = LIVE_INPUT_LIMIT) -> None:
         if type(route) is not DeepSeekRepairRoute or type(grant) is not DeepSeekGrant:
             raise ValueError("external repair route and grant required")
         if (not isinstance(grant.manifest, str) or not re.fullmatch("[0-9a-f]{64}", grant.manifest)
@@ -760,7 +761,7 @@ class DeepSeekLiveService(_ChatService):
             raise ValueError("invalid DeepSeek grant")
         if not isinstance(secret, str) or not re.fullmatch(r"[!-~]+", secret):
             raise ValueError("invalid external credential")
-        if type(input_limit) is not int or not 0 < input_limit <= FLASH_INPUT_LIMIT:
+        if type(input_limit) is not int or not 0 < input_limit <= LIVE_INPUT_LIMIT:
             raise ValueError("invalid input ceiling")
         super().__init__(route, DeepSeekApproval(grant.manifest, grant.user, grant.s0, ""),
                          secret=secret)
