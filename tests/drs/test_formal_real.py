@@ -1059,6 +1059,8 @@ def test_real_c_arm_invariant_report_adapter_g2_and_refuted(
 
 def test_real_c_arm_invariant_report_add_publish_and_p09(
         tmp_path: Path) -> None:
+    # Downstream add/learn+p09/close/restore/replay use the fake runtime;
+    # real FormalAdapter G2/REFUTED is covered by the preceding test.
     world = _add_world(tmp_path / "invariant", invariant_control=True)
     result = run_formal_drs(
         world["prefix"], world["registration"], world["design"],
