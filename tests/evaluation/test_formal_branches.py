@@ -1,0 +1,138 @@
+"""E11 formal fork: a settled formal prefix into continue_wide and paired_drs."""
+import json
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+from rsi_eda.drs.settlement import fork_controlled
+from rsi_eda.evaluation.branches import ForkPolicy
+from rsi_eda.evaluation.budgets import Resources
+from rsi_eda.evaluation.formal_branches import (
+    DrsIncrement,
+    FormalForkDrivers,
+    FormalForkPolicy,
+    WideIncrement,
+    fork_formal_e2,
+    load_formal_prefix,
+)
+from rsi_eda.memory.objects import ObjectStore
+from rsi_eda.wide.prefix import Prefix
+from rsi_eda.wide.run import run_wide
+
+from .test_branches import INCREMENT, scenario
+
+
+def formal_prefix(tmp_path: Path) -> tuple[Path, str, str, Prefix, ForkPolicy]:
+    """A settled prefix filed as the formal ``prefix.json`` with its index pin."""
+    root = tmp_path / "world"
+    root.mkdir()
+    parent, config = scenario(root)
+    formal = tmp_path / "formal"
+    formal.mkdir()
+    ref = formal / "prefix.json"
+    ref.write_bytes(parent.ref.read_bytes())
+    digest = sha256(ref.read_bytes()).hexdigest()
+    index = formal / "index.json"
+    index.write_bytes(json.dumps(
+        {"version": 1, "prefix": str(ref), "digest": digest}).encode())
+    return ref, digest, sha256(index.read_bytes()).hexdigest(), parent, config
+
+
+def test_load_formal_prefix_verifies_the_settled_prefix(tmp_path: Path) -> None:
+    ref, digest, index_sha, parent, _ = formal_prefix(tmp_path)
+    loaded = load_formal_prefix(ref, digest, index_sha)
+    assert loaded.digest == digest == parent.digest and loaded.index_sha == index_sha
+    assert loaded.ref == ref and loaded.index == ref.parent / "index.json"
+    assert loaded.spent.api and loaded.reserved.drc >= loaded.spent.drc
+    with pytest.raises(ValueError, match="formal prefix"):
+        load_formal_prefix(ref.parent / "controlled-prefix.json", digest, index_sha)
+    with pytest.raises(ValueError):
+        load_formal_prefix(ref, "0" * 64, index_sha)
+    with pytest.raises(ValueError, match="pin"):
+        load_formal_prefix(ref, digest, "0" * 64)
+    index = ref.parent / "index.json"
+    original = index.read_bytes()
+    broken = json.loads(original)
+    broken["digest"] = "0" * 64
+    index.write_bytes(json.dumps(broken).encode())
+    with pytest.raises(ValueError, match="bind"):
+        load_formal_prefix(ref, digest, sha256(index.read_bytes()).hexdigest())
+    index.write_bytes(original)
+
+
+def test_formal_fork_publishes_two_equal_formal_views(tmp_path: Path) -> None:
+    ref, digest, index_sha, parent, config = formal_prefix(tmp_path)
+
+    def wide(prefix: Prefix, increment: Resources, out: Path) -> WideIncrement:
+        result = run_wide(config.wide, ObjectStore(Path(prefix.state["memory"])),
+                          policy=config.settlement, output=out,
+                          expected_digest=config.recording_digest, workers=1)
+        return WideIncrement(index=result.prefix.ref)
+
+    def drs(prefix: Prefix, increment: Resources, out: Path) -> DrsIncrement:
+        out.mkdir()
+        fork_controlled(parent, out / "memory", config.settlement.registry)
+        index = out / "index.json"
+        index.write_bytes(json.dumps(dict(
+            formal=True, controlled=False, pending="",
+            prefix=prefix.digest, index_sha=index_sha,
+            spent=4, remaining=increment.drc - 4,
+            ledger=dict(spent=4, remaining=increment.drc - 4),
+            learn=dict(published=False), receipt=None)).encode())
+        return DrsIncrement(index=index)
+
+    policy = FormalForkPolicy(tmp_path / "fork", INCREMENT, config.settlement)
+    views = fork_formal_e2(ref, digest, index_sha, policy,
+                           FormalForkDrivers(wide=wide, drs=drs))
+    w, d = views.wide, views.drs
+    assert w.bill.arm == "continue_wide" and d.bill.arm == "paired_drs"
+    assert w.bill.prefix == d.bill.prefix == digest
+    assert w.bill.increment == d.bill.increment == INCREMENT
+    assert w.session != d.session and w.store != d.store
+    assert not w.bill.stalled and not d.stalled
+    assert w.bill.spent and w.bill.spent.api and w.bill.spent.drc
+    assert w.unused == INCREMENT - w.bill.spent
+    assert d.bill.spent == Resources(api=0, drc=4, drc_started=4, drc_completed=4)
+    assert d.unused == INCREMENT - d.bill.spent
+    assert w.memory.visible_digest and d.memory.visible_digest
+    assert w.memory.kind == d.memory.kind == "text"
+    plan = json.loads((tmp_path / "fork" / "policy.json").read_bytes())
+    assert plan["formal"] is True and plan["controlled"] is False
+    assert plan["prefix"] == digest and plan["index_sha"] == index_sha
+    assert plan["sessions"] == [w.session, d.session]
+    assert json.loads(views.release.read_bytes())["formal"] is True
+    assert json.loads(views.release.read_bytes())["controlled"] is False
+    views.verify()
+    with pytest.raises(FileExistsError):
+        fork_formal_e2(ref, digest, index_sha, policy, FormalForkDrivers(wide=wide, drs=drs))
+    original = d.index.read_bytes()
+    d.index.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        d.verify()
+    d.index.write_bytes(original)
+
+
+def test_formal_fork_rejects_a_drs_index_for_another_prefix(tmp_path: Path) -> None:
+    ref, digest, index_sha, parent, config = formal_prefix(tmp_path)
+
+    def wide(prefix: Prefix, increment: Resources, out: Path) -> WideIncrement:
+        result = run_wide(config.wide, ObjectStore(Path(prefix.state["memory"])),
+                          policy=config.settlement, output=out,
+                          expected_digest=config.recording_digest, workers=1)
+        return WideIncrement(index=result.prefix.ref)
+
+    def drs(prefix: Prefix, increment: Resources, out: Path) -> DrsIncrement:
+        out.mkdir()
+        fork_controlled(parent, out / "memory", config.settlement.registry)
+        index = out / "index.json"
+        index.write_bytes(json.dumps(dict(
+            formal=True, controlled=False, pending="",
+            prefix="0" * 64, index_sha=index_sha,
+            spent=4, remaining=0, ledger=dict(spent=4, remaining=0),
+            learn={}, receipt=None)).encode())
+        return DrsIncrement(index=index)
+
+    policy = FormalForkPolicy(tmp_path / "fork", INCREMENT, config.settlement)
+    with pytest.raises(ValueError, match="paired"):
+        fork_formal_e2(ref, digest, index_sha, policy, FormalForkDrivers(wide=wide, drs=drs))
