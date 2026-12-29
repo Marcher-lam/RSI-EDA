@@ -245,3 +245,24 @@ def test_invalid_focus(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError, match="target"):
             query_focus(locked, initial, (*targets, "S.1@unreported"), stale, 1)
+
+
+def test_repeated_turns_without_new_observations_reuse_the_query(tmp_path: Path) -> None:
+    actor = Recorded(
+        json.dumps({"program": "rule('S.1')\n"}),
+        '{"program":"measure(\'spacing\', [0,18], [[\'A\',\'C\'],[\'B\']])"}',
+        json.dumps(json.loads(_move("B", 4, "S.1@B@117")) | {"references": ["exp-000001"]}),
+        json.dumps({"stop": "done"}),
+    )
+    out = tmp_path / "cached"
+    result = repair_with_guidance(plan(tmp_path), actor, TwoRules(tight=True), _budget(), out)
+    assert result.trace.accepted == 1
+    audit = json.loads((out / "guidance.json").read_text())
+    # The rule-only turn adds no observation: the pending query is reused
+    # without spending another query, so the measure turn still reaches a hit.
+    assert audit["queries_used"] == 2
+    shown = [json.loads(item) for item in actor.shown]
+    assert shown[0]["guidance"]["pending"]
+    assert shown[1]["guidance"]["pending"]
+    assert shown[2]["guidance"]["suggestions"][0]["claim"] == "第一条经验"
+    assert [turn["query"]["budget_left"] for turn in audit["turns"][:3]] == [2, 2, 1]
