@@ -377,8 +377,13 @@ def _scored(row: ResultRow, evidence: Evidence) -> ResultRow:
     score = raw.get("score")
     if score is None or type(score) not in (float, int) or not isfinite(score):
         raise ValueError("missing finite official score")
+    # The official scorer counts removed/new violations per rule (count drops
+    # against the original report), not by shifted location key.
+    rule_rows = row.by_rule or ()
+    removed_rules = sum(max(0, item.removed - item.added) for item in rule_rows)
+    new_rules = sum(max(0, item.added - item.removed) for item in rule_rows)
     _compare(raw, dict(original_violations=row.initial_count, final_violations=row.final_count,
-                       removed_violations=row.removed_locations, new_violations=row.added_locations,
+                       removed_violations=removed_rules, new_violations=new_rules,
                        successful_targets=row.successful_targets, final_gds_digest=delivery.gds,
                        final_gds_sha256=delivery.gds, final_drc_sha256=delivery.report,
                        verification_id=handoff["verification_id"], event_id=handoff["event_id"],
