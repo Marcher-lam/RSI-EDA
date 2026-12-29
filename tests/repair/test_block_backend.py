@@ -1049,3 +1049,21 @@ def test_initial_report_markers_carry_bounds_and_rule_layer(tmp_path: Path) -> N
     assert plain.markers is not None
     assert plain.markers[0].bounds == Rect(10, 20, 30, 40)
     assert plain.markers[0].layer is None and plain.markers[0].datatype is None
+
+
+def test_initial_report_tolerates_a_degenerate_edge_bbox() -> None:
+    from rsi_eda.block.normalize import ViolationEntry
+
+    report = OfficialReport(
+        "OK", "", _CASE, ("V2.M3.EN.2",), MappingProxyType({"V2.M3.EN.2": 1}),
+        MappingProxyType({"V2.M3.EN.2": 1}), 1, 0, 0,
+        (("V2.M3.EN.2", "edge", 1),),
+        (ViolationEntry("V2.M3.EN.2", "edge", "edge", (3076, 3204, 3076, 3276), 1),),
+        "0" * 64, "raw",
+    )
+    built = block_backend.initial_report(report, "vid", {"V2": (25, 0)})
+    assert built.status == "VERIFIED" and built.markers is not None
+    marker = built.markers[0]
+    assert (marker.rule, marker.key, marker.multiplicity) == ("V2.M3.EN.2", "edge", 1)
+    assert marker.bounds is None
+    assert (marker.layer, marker.datatype) == (25, 0)

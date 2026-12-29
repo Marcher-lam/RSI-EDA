@@ -176,6 +176,8 @@ def _check_key(row: ResultRow, evidence: Evidence) -> None:
 def _official(path: Path, key: Callable[[dict[str, object]], str]
               ) -> tuple[tuple[str, ...], Counter[Location]]:
     report = _read(path)
+    if report.get("rules") == {} and report.get("total_violations") == 0:
+        return (), Counter()
     if not isinstance(report["rules"], dict) or not report["rules"]:
         raise ValueError("missing rule coverage")
     positions: Counter[Location] = Counter()
@@ -322,13 +324,15 @@ def _physical(row: ResultRow, evidence: Evidence) -> ResultRow:
     _check_key(row, evidence)
     catalog, original = _official(evidence.original, evidence.key)
     last_catalog, final = _official(root / "final.drc.json", evidence.key)
-    if catalog != last_catalog:
-        raise ValueError("rule coverage changed")
+    # The official processed report lists only rules with at least one
+    # violation, so a repaired rule disappears from it and a newly violated
+    # rule appears; the report rule universe is the union of both.
     delta = diff(original, final)
     steps = _lineage(row, trace, original, final)
     parent = steps[-2].count if len(steps) > 1 else original.total()
     targets = _targets(trace, final)
-    counts = dict.fromkeys(catalog, RuleCounts(0, 0, 0))
+    counts = dict.fromkeys(sorted(set(catalog) | set(last_catalog)),
+                           RuleCounts(0, 0, 0))
     counts.update(delta.by_rule)
     rules = tuple(Rule(name, v.removed, v.added, v.retained, v.added + v.retained)
                   for name, v in counts.items())
