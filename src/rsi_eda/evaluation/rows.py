@@ -278,10 +278,14 @@ def _lineage(row: ResultRow, trace: dict[str, Any], original: Counter[Location],
     verification = initial["verification_id"]
     report = initial["report_sha256"]
     ids = {verification}
+    assignment = trace["binding"]["assignment"]
+    strategy = assignment.get("strategy") if isinstance(assignment, dict) else None
     for event, item, read in zip(run.accepted, history, accepted, strict=True):
         check = checks[read["round"]]
         proof = check["evidence"]
         current = _positions(item["positions"])
+        progress = (sum(diff(previous, current).removed.values()) > 0
+                    if strategy == "repair_progress" else current < previous)
         if (not event.strip() or not item["verification"].strip() or item["verification"] in ids
                 or not re.fullmatch("[a-f0-9]{64}", item["gds"]) or item["gds"] in images
                 or not re.fullmatch("[a-f0-9]{64}", item["report"])
@@ -291,7 +295,7 @@ def _lineage(row: ResultRow, trace: dict[str, Any], original: Counter[Location],
                 or item["verification"] != read["verification_id"]
                 or previous != _positions(proof["parent_facts"])
                 or current != _positions(proof["candidate_facts"])
-                or current != _positions(read["markers"]) or not current < previous):
+                or current != _positions(read["markers"]) or not progress):
             raise ValueError("unbound candidate or invalid block progress")
         verification, report = item["verification"], item["report"]
         steps.append(Step(event, parent, item["gds"], verification, report, current.total()))
