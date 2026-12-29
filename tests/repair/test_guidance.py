@@ -260,9 +260,12 @@ def test_repeated_turns_without_new_observations_reuse_the_query(tmp_path: Path)
     audit = json.loads((out / "guidance.json").read_text())
     # The rule-only turn adds no observation: the pending query is reused
     # without spending another query, so the measure turn still reaches a hit.
-    assert audit["queries_used"] == 2
+    # Only the three turns that change the focus or its observations charge.
+    assert audit["queries_used"] == 3
     shown = [json.loads(item) for item in actor.shown]
     assert shown[0]["guidance"]["pending"]
     assert shown[1]["guidance"]["pending"]
     assert shown[2]["guidance"]["suggestions"][0]["claim"] == "第一条经验"
-    assert [turn["query"]["budget_left"] for turn in audit["turns"][:3]] == [2, 2, 1]
+    charged = [t["query"]["budget_left"] for t in audit["turns"] if t["query"]]
+    assert charged[:3] == [2, 2, 1]
+    assert charged[0] == charged[1] and charged[2] == charged[1] - 1
