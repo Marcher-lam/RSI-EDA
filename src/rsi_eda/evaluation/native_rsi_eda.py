@@ -281,7 +281,8 @@ def _check_view(scope: RunScope, driver: RsiEdaDriver, view_id: str, expected: s
                     actual.edits) != scope.frozen.profile.limits:
         raise ValueError("unregistered repair limits")
     request = guide.request
-    if (scope.arm.system != SYSTEM_NAME or scope.arm.policy != "block_progress"
+    if (scope.arm.system != SYSTEM_NAME
+            or scope.arm.policy not in ("block_progress", "repair_progress")
             or scope.arm.retrieval != "local3+2" or guide.query_limit != 3
             or guide.repair.assignment.strategy != scope.arm.policy
             or request.mode != "evaluation" or request.allow_empty_fallback

@@ -176,6 +176,8 @@ def _check_key(row: ResultRow, evidence: Evidence) -> None:
 def _official(path: Path, key: Callable[[dict[str, object]], str]
               ) -> tuple[tuple[str, ...], Counter[Location]]:
     report = _read(path)
+    if report.get("rules") == {} and report.get("total_violations") == 0:
+        return (), Counter()
     if not isinstance(report["rules"], dict) or not report["rules"]:
         raise ValueError("missing rule coverage")
     positions: Counter[Location] = Counter()
@@ -276,10 +278,14 @@ def _lineage(row: ResultRow, trace: dict[str, Any], original: Counter[Location],
     verification = initial["verification_id"]
     report = initial["report_sha256"]
     ids = {verification}
+    assignment = trace["binding"]["assignment"]
+    strategy = assignment.get("strategy") if isinstance(assignment, dict) else None
     for event, item, read in zip(run.accepted, history, accepted, strict=True):
         check = checks[read["round"]]
         proof = check["evidence"]
         current = _positions(item["positions"])
+        progress = (sum(diff(previous, current).removed.values()) > 0
+                    if strategy == "repair_progress" else current < previous)
         if (not event.strip() or not item["verification"].strip() or item["verification"] in ids
                 or not re.fullmatch("[a-f0-9]{64}", item["gds"]) or item["gds"] in images
                 or not re.fullmatch("[a-f0-9]{64}", item["report"])
@@ -289,7 +295,7 @@ def _lineage(row: ResultRow, trace: dict[str, Any], original: Counter[Location],
                 or item["verification"] != read["verification_id"]
                 or previous != _positions(proof["parent_facts"])
                 or current != _positions(proof["candidate_facts"])
-                or current != _positions(read["markers"]) or not current < previous):
+                or current != _positions(read["markers"]) or not progress):
             raise ValueError("unbound candidate or invalid block progress")
         verification, report = item["verification"], item["report"]
         steps.append(Step(event, parent, item["gds"], verification, report, current.total()))
@@ -322,13 +328,15 @@ def _physical(row: ResultRow, evidence: Evidence) -> ResultRow:
     _check_key(row, evidence)
     catalog, original = _official(evidence.original, evidence.key)
     last_catalog, final = _official(root / "final.drc.json", evidence.key)
-    if catalog != last_catalog:
-        raise ValueError("rule coverage changed")
+    # The official processed report lists only rules with at least one
+    # violation, so a repaired rule disappears from it and a newly violated
+    # rule appears; the report rule universe is the union of both.
     delta = diff(original, final)
     steps = _lineage(row, trace, original, final)
     parent = steps[-2].count if len(steps) > 1 else original.total()
     targets = _targets(trace, final)
-    counts = dict.fromkeys(catalog, RuleCounts(0, 0, 0))
+    counts = dict.fromkeys(sorted(set(catalog) | set(last_catalog)),
+                           RuleCounts(0, 0, 0))
     counts.update(delta.by_rule)
     rules = tuple(Rule(name, v.removed, v.added, v.retained, v.added + v.retained)
                   for name, v in counts.items())
@@ -369,8 +377,13 @@ def _scored(row: ResultRow, evidence: Evidence) -> ResultRow:
     score = raw.get("score")
     if score is None or type(score) not in (float, int) or not isfinite(score):
         raise ValueError("missing finite official score")
+    # The official scorer counts removed/new violations per rule (count drops
+    # against the original report), not by shifted location key.
+    rule_rows = row.by_rule or ()
+    removed_rules = sum(max(0, item.removed - item.added) for item in rule_rows)
+    new_rules = sum(max(0, item.added - item.removed) for item in rule_rows)
     _compare(raw, dict(original_violations=row.initial_count, final_violations=row.final_count,
-                       removed_violations=row.removed_locations, new_violations=row.added_locations,
+                       removed_violations=removed_rules, new_violations=new_rules,
                        successful_targets=row.successful_targets, final_gds_digest=delivery.gds,
                        final_gds_sha256=delivery.gds, final_drc_sha256=delivery.report,
                        verification_id=handoff["verification_id"], event_id=handoff["event_id"],

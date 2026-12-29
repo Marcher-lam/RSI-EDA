@@ -77,6 +77,9 @@ def trajectory(tmp_path: Path, counts: tuple[int, ...] = (10, 8, 6, 5), *,
             rules["S.2"] = rules.pop("S.1")
         if fault == "two_rules":
             rules["S.2"] = {"violation_count": 0, "violations": []}
+        if fault == "clean_report" and size == 0:
+            return json.dumps({"rules": {}, "total_violations": 0,
+                               "total_rules_violated": 0}, sort_keys=True).encode()
         return json.dumps({"rules": rules}, sort_keys=True).encode()
 
     def raw(size: int) -> bytes:
@@ -405,17 +408,39 @@ def test_explicit_clean_rule_is_reported(tmp_path: Path) -> None:
     assert row.by_rule and [(r.rule, r.remaining) for r in row.by_rule] == [("S.1", 0)]
 
 
-@pytest.mark.parametrize("fault", ["coverage", "other_rule", "two_rules"])
-def test_checked_rule_catalog_is_stable_across_clearance(tmp_path: Path, fault: str) -> None:
+def test_missing_rule_coverage_without_a_clean_total_is_invalid(tmp_path: Path) -> None:
+    plan, execute, original = trajectory(tmp_path, (1, 0), fault="coverage")
+    pair = dispatch_pair(plan, plan.plan.pairs[0].pair_id, execute)
+    row = build_row(plan, pair.attempts[0], evidence(original))
+    assert row.validity == "invalid" and not row.cleared
+
+
+def test_cleared_rule_disappears_and_a_clean_report_is_empty(tmp_path: Path) -> None:
+    plan, execute, original = trajectory(tmp_path, (1, 0), fault="clean_report")
+    pair = dispatch_pair(plan, plan.plan.pairs[0].pair_id, execute)
+    row = build_row(plan, pair.attempts[0], evidence(original))
+    assert row.validity == "valid" and row.cleared and row.final_count == 0
+    rules = row.by_rule or ()
+    assert [(r.rule, r.removed, r.remaining) for r in rules] == [("S.1", 1, 0)]
+
+
+@pytest.mark.parametrize("fault", ["other_rule", "two_rules"])
+def test_rule_catalog_may_gain_or_keep_rules_across_clearance(
+        tmp_path: Path, fault: str) -> None:
     plan, execute, original = trajectory(tmp_path, (1, 0), fault=fault)
     pair = dispatch_pair(plan, plan.plan.pairs[0].pair_id, execute)
     row = build_row(plan, pair.attempts[0], evidence(original))
+    rules = row.by_rule or ()
     if fault == "two_rules":
-        assert row.validity == "valid" and row.cleared and row.by_rule
-        assert [(r.rule, r.removed, r.remaining) for r in row.by_rule] == [
+        assert row.validity == "valid" and row.cleared
+        assert [(r.rule, r.removed, r.remaining) for r in rules] == [
             ("S.1", 1, 0), ("S.2", 0, 0)]
     else:
-        assert row.validity == "invalid" and not row.cleared
+        # The official report only lists violated rules: a repaired rule may
+        # vanish and a newly violated rule may appear.
+        assert row.validity == "valid" and row.cleared
+        assert [(r.rule, r.removed, r.added, r.remaining) for r in rules] == [
+            ("S.1", 1, 0, 0), ("S.2", 0, 0, 0)]
 
 
 def test_repeated_same_input_keeps_distinct_attempts(tmp_path: Path) -> None:

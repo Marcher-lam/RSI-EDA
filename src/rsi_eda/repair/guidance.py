@@ -176,6 +176,7 @@ class _Guide:
         self.calls: list[dict[str, Any]] = []
         self.observations: dict[str, int | bool] = {}
         self.visible: set[str] = set()
+        self.cached: Retrieval | None = None
 
     def _query(self, data: dict[str, Any]) -> Retrieval | None:
         opening = self.tools.current
@@ -185,15 +186,22 @@ class _Guide:
             self.calls.clear()
             self.observations.clear()
             self.visible.clear()
+            self.cached = None
             self.active = focus
         if (focus is None or data["now"]["revision"] is not None
                 or self.locked.status == "DEGRADED"):
             return None
         calls = data.get("last", {}).get("program", {}).get("calls", [])
         self.calls.extend(c for c in calls if c["tool"] == "measure" and c["reply"]["outcome"] == "done")
+        # A turn that adds no new observation for this focus reuses the last
+        # retrieval instead of spending the task's query budget again.
+        if (self.cached is not None
+                and _observed(opening, focus, self.calls) == self.observations):
+            return self.cached
         found = query_focus(self.locked, opening, targets, focus, self.left, self.calls)
         self.observations = found.observations
         self.left = found.result.budget_left
+        self.cached = found.result
         return found.result
 
     def __call__(

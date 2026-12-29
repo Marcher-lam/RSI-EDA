@@ -297,7 +297,9 @@ def initial_report(
     Markers carry the violation bbox from ``official.violations`` and, when
     the caller supplies a rule-prefix to (layer, datatype) map, that checked
     layer. Without the map the layer stays unknown; inspect still needs the
-    bbox to return a violation's neighbourhood.
+    bbox to return a violation's neighbourhood.  A degenerate (zero width or
+    height) edge bbox has no rectangle, so its bounds stay unknown rather
+    than refusing the whole report.
     """
     ok = official.status == "OK"
     by_key = {(entry.rule, entry.key): entry for entry in official.violations}
@@ -305,7 +307,8 @@ def initial_report(
     def marker(rule: str, key: str, multiplicity: int) -> _Marker:
         entry = by_key.get((rule, key))
         bounds = None
-        if entry is not None and entry.bbox is not None:
+        if (entry is not None and entry.bbox is not None
+                and entry.bbox[0] < entry.bbox[2] and entry.bbox[1] < entry.bbox[3]):
             bounds = Rect(entry.bbox[0], entry.bbox[1], entry.bbox[2], entry.bbox[3])
         layer: int | None = None
         datatype: int | None = None
