@@ -464,7 +464,7 @@ def policy_to_json(policy: Policy) -> dict[str, object]:
 def policy_from_json(value: object) -> Policy:
     data = _dict(value, "policy")
     strategy = _str(data, "strategy")
-    if strategy not in ("target_strict", "block_progress"):
+    if strategy not in ("target_strict", "block_progress", "repair_progress"):
         raise ValueError("unknown policy strategy")
     targets = tuple(location_from_json(item) for item in _list(data, "targets"))
     raw_assigned = data.get("assigned")
@@ -476,7 +476,7 @@ def policy_from_json(value: object) -> Policy:
             location_from_json(item) for item in cast(list[object], raw_assigned)
         )
     return Policy(
-        strategy=cast(Literal["target_strict", "block_progress"], strategy),
+        strategy=cast(Literal["target_strict", "block_progress", "repair_progress"], strategy),
         targets=targets,
         assigned=assigned,
     )

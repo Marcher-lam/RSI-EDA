@@ -239,7 +239,7 @@ def _violations_left(policy: Policy | None, report: InitialReport) -> list[str]:
     declared targets do.
     """
     markers = report.markers or ()
-    if policy is None or policy.strategy == "block_progress":
+    if policy is None or policy.strategy in ("block_progress", "repair_progress"):
         return [f"{marker.rule}@{marker.key}" for marker in markers]
     declared = {(spot.rule, spot.key) for spot in policy.targets}
     return [

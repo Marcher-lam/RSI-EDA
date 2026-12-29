@@ -8,7 +8,7 @@ from typing import Literal
 from rsi_eda.gates.locations import Delta, Location, RuleCounts, diff
 from rsi_eda.runtime.binding import MarkerFact, Verification
 
-Strategy = Literal["target_strict", "block_progress"]
+Strategy = Literal["target_strict", "block_progress", "repair_progress"]
 Decision = Literal["ADVANCE", "REJECTED", "UNVERIFIED", "INVALID"]
 LocationStatus = tuple[Location, int]
 
@@ -27,7 +27,7 @@ class Policy:
     assigned: tuple[Location, ...] | None = None
 
     def __post_init__(self) -> None:
-        if self.strategy not in ("target_strict", "block_progress"):
+        if self.strategy not in ("target_strict", "block_progress", "repair_progress"):
             raise ValueError("unknown acceptance strategy")
         if not isinstance(self.targets, tuple) or any(
             not isinstance(item, Location) for item in self.targets
@@ -208,6 +208,12 @@ def _compare(parent: Counter[Location], candidate: Counter[Location], policy: Po
             target_status=target_status,
             assigned_status=assigned_status,
         )
+
+    if policy.strategy == "repair_progress":
+        if removed == 0:
+            return verdict("REJECTED", "no_removed")
+        complete = sum(candidate.values()) == 0
+        return verdict("ADVANCE", "removed_progress", complete=complete)
 
     if added > 0:
         return verdict("REJECTED", "new_location")

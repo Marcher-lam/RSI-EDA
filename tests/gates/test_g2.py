@@ -241,3 +241,35 @@ def test_new_location_chain_checks_both_bindings(policy: Policy) -> None:
     ):
         assert g2.compare_chain(first, altered, policy).decision == "INVALID"
     assert g2.compare_chain(replace(first, hard_status="REJECTED"), second, policy).reason == "hard_checks"
+
+
+def test_repair_progress_accepts_any_removed_location() -> None:
+    T = Location("TEST.S.1", "T")
+    repaired = Policy("repair_progress")
+    parent = (MarkerFact("TEST.S.1", "R", 1), MarkerFact("TEST.S.1", "S", 1))
+    # One location removed and one new location added: block_progress rejects
+    # new_location, repair_progress advances because a violation was removed.
+    trade = _verification(parent, (
+        MarkerFact("TEST.S.1", "S", 1), MarkerFact("TEST.S.1", "T", 1)))
+    blocked = judge(trade, BLOCK)
+    assert blocked.decision == "REJECTED" and blocked.reason == "new_location"
+    advanced = judge(trade, repaired)
+    assert advanced.decision == "ADVANCE" and advanced.reason == "removed_progress"
+    assert advanced.advance and not advanced.task_complete
+    assert (advanced.removed, advanced.added, advanced.retained) == (1, 1, 1)
+    # Nothing removed: rejected even though the total changed.
+    worse = _verification(parent, (
+        MarkerFact("TEST.S.1", "R", 1), MarkerFact("TEST.S.1", "S", 1),
+        MarkerFact("TEST.S.1", "T", 1)))
+    refused = judge(worse, repaired)
+    assert refused.decision == "REJECTED" and refused.reason == "no_removed"
+    assert not refused.advance
+    # Everything removed: completing advance.
+    clean = judge(_verification(parent, ()), repaired)
+    assert clean.decision == "ADVANCE" and clean.reason == "removed_progress"
+    assert clean.advance and clean.task_complete
+    # Location keys on another rule are just as acceptable as the first one.
+    other_rule = _verification(
+        (MarkerFact("TEST.S.1", "R", 1), MarkerFact("TEST.S.2", "T", 1)),
+        (MarkerFact("TEST.S.2", "T", 1),))
+    assert judge(other_rule, repaired).decision == "ADVANCE"

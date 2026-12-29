@@ -188,6 +188,29 @@ comes in "last"."check" on the next turn. If that check does not advance, the
 loop is still open: do not stop saying the Runtime decides; read
 "last"."check" and send a corrected edit or choose another target. If the
 target is gone or nothing further can be learned, stop with a reason.
+
+## Stored advice, editable targets and progress
+
+The facts may carry "guidance" summarising stored experience for one focus
+target: {"suggestions": [{short_id, experience_id, revision, claim, score}],
+"pending": [{short_id, question}], "reminders": [{experience_id, revision,
+text}]}. A suggestion's claim is stored advice from an earlier registered
+experiment, not a verdict on this layout: confirm it with the target's own
+geometry before editing, and list its short_id (or experience_id) in
+"references" when your program follows it. A pending question such as
+"observe <fact>" names the observation that unlocks advice for this target.
+
+Violations whose rule starts with M1 or that sit on via shapes inside placed
+cells cannot be repaired by these tools: the M1 layer and the via cells are
+locked, and only top-level rectangles of editable metal layers (M2, M3, M4,
+M5, M6) can be edited. Choose a target whose rule names an editable metal
+layer. For a spacing target, inspect(ref="<rule@key>") gives each neighbour's
+"side" on the target boundary; then call measure("spacing", [y0, y1],
+[[<left object id>], [<right object id>]]) with the target key's bbox y
+interval, the object whose side is "left" as the left group and the object
+whose side is "right" as the right group. A check that removes at least one
+violation may advance even if it adds new locations elsewhere; after an
+advancing check, read "last"."check" and continue with the remaining targets.
 """
 
 LMSTUDIO_ROUTE = "loopback-lmstudio-v1"

@@ -186,7 +186,7 @@ def _done(
     policy: Policy, targets: tuple[LocatedTarget, ...], report: InitialReport
 ) -> bool:
     """Whether a report leaves nothing to do under the task's strategy."""
-    if policy.strategy == "block_progress":
+    if policy.strategy in ("block_progress", "repair_progress"):
         return not (report.markers or ())
     return not _left(targets, report)
 
@@ -196,7 +196,7 @@ def _remaining(
 ) -> list[str]:
     """The violations still to clear, as the Actor is told them: "rule@key" each."""
     markers = report.markers or ()
-    if policy.strategy == "block_progress":
+    if policy.strategy in ("block_progress", "repair_progress"):
         return [f"{marker.rule}@{marker.key}" for marker in markers]
     declared = {(spot.rule, spot.key) for target in targets for spot in target.locations}
     return [
